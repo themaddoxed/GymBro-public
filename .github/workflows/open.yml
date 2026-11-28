@@ -42,7 +42,8 @@ jobs:
             all(.commits[]; (.parents | length) == 1 and
               .commit.author.email == "41898282+github-actions[bot]@users.noreply.github.com" and
               .commit.committer.email == .commit.author.email) and
-            all(.files[]; (.filename | startswith(".github/") | not))
+            (.files | length) < 300 and
+            all(.files[]; ([.filename, (.previous_filename // "")] | all(.[]; startswith(".github/") | not)))
           ' <<< "$comparison" >/dev/null
           pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main --json number --jq '.[0].number')
           if [[ -z "$pr" ]]; then
