@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       actions: write
     env:
@@ -27,7 +27,7 @@ jobs:
       REVISION: ${{ inputs.revision }}
       TITLE: ${{ inputs.title }}
     steps:
-      - name: Open PR as GitHub Actions and queue native auto-merge
+      - name: Open PR as GitHub Actions
         shell: bash
         run: |
           set -euo pipefail
@@ -42,7 +42,8 @@ jobs:
             all(.commits[]; (.parents | length) == 1 and
               .commit.author.email == "41898282+github-actions[bot]@users.noreply.github.com" and
               .commit.committer.email == .commit.author.email) and
-            all(.files[]; (.filename | startswith(".github/") | not))
+            (.files | length) < 300 and
+            all(.files[]; ([.filename, (.previous_filename // "")] | all(.[]; startswith(".github/") | not)))
           ' <<< "$comparison" >/dev/null
           pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main --json number --jq '.[0].number')
           if [[ -z "$pr" ]]; then
@@ -50,5 +51,4 @@ jobs:
             pr=${url##*/}
           fi
           gh api "$api/pulls/$pr" | jq -e --arg sha "$REVISION" '.user.id == 41898282 and .head.sha == $sha' >/dev/null
-          gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$REVISION" --author-email '41898282+github-actions[bot]@users.noreply.github.com'
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
