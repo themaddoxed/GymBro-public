@@ -1,0 +1,30 @@
+{
+  "initial": {
+    "sets": [
+      { "id": "set-1", "ordinal": 1, "actualReps": 2, "savedAt": 1700000000000 },
+      { "id": "set-2", "ordinal": 2, "actualReps": 2, "savedAt": 1700000060000 }
+    ],
+    "session": { "status": "active", "phase": "set", "currentSetId": "set-3", "revision": 7 },
+    "timer": null
+  },
+  "confirmation": { "id": "set-3", "ordinal": 3, "actualReps": 0, "expectedRevision": 7 },
+  "saveAt": 1700000120000,
+  "plannedRestMs": 60000,
+  "committed": {
+    "sets": [
+      { "id": "set-1", "ordinal": 1, "actualReps": 2, "savedAt": 1700000000000 },
+      { "id": "set-2", "ordinal": 2, "actualReps": 2, "savedAt": 1700000060000 },
+      { "id": "set-3", "ordinal": 3, "actualReps": 0, "savedAt": 1700000120000 }
+    ],
+    "session": { "status": "active", "phase": "rest", "currentSetId": "set-3", "revision": 8 },
+    "timer": { "restStartedAt": 1700000120000, "restEndsAt": 1700000180000 }
+  },
+  "reopen": [
+    { "now": 1700000145000, "remainingMs": 35000, "message": null },
+    { "now": 1700000180000, "remainingMs": 0, "message": "Можно начинать" },
+    { "now": 1700000200000, "remainingMs": 0, "message": "Можно начинать" }
+  ],
+  "retryAt": 1700000150000,
+  "retryRestEndsAt": 1700000210000,
+  "advancedSession": { "status": "active", "phase": "set", "currentSetId": "set-4", "revision": 9 }
+}
