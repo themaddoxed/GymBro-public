@@ -17,6 +17,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 4
     permissions:
+      actions: read
       checks: read
       contents: write
       pull-requests: write
@@ -57,4 +58,7 @@ jobs:
           jq -e --arg sha "$sha" 'length <= 3 and last.state == "APPROVED" and last.commit_id == $sha' <<< "$reviews" >/dev/null || exit 0
           checks=$(gh api "$api/commits/$sha/check-runs?check_name=GymBro%20CI&filter=latest")
           jq -e '[.check_runs[] | select(.app.id == 15368)] | length > 0 and all(.[]; .conclusion == "success")' <<< "$checks" >/dev/null || exit 0
+          branch=$(jq -r .head.ref <<< "$data")
+          runs=$(gh api -X GET "$api/actions/workflows/ci.yml/runs" -f head_sha="$sha" -f branch="$branch" -f status=success)
+          jq -e --arg repo "$GITHUB_REPOSITORY" 'any(.workflow_runs[]; .head_repository.full_name == $repo and (.event == "workflow_dispatch" or .event == "pull_request"))' <<< "$runs" >/dev/null || exit 0
           gh api -X PUT "$api/pulls/$pr/merge" -f merge_method=merge -f sha="$sha" --jq '.merged'
