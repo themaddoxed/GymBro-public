@@ -1,0 +1,53 @@
+name: Merge approved revision
+on:
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: Pull request number
+        required: true
+permissions: {}
+jobs:
+  merge:
+    if: github.event_name != 'workflow_dispatch' || (github.ref == 'refs/heads/main' && github.actor == github.repository_owner)
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    permissions:
+      checks: read
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: protected-merges
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REQUEST: ${{ github.event.pull_request.number || inputs.pr }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      - name: Merge the approved and tested commit on GitHub
+        shell: bash
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          pr="$REQUEST"
+          if [[ -z "$pr" ]]; then
+            [[ "$BRANCH" =~ ^work/[a-z0-9-]+$ ]] || exit 0
+            pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main --json number --jq '.[0].number')
+          fi
+          [[ "$pr" =~ ^[1-9][0-9]*$ ]] || exit 0
+          data=$(gh api "$api/pulls/$pr")
+          jq -e --arg repo "$GITHUB_REPOSITORY" '
+            .state == "open" and (.draft | not) and .base.ref == "main" and
+            .head.repo.full_name == $repo and .user.id == 41898282 and
+            (.head.ref | test("^work/[a-z0-9-]+$"))
+          ' <<< "$data" >/dev/null || exit 0
+          sha=$(jq -r .head.sha <<< "$data")
+          reviews=$(gh api --paginate --slurp "$api/pulls/$pr/reviews" | jq --arg owner "$GITHUB_REPOSITORY_OWNER" 'add | map(select(.user.login == $owner and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")))')
+          jq -e --arg sha "$sha" 'length <= 3 and last.state == "APPROVED" and last.commit_id == $sha' <<< "$reviews" >/dev/null || exit 0
+          checks=$(gh api "$api/commits/$sha/check-runs?check_name=GymBro%20CI&filter=latest")
+          jq -e 'any(.check_runs[]; .app.id == 15368 and .conclusion == "success")' <<< "$checks" >/dev/null || exit 0
+          gh api -X PUT "$api/pulls/$pr/merge" -f merge_method=merge -f sha="$sha" --jq '.merged'

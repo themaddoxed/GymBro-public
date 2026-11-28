@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: write
+      contents: read
       pull-requests: write
       actions: write
     env:
@@ -27,7 +27,7 @@ jobs:
       REVISION: ${{ inputs.revision }}
       TITLE: ${{ inputs.title }}
     steps:
-      - name: Open PR as GitHub Actions and queue native auto-merge
+      - name: Open PR as GitHub Actions
         shell: bash
         run: |
           set -euo pipefail
@@ -50,5 +50,4 @@ jobs:
             pr=${url##*/}
           fi
           gh api "$api/pulls/$pr" | jq -e --arg sha "$REVISION" '.user.id == 41898282 and .head.sha == $sha' >/dev/null
-          gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$REVISION" --author-email '41898282+github-actions[bot]@users.noreply.github.com'
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
