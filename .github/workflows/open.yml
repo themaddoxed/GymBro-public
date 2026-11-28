@@ -1,0 +1,54 @@
+name: Open reviewed change
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        required: true
+        description: Work branch
+      revision:
+        required: true
+        description: Exact commit SHA
+      title:
+        required: true
+        description: Public pull request title
+permissions: {}
+jobs:
+  open:
+    if: github.ref == 'refs/heads/main' && github.actor == github.repository_owner
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BRANCH: ${{ inputs.branch }}
+      REVISION: ${{ inputs.revision }}
+      TITLE: ${{ inputs.title }}
+    steps:
+      - name: Open PR as GitHub Actions and queue native auto-merge
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BRANCH" =~ ^work/[a-z0-9-]+$ && "$REVISION" =~ ^[a-f0-9]{40}$ ]]
+          api="repos/$GITHUB_REPOSITORY"
+          [[ $(gh api "$api/git/ref/heads/$BRANCH" --jq .object.sha) == "$REVISION" ]]
+          base=$(gh api "$api/git/ref/heads/main" --jq .object.sha)
+          comparison=$(gh api "$api/compare/$base...$REVISION")
+          jq -e --arg base "$base" '
+            .status == "ahead" and .base_commit.sha == $base and
+            .ahead_by == (.commits | length) and
+            all(.commits[]; (.parents | length) == 1 and
+              .commit.author.email == "41898282+github-actions[bot]@users.noreply.github.com" and
+              .commit.committer.email == .commit.author.email) and
+            all(.files[]; (.filename | startswith(".github/") | not))
+          ' <<< "$comparison" >/dev/null
+          pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main --json number --jq '.[0].number')
+          if [[ -z "$pr" ]]; then
+            url=$(gh pr create --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main --title "$TITLE" --body 'Изменение подготовлено для независимого ревью и обязательной проверки CI.')
+            pr=${url##*/}
+          fi
+          gh api "$api/pulls/$pr" | jq -e --arg sha "$REVISION" '.user.id == 41898282 and .head.sha == $sha' >/dev/null
+          gh pr merge "$pr" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$REVISION" --author-email '41898282+github-actions[bot]@users.noreply.github.com'
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
