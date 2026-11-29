@@ -147,6 +147,20 @@ export class WorkoutConflictError extends Error {
   }
 }
 
+function requireUniquePlannedSets(sets: PlannedSet[]) {
+  const ids = new Set<string>()
+  const ordinalsByExercise = new Map<string, Set<number>>()
+  for (const { id, exerciseId, ordinal } of sets) {
+    const ordinals = ordinalsByExercise.get(exerciseId) ?? new Set<number>()
+    if (ids.has(id) || ordinals.has(ordinal)) {
+      throw new WorkoutConflictError('План содержит повторяющиеся подходы')
+    }
+    ids.add(id)
+    ordinals.add(ordinal)
+    ordinalsByExercise.set(exerciseId, ordinals)
+  }
+}
+
 function requireSession(session: StoredSession | undefined): StoredSession {
   if (!session) throw new WorkoutConflictError('Тренировка не найдена')
   return session
@@ -204,12 +218,20 @@ export class WorkoutRepository {
   }
 
   async startSession(input: SessionStart, readiness?: ReadinessCheck): Promise<Session> {
-    const { profiles, sessions, readinessChecks } = this.db
-    return this.db.transaction('rw', profiles, sessions, readinessChecks, async () => {
+    const { profiles, calibrations, sessions, readinessChecks } = this.db
+    return this.db.transaction('rw', profiles, calibrations, sessions, readinessChecks, async () => {
       const profile = await profiles.get(input.profileId)
-      if (!profile || profile.currentCalibrationId !== input.planSnapshot.calibration.id) {
+      const snapshot = input.planSnapshot.calibration
+      if (!profile || profile.currentCalibrationId !== snapshot.id) {
         throw new WorkoutConflictError('Проверьте профиль и текущий план')
       }
+      const calibration = await calibrations.get(profile.currentCalibrationId)
+      if (!calibration || calibration.source !== snapshot.source || calibration.maxReps !== snapshot.maxReps ||
+          calibration.movementStandardId !== snapshot.movementStandardId ||
+          calibration.recordedAt !== snapshot.recordedAt || calibration.sourceSessionId !== snapshot.sourceSessionId) {
+        throw new WorkoutConflictError('Калибровка плана не соответствует профилю')
+      }
+      requireUniquePlannedSets(input.planSnapshot.sets)
       if (readiness) {
         if (readiness.id !== input.readinessCheckId) {
           throw new WorkoutConflictError('Проверьте отметку самочувствия')

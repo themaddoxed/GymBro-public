@@ -106,85 +106,118 @@ test('commits profile, workout and zero-rep attempt and reopens a consistent sna
   expect(reopened.open).toBeNull()
 })
 
-test('rejects conflicting session and set keys and rolls back an aborted start', async ({ page }) => {
-  await openHarness(page)
-  const result = await page.evaluate(async ({ modulePath, name, time }) => {
-    const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
-    const first = new api.WorkoutRepository(name)
-    const second = new api.WorkoutRepository(name)
-    const id = () => crypto.randomUUID()
-    const errorName = async (operation: Promise<unknown>) => {
-      try {
-        await operation
-        return null
-      } catch (error) {
-        return (error as Error).name
+for (const scenario of ['set id', 'exercise and ordinal', 'calibration snapshot', 'write failure'] as const) {
+  test(`handles ${scenario} at workout start without leaving partial data`, async ({ page }) => {
+    await openHarness(page)
+    const result = await page.evaluate(async ({ modulePath, name, time, scenario }) => {
+      const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+      const first = new api.WorkoutRepository(name)
+      const second = new api.WorkoutRepository(name)
+      const id = () => crypto.randomUUID()
+      const getError = async (operation: Promise<unknown>) => {
+        try {
+          await operation
+          return null
+        } catch (error) {
+          const { name, message } = error as Error
+          return { name, message }
+        }
       }
-    }
-    const calibration = {
-      id: id(), source: 'initial' as const, maxReps: 4, movementStandardId: 'sample-standard',
-      recordedAt: time, sourceSessionId: null,
-    }
-    const profile = {
-      id: id(), name: 'Тестовый профиль', timezone: 'Etc/UTC', equipment: [], capabilities: [],
-      goalReps: 8, initialBaseline: 4, currentCalibrationId: calibration.id, preferences: {},
-    }
-    await first.saveProfile(profile, calibration)
-    const readiness = {
-      id: id(), readiness: 'ready' as const, checkedAt: time, painExerciseIds: [], resolvedPainEventIds: [],
-    }
-    const set = {
-      id: id(), ordinal: 1, exerciseId: 'sample-exercise', movementStandardId: 'sample-standard',
-      trackingUnit: 'reps' as const, targetReps: 2, targetSeconds: null, restAfter: false,
-    }
-    const duplicate = { ...set, id: id() }
-    const input = {
-      id: id(), profileId: profile.id, startedAt: time, localDate: '2027-01-15', timezoneAtStart: profile.timezone,
-      mode: 'manual' as const, slotId: null, readinessCheckId: readiness.id,
-      planSnapshot: {
-        catalogVersion: 'test', algorithmVersion: 'test', prescriptionKey: null, calibration,
-        mainSets: [], restSeconds: 0, sets: [set, duplicate],
-      },
-    }
+      const calibration = {
+        id: id(), source: 'initial' as const, maxReps: 4, movementStandardId: 'sample-standard',
+        recordedAt: time, sourceSessionId: null,
+      }
+      const profile = {
+        id: id(), name: 'Тестовый профиль', timezone: 'Etc/UTC', equipment: [], capabilities: [],
+        goalReps: 8, initialBaseline: 4, currentCalibrationId: calibration.id, preferences: {},
+      }
+      await first.saveProfile(profile, calibration)
+      const readiness = {
+        id: id(), readiness: 'ready' as const, checkedAt: time, painExerciseIds: [], resolvedPainEventIds: [],
+      }
+      const set = {
+        id: id(), ordinal: 1, exerciseId: 'sample-exercise', movementStandardId: 'sample-standard',
+        trackingUnit: 'reps' as const, targetReps: 2, targetSeconds: null, restAfter: false,
+      }
+      const nextSet = { ...set, id: id(), ordinal: 2 }
+      const input = {
+        id: id(), profileId: profile.id, startedAt: time, localDate: '2027-01-15', timezoneAtStart: profile.timezone,
+        mode: 'manual' as const, slotId: null, readinessCheckId: readiness.id,
+        planSnapshot: {
+          catalogVersion: 'test', algorithmVersion: 'test', prescriptionKey: null, calibration,
+          mainSets: [], restSeconds: 0, sets: [set, nextSet],
+        },
+      }
+      const invalidPlan = { ...input.planSnapshot }
+      if (scenario === 'set id') invalidPlan.sets = [set, { ...nextSet, id: set.id }]
+      if (scenario === 'exercise and ordinal') invalidPlan.sets = [set, { ...nextSet, ordinal: set.ordinal }]
+      if (scenario === 'calibration snapshot') invalidPlan.calibration = { ...calibration, maxReps: 5 }
 
-    const originalAdd = IDBObjectStore.prototype.add
-    IDBObjectStore.prototype.add = function (...args: Parameters<IDBObjectStore['add']>) {
-      const request = originalAdd.apply(this, args)
-      if (this.name === 'sessions') this.transaction.abort()
-      return request
-    }
-    let startError: string | null
-    try {
-      startError = await errorName(first.startSession(input, readiness))
-    } finally {
-      IDBObjectStore.prototype.add = originalAdd
-    }
-    const afterAbort = await first.getOpenSession(profile.id)
-    // Reusing the readiness ID also proves that the first write was rolled back.
-    const active = await first.startSession(input, readiness)
-    const paused = await first.setPaused(active.id, active.revision, true, time)
-    const openError = await errorName(second.startSession({ ...input, id: id() }))
-    const resumed = await first.setPaused(paused.id, paused.revision, false, time)
-    await first.recordSet({
-      sessionId: active.id, setId: set.id, expectedRevision: resumed.revision, actual: 2, formConfirmed: true,
-    }, time)
-    const setError = await errorName(second.recordSet({
-      sessionId: active.id, setId: duplicate.id, expectedRevision: resumed.revision + 1, actual: 2,
-      formConfirmed: true,
-    }, time))
-    const snapshot = await first.readSession(active.id)
-    first.close()
-    second.close()
-    return { startError, afterAbort: afterAbort ?? null, openError, setError, snapshot, revision: resumed.revision }
-  }, { modulePath, ...sample })
+      let writeAborted = false
+      let readableProfileId: string | undefined
+      let startError: Awaited<ReturnType<typeof getError>>
+      if (scenario === 'write failure') {
+        const originalAdd = IDBObjectStore.prototype.add
+        IDBObjectStore.prototype.add = function (...args: Parameters<IDBObjectStore['add']>) {
+          const request = originalAdd.apply(this, args)
+          if (this.name === 'sessions') {
+            this.transaction.abort()
+            writeAborted = true
+          }
+          return request
+        }
+        try {
+          await second.open()
+          readableProfileId = (await second.getProfile())?.id
+          startError = await getError(first.startSession(input, readiness))
+        } finally {
+          IDBObjectStore.prototype.add = originalAdd
+        }
+      } else {
+        startError = await getError(first.startSession({ ...input, planSnapshot: invalidPlan }, readiness))
+      }
 
-  expect(result.startError).toBeTruthy()
-  expect(result.afterAbort).toBeNull()
-  expect(result.openError).toBe('ConstraintError')
-  expect(result.setError).toBe('ConstraintError')
-  expect(result.snapshot?.sets).toHaveLength(1)
-  expect(result.snapshot?.session.revision).toBe(result.revision + 1)
-})
+      const rejectedSession = await first.readSession(input.id)
+      const openAfterRejection = await first.getOpenSession(profile.id)
+      // A start referencing the readiness key alone must fail if that record was never committed.
+      const readinessError = await getError(first.startSession(input))
+      const active = await first.startSession(input, readiness)
+      const paused = await first.setPaused(active.id, active.revision, true, time)
+      const openError = await getError(second.startSession({ ...input, id: id() }))
+      const resumed = await first.setPaused(paused.id, paused.revision, false, time)
+      await first.recordSet({
+        sessionId: active.id, setId: set.id, expectedRevision: resumed.revision, actual: 2, formConfirmed: true,
+      }, time)
+      await second.recordSet({
+        sessionId: active.id, setId: nextSet.id, expectedRevision: resumed.revision + 1, actual: 2, formConfirmed: true,
+      }, time)
+      const snapshot = await first.readSession(active.id)
+      first.close()
+      second.close()
+      return {
+        startError, writeAborted, profileReadable: readableProfileId === profile.id,
+        rejectedSession: rejectedSession ?? null, openAfterRejection: openAfterRejection ?? null,
+        readinessError, openError, snapshot, revision: resumed.revision,
+      }
+    }, { modulePath, ...sample, scenario })
+
+    if (scenario === 'write failure') {
+      expect(result.profileReadable).toBe(true)
+      expect(result.writeAborted).toBe(true)
+      expect(result.startError).toBeTruthy()
+    } else {
+      expect(result.startError?.name).toBe('WorkoutConflictError')
+    }
+    expect(result.rejectedSession).toBeNull()
+    expect(result.openAfterRejection).toBeNull()
+    expect(result.readinessError).toMatchObject({
+      name: 'WorkoutConflictError', message: 'Отметка самочувствия не найдена',
+    })
+    expect(result.openError?.name).toBe('ConstraintError')
+    expect(result.snapshot?.sets).toHaveLength(2)
+    expect(result.snapshot?.session).toMatchObject({ phase: 'feedback', revision: result.revision + 2 })
+  })
+}
 
 test('reports blocked IndexedDB on Today and recovers after retry', async ({ page }) => {
   await page.addInitScript(() => {
