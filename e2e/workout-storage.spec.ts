@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
+import type { SessionStart } from '../src/storage/workoutRepository'
 
 const modulePath = '/__playwright__/workout-storage.js'
 let browserModule: string
@@ -106,10 +107,23 @@ test('commits profile, workout and zero-rep attempt and reopens a consistent sna
   expect(reopened.open).toBeNull()
 })
 
-for (const scenario of ['set id', 'exercise and ordinal', 'calibration snapshot', 'write failure'] as const) {
-  test(`handles ${scenario} at workout start without leaving partial data`, async ({ page }) => {
+const modes = ['standard', 'quick', 'test', 'manual'] as const satisfies readonly SessionStart['mode'][]
+const startScenarios = [
+  { scenario: 'set id' },
+  { scenario: 'exercise and ordinal' },
+  { scenario: 'calibration snapshot' },
+  { scenario: 'write failure' },
+  { scenario: 'set id from a completed workout' },
+  ...modes.map((mode) => ({ scenario: 'empty plan', mode } as const)),
+] as const
+
+for (const testCase of startScenarios) {
+  const { scenario } = testCase
+  const mode = 'mode' in testCase ? testCase.mode : 'manual'
+  const label = scenario === 'empty plan' ? `${scenario} in ${mode} mode` : scenario
+  test(`handles ${label} at workout start without leaving partial data`, async ({ page }) => {
     await openHarness(page)
-    const result = await page.evaluate(async ({ modulePath, name, time, scenario }) => {
+    const result = await page.evaluate(async ({ modulePath, name, time, scenario, mode }) => {
       const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
       const first = new api.WorkoutRepository(name)
       const second = new api.WorkoutRepository(name)
@@ -152,6 +166,29 @@ for (const scenario of ['set id', 'exercise and ordinal', 'calibration snapshot'
       if (scenario === 'set id') invalidPlan.sets = [set, { ...nextSet, id: set.id }]
       if (scenario === 'exercise and ordinal') invalidPlan.sets = [set, { ...nextSet, ordinal: set.ordinal }]
       if (scenario === 'calibration snapshot') invalidPlan.calibration = { ...calibration, maxReps: 5 }
+      if (scenario === 'empty plan') invalidPlan.sets = []
+
+      let completedSessionId: string | undefined
+      if (scenario === 'set id from a completed workout') {
+        const loggedSet = { ...set, id: id() }
+        const completedSession = await first.startSession({
+          ...input,
+          id: id(),
+          startedAt: time - 60_000,
+          readinessCheckId: null,
+          planSnapshot: { ...input.planSnapshot, sets: [loggedSet] },
+        })
+        await first.recordSet({
+          sessionId: completedSession.id, setId: loggedSet.id,
+          expectedRevision: completedSession.revision, actual: 2, formConfirmed: true,
+        }, time - 30_000)
+        await first.finalizeSession({
+          sessionId: completedSession.id, expectedRevision: completedSession.revision + 1,
+          status: 'completed', endedAt: time - 1,
+        })
+        completedSessionId = completedSession.id
+        invalidPlan.sets = [set, { ...nextSet, id: loggedSet.id }]
+      }
 
       let writeAborted = false
       let readableProfileId: string | undefined
@@ -174,11 +211,12 @@ for (const scenario of ['set id', 'exercise and ordinal', 'calibration snapshot'
           IDBObjectStore.prototype.add = originalAdd
         }
       } else {
-        startError = await getError(first.startSession({ ...input, planSnapshot: invalidPlan }, readiness))
+        startError = await getError(first.startSession({ ...input, mode, planSnapshot: invalidPlan }, readiness))
       }
 
       const rejectedSession = await first.readSession(input.id)
       const openAfterRejection = await first.getOpenSession(profile.id)
+      const completed = completedSessionId ? await first.readSession(completedSessionId) : undefined
       // A start referencing the readiness key alone must fail if that record was never committed.
       const readinessError = await getError(first.startSession(input))
       const active = await first.startSession(input, readiness)
@@ -197,9 +235,9 @@ for (const scenario of ['set id', 'exercise and ordinal', 'calibration snapshot'
       return {
         startError, writeAborted, profileReadable: readableProfileId === profile.id,
         rejectedSession: rejectedSession ?? null, openAfterRejection: openAfterRejection ?? null,
-        readinessError, openError, snapshot, revision: resumed.revision,
+        completed, readinessError, openError, snapshot, revision: resumed.revision,
       }
-    }, { modulePath, ...sample, scenario })
+    }, { modulePath, ...sample, scenario, mode })
 
     if (scenario === 'write failure') {
       expect(result.profileReadable).toBe(true)
@@ -207,6 +245,15 @@ for (const scenario of ['set id', 'exercise and ordinal', 'calibration snapshot'
       expect(result.startError).toBeTruthy()
     } else {
       expect(result.startError?.name).toBe('WorkoutConflictError')
+    }
+    if (scenario === 'set id from a completed workout') {
+      expect(result.startError?.message).toBe('План содержит подход, уже сохранённый в другой тренировке')
+      expect(result.completed?.session.status).toBe('completed')
+      expect(result.completed?.sets).toHaveLength(1)
+      expect(result.completed?.sets[0]).toMatchObject({ actualReps: 2, status: 'done' })
+    }
+    if (scenario === 'empty plan') {
+      expect(result.startError?.message).toBe('План тренировки не содержит подходов')
     }
     expect(result.rejectedSession).toBeNull()
     expect(result.openAfterRejection).toBeNull()

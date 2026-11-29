@@ -218,10 +218,10 @@ export class WorkoutRepository {
   }
 
   async startSession(input: SessionStart, readiness?: ReadinessCheck): Promise<Session> {
-    const { profiles, calibrations, sessions, readinessChecks } = this.db
-    return this.db.transaction('rw', profiles, calibrations, sessions, readinessChecks, async () => {
+    const { profiles, calibrations, sessions, readinessChecks, setLogs } = this.db
+    return this.db.transaction('rw', profiles, calibrations, sessions, readinessChecks, setLogs, async () => {
       const profile = await profiles.get(input.profileId)
-      const snapshot = input.planSnapshot.calibration
+      const { calibration: snapshot, sets } = input.planSnapshot
       if (!profile || profile.currentCalibrationId !== snapshot.id) {
         throw new WorkoutConflictError('Проверьте профиль и текущий план')
       }
@@ -231,7 +231,15 @@ export class WorkoutRepository {
           calibration.recordedAt !== snapshot.recordedAt || calibration.sourceSessionId !== snapshot.sourceSessionId) {
         throw new WorkoutConflictError('Калибровка плана не соответствует профилю')
       }
-      requireUniquePlannedSets(input.planSnapshot.sets)
+      const firstSet = sets[0]
+      if (!firstSet) {
+        throw new WorkoutConflictError('План тренировки не содержит подходов')
+      }
+      requireUniquePlannedSets(sets)
+      const existingLogs = await setLogs.bulkGet(sets.map(({ id }) => id))
+      if (existingLogs.some((log) => log !== undefined)) {
+        throw new WorkoutConflictError('План содержит подход, уже сохранённый в другой тренировке')
+      }
       if (readiness) {
         if (readiness.id !== input.readinessCheckId) {
           throw new WorkoutConflictError('Проверьте отметку самочувствия')
@@ -246,7 +254,7 @@ export class WorkoutRepository {
         openProfileId: input.profileId,
         status: 'active',
         phase: input.mode === 'manual' ? 'set' : 'warmup',
-        currentSetId: input.planSnapshot.sets[0]?.id ?? null,
+        currentSetId: firstSet.id,
         revision: 0,
         endedAt: null,
         pauseIntervals: [],
