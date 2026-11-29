@@ -1,0 +1,75 @@
+:root {
+  color-scheme: dark;
+  font: 100%/1.5 system-ui, sans-serif;
+  color: #f1f2f0;
+  background: #161a18;
+  --surface: #202722;
+  --border: #37433b;
+  --accent: #c7efa0;
+}
+
+body {
+  margin: 0;
+}
+
+.shell {
+  box-sizing: border-box;
+  max-width: 46rem;
+  min-height: 100vh;
+  min-height: 100dvh;
+  margin-inline: auto;
+  padding: 1rem;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 1.5rem;
+}
+
+.brand {
+  font-weight: 750;
+}
+
+h1 {
+  margin: 0 0 0.75rem;
+  line-height: 1.15;
+  overflow-wrap: anywhere;
+}
+
+.empty-message {
+  margin: 0;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+}
+
+.tabs {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.25rem;
+  padding: 0.25rem;
+  border: 1px solid var(--border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+}
+
+.tabs a {
+  display: grid;
+  min-height: 44px;
+  place-items: center;
+  border-radius: 0.5rem;
+  padding-inline: 0.25rem;
+  text-align: center;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.tabs a[aria-current='page'] {
+  font-weight: 700;
+  color: #1a2415;
+  background: var(--accent);
+}
+
+.tabs a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
