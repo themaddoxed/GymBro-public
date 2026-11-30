@@ -34,6 +34,11 @@ export function ExerciseCatalog() {
         <p>{catalog.warmup.instructionsRu}</p>
         <p>Оборудование не требуется. Разминка не добавляет силовых повторений.</p>
         <p>Текст GymBro, версия {catalog.warmup.contentVersion}.</p>
+        <p>
+          <a href={catalog.warmup.source.href}>
+            Эталон карточки для спецификации {catalog.warmup.source.specificationVersion}
+          </a>.
+        </p>
       </details>
     </div>
   )

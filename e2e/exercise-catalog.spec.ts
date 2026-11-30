@@ -1,7 +1,15 @@
+import { readFileSync } from 'node:fs'
 import { expect, test } from '@playwright/test'
 import { catalogVersion, getCatalog } from '../src/catalog'
 
+const warmupSource = readFileSync(new URL('../docs/domain-and-warmup.md', import.meta.url), 'utf8')
+const approvedWarmup = warmupSource.match(/^## Карточка разминки\r?\n([\s\S]*?)^## /m)?.[1]
+const approvedName = approvedWarmup?.match(/^\*\*Название\*\* — «([^»]+)»\.$/m)?.[1]
+const approvedInstructions = approvedWarmup?.match(/^\*\*Инструкция\*\* — «([^»]+)»$/m)?.[1]
+
 test('serves eight exercise cards and the warmup from the production build', async ({ page }) => {
+  if (!approvedName || !approvedInstructions) throw new Error('В источнике разминки отсутствует эталонное название или инструкция.')
+
   const outsideRequests: string[] = []
   await page.route('**/*', (route) => {
     if (new URL(route.request().url()).origin === new URL(page.url()).origin) return route.continue()
@@ -19,8 +27,14 @@ test('serves eight exercise cards and the warmup from the production build', asy
     await card.locator('summary').click()
     await expect(card.locator('p').first()).toBeVisible()
   }
-  await expect(page.getByText('Разминка плеч и кистей перед подтягиваниями', { exact: true })).toHaveCount(1)
-  await expect(page.getByText('Встаньте прямо и опустите руки. Сделайте пять плавных кругов плечами вперёд и пять назад. Затем согните руки в локтях и сделайте по пять плавных кругов кистями в каждую сторону.', { exact: true })).toBeVisible()
+  const warmupTitle = page.getByText(approvedName, { exact: true })
+  const warmupCard = cards.filter({ has: warmupTitle })
+  await expect(warmupTitle).toHaveCount(1)
+  await expect(warmupTitle).toBeVisible()
+  await expect(warmupCard.getByText(approvedInstructions, { exact: true })).toBeVisible()
+  await expect(warmupCard.getByRole('link', { name: 'Эталон карточки для спецификации 0.1.3' })).toHaveAttribute(
+    'href', 'https://github.com/themaddoxed/GymBro-public/blob/b1af02cd4b9c31abb9600411bee776e8e4131910/docs/domain-and-warmup.md#карточка-разминки',
+  )
   const rowCard = cards.filter({ has: page.getByText('Горизонтальная тяга на устойчивой опоре', { exact: true }) })
   await expect(rowCard.getByText('Оборудование — Опора подходящей высоты с перекладиной или рукоятями для хвата.', { exact: true })).toBeVisible()
   await expect(rowCard.getByText('Подтверждена устойчивость опоры в направлении тяги', { exact: true })).toBeVisible()

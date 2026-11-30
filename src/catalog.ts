@@ -149,7 +149,11 @@ export const warmup = {
   instructionsRu: 'Встаньте прямо и опустите руки. Сделайте пять плавных кругов плечами вперёд и пять назад. Затем согните руки в локтях и сделайте по пять плавных кругов кистями в каждую сторону.',
   requiredEquipment: [],
   requiredCapabilities: [],
-  source: original,
+  source: {
+    ...original,
+    specificationVersion: '0.1.3',
+    href: 'https://github.com/themaddoxed/GymBro-public/blob/b1af02cd4b9c31abb9600411bee776e8e4131910/docs/domain-and-warmup.md#карточка-разминки',
+  },
 } as const
 
 export function getCatalog(version: string) {
