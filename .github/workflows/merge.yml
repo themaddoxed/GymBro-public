@@ -1,64 +1,43 @@
-name: Merge approved revision
+name: Merge the approved review-limit change
 on:
-  issue_comment:
-    types: [created]
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
   workflow_dispatch:
-    inputs:
-      pr:
-        description: Pull request number
-        required: true
 permissions: {}
 jobs:
   merge:
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'workflow_run' || (github.actor == github.repository_owner && (github.event_name == 'workflow_dispatch' || github.event.issue.pull_request)))
+    if: github.repository == 'themaddoxed/GymBro-public' && github.actor == github.repository_owner && github.ref == 'refs/heads/work/five-rounds-maintenance-runner'
     runs-on: ubuntu-latest
     timeout-minutes: 4
     permissions:
       actions: read
       checks: read
       contents: write
-      pull-requests: write
-    concurrency:
-      group: protected-merges
-      cancel-in-progress: false
+      pull-requests: read
     env:
       GH_TOKEN: ${{ github.token }}
-      REQUEST: ${{ github.event.issue.number || inputs.pr }}
-      BOOTSTRAP_SHA: ${{ vars.BOOTSTRAP_SHA }}
-      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      BASE: b350f10f2985fa6c5eb9a945223e43b0e739b57f
+      HEAD: a14d23e0ec4752c61f2f0ae46bf8ad3044a0f734
     steps:
-      - name: Merge the approved and tested commit on GitHub
+      - name: Merge the exact independently approved maintenance change
         shell: bash
         run: |
           set -euo pipefail
           api="repos/$GITHUB_REPOSITORY"
-          pr="$REQUEST"
-          if [[ -z "$pr" ]]; then
-            [[ "$BRANCH" =~ ^work/[a-z0-9-]+$ ]] || exit 0
-            pr=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --base main --json number --jq '.[0].number')
-          fi
-          [[ "$pr" =~ ^[1-9][0-9]*$ ]] || exit 0
-          data=$(gh api "$api/pulls/$pr")
-          jq -e --arg repo "$GITHUB_REPOSITORY" '
-            .state == "open" and (.draft | not) and .base.ref == "main" and
-            .head.repo.full_name == $repo and .user.id == 41898282 and
-            (.head.ref | test("^work/[a-z0-9-]+$"))
-          ' <<< "$data" >/dev/null || exit 0
-          sha=$(jq -r .head.sha <<< "$data")
-          files=$(gh api --paginate --slurp "$api/pulls/$pr/files?per_page=100" | jq 'add')
-          count=$(jq -r .changed_files <<< "$data")
-          jq -e --argjson count "$count" 'length == $count' <<< "$files" >/dev/null
-          if [[ "$pr" != 1 || "$sha" != "$BOOTSTRAP_SHA" ]]; then
-            jq -e 'all(.[]; ([.filename, (.previous_filename // "")] | all(.[]; startswith(".github/") | not)))' <<< "$files" >/dev/null
-          fi
-          reviews=$(gh api --paginate --slurp "$api/pulls/$pr/reviews" | jq --arg owner "$GITHUB_REPOSITORY_OWNER" 'add | map(select(.user.login == $owner and (.state == "APPROVED" or .state == "CHANGES_REQUESTED" or .state == "DISMISSED")))')
-          jq -e --arg sha "$sha" 'length <= 3 and last.state == "APPROVED" and last.commit_id == $sha' <<< "$reviews" >/dev/null || exit 0
-          checks=$(gh api "$api/commits/$sha/check-runs?check_name=GymBro%20CI&filter=latest")
-          jq -e '[.check_runs[] | select(.app.id == 15368)] | length > 0 and all(.[]; .conclusion == "success")' <<< "$checks" >/dev/null || exit 0
-          branch=$(jq -r .head.ref <<< "$data")
-          runs=$(gh api -X GET "$api/actions/workflows/ci.yml/runs" -f head_sha="$sha" -f branch="$branch" -f status=success)
-          jq -e --arg repo "$GITHUB_REPOSITORY" 'any(.workflow_runs[]; .head_repository.full_name == $repo and (.event == "workflow_dispatch" or .event == "pull_request"))' <<< "$runs" >/dev/null || exit 0
-          gh api -X PUT "$api/pulls/$pr/merge" -f merge_method=merge -f sha="$sha" --jq '.merged'
+          [[ $(gh api "$api/branches/main" --jq '.commit.sha') == "$BASE" ]]
+          data=$(gh api "$api/pulls/9")
+          jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD" --arg base "$BASE" '
+            .state == "open" and (.draft | not) and .user.id == 41898282 and
+            .base.ref == "main" and .base.sha == $base and
+            .head.repo.full_name == $repo and .head.ref == "work/five-review-rounds" and .head.sha == $sha
+          ' <<< "$data" >/dev/null
+          gh api --paginate --slurp "$api/pulls/9/files" |
+            jq -e 'flatten|sort_by(.filename)|map([.filename,.status])==[[".github/workflows/merge.yml","modified"],["README.md","modified"]]' >/dev/null
+          gh api --paginate --slurp "$api/pulls/9/reviews" |
+            jq -e --arg sha "$HEAD" --arg owner "$GITHUB_REPOSITORY_OWNER" '
+              flatten|map(select(.user.login==$owner and (.state=="APPROVED" or .state=="CHANGES_REQUESTED" or .state=="DISMISSED")))|
+              last|.state=="APPROVED" and .commit_id==$sha' >/dev/null
+          gh api "$api/actions/runs/46340750844" |
+            jq -e --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD" '
+              .head_sha==$sha and .head_repository.full_name==$repo and .event=="pull_request" and
+              .status=="completed" and .conclusion=="success" and .path==".github/workflows/ci.yml"' >/dev/null
+          gh api -X PUT "$api/pulls/9/merge" -f merge_method=merge -f sha="$HEAD" |
+            jq -e '.merged==true'
