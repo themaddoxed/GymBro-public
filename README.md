@@ -38,3 +38,5 @@
 - `src/styles.css` — оформление каркаса и размеры целей касания.
 - `src/App.test.tsx` — проверки отображения и активного пункта навигации.
 - `e2e/navigation.spec.ts` — сценарии переходов и прямого входа.
+
+The merge workflow allows up to five review rounds per pull request.
