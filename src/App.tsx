@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react'
 import { NavLink, Navigate, Route, Routes } from 'react-router'
+import { ExerciseCatalog } from './ExerciseCatalog'
 import { WorkoutRepository } from './storage/workoutRepository'
 
 const sections = [
-  { path: '/', title: 'Сегодня', emptyMessage: 'План тренировки пока недоступен.' },
-  { path: '/progress', title: 'Прогресс', emptyMessage: 'История тренировок пока пуста.' },
-  { path: '/exercises', title: 'Упражнения', emptyMessage: 'Каталог упражнений пока недоступен.' },
+  { path: '/', title: 'Сегодня', content: <TodayStorage emptyMessage="План тренировки пока недоступен." /> },
+  { path: '/progress', title: 'Прогресс', content: <p className="empty-message">История тренировок пока пуста.</p> },
+  { path: '/exercises', title: 'Упражнения', content: <ExerciseCatalog /> },
 ]
 
 function TodayStorage({ emptyMessage }: { emptyMessage: string }) {
@@ -50,18 +51,14 @@ export function App() {
       <header className="brand">GymBro</header>
       <main>
         <Routes>
-          {sections.map(({ path, title, emptyMessage }) => (
+          {sections.map(({ path, title, content }) => (
             <Route
               key={path}
               path={path}
               element={
                 <>
                   <h1>{title}</h1>
-                  {path === '/' ? (
-                    <TodayStorage emptyMessage={emptyMessage} />
-                  ) : (
-                    <p className="empty-message">{emptyMessage}</p>
-                  )}
+                  {content}
                 </>
               }
             />
