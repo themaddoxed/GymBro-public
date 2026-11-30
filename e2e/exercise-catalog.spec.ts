@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { catalogVersion, getCatalog } from '../src/catalog'
 
-test('serves eight exercise cards and the agreed warmup from the production build', async ({ page }) => {
+test('serves eight exercise cards and the warmup from the production build', async ({ page }) => {
   const outsideRequests: string[] = []
   await page.route('**/*', (route) => {
     if (new URL(route.request().url()).origin === new URL(page.url()).origin) return route.continue()
@@ -21,7 +21,11 @@ test('serves eight exercise cards and the agreed warmup from the production buil
   }
   await expect(page.getByText('Разминка плеч и кистей перед подтягиваниями', { exact: true })).toHaveCount(1)
   await expect(page.getByText('Встаньте прямо и опустите руки. Сделайте пять плавных кругов плечами вперёд и пять назад. Затем согните руки в локтях и сделайте по пять плавных кругов кистями в каждую сторону.', { exact: true })).toBeVisible()
-  await expect(page.getByText('Подтверждена устойчивость опоры в направлении тяги')).toBeVisible()
+  const rowCard = cards.filter({ has: page.getByText('Горизонтальная тяга на устойчивой опоре', { exact: true }) })
+  await expect(rowCard.getByText('Оборудование — Опора подходящей высоты с перекладиной или рукоятями для хвата.', { exact: true })).toBeVisible()
+  await expect(rowCard.getByText('Подтверждена устойчивость опоры в направлении тяги', { exact: true })).toBeVisible()
+  await expect(rowCard.getByText('Подходит закреплённая перекладина или другая опора, пригодность которой подтверждена для нагрузки в направлении тяги.')).toBeVisible()
+  await expect(rowCard.getByText('Отдельные напольные брусья без такого подтверждения использовать нельзя.')).toBeVisible()
   await expect(page.getByText('Верхняя позиция доступна с опоры без прыжка')).toBeVisible()
   expect(outsideRequests).toEqual([])
 })
