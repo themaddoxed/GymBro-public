@@ -12,8 +12,13 @@ type TodayData = {
   workout?: Workout
 }
 
-async function loadToday(repository: WorkoutRepository): Promise<TodayData> {
-  await repository.open()
+async function loadToday(
+  repository: WorkoutRepository,
+  known: { profileId?: string; sessionId?: string } = {},
+): Promise<TodayData> {
+  if (known.sessionId) return { repository, workout: await repository.readSession(known.sessionId) }
+  if (known.profileId) return { repository, workout: await repository.readOpenSession(known.profileId) }
+
   const profile = await repository.getProfile()
   if (!profile) return { repository }
 
@@ -32,7 +37,7 @@ export function Today() {
   useEffect(() => {
     const repository = new WorkoutRepository()
     let current = true
-    loadToday(repository).then(
+    repository.open().then(() => loadToday(repository)).then(
       (result) => { if (current) setData(result) },
       () => { if (current) setStatus('failed') },
     )
@@ -76,7 +81,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const sessionRevision = workout?.session.revision
 
   useEffect(() => {
-    if (!profileId) return
     const requestVisibleSnapshot = () => {
       if (document.visibilityState === 'visible') requestResume((previous) => previous + 1)
     }
@@ -86,14 +90,13 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       document.removeEventListener('visibilitychange', requestVisibleSnapshot)
       window.removeEventListener('focus', requestVisibleSnapshot)
     }
-  }, [profileId])
+  }, [])
 
   useEffect(() => {
-    if (!profileId || busy || writing.current || resumeRequest === readResumeRequest.current) return
+    if (busy || writing.current || resumeRequest === readResumeRequest.current) return
     let current = true
     const writeAtStart = writeSequence.current
-    const snapshot = sessionId ? repository.readSession(sessionId) : repository.readOpenSession(profileId)
-    void snapshot.then((result) => {
+    void loadToday(repository, { profileId, sessionId }).then(({ profile, calibration, workout: result }) => {
       if (!current) return
       // A local operation may have started before React committed the busy state.
       if (writeSequence.current !== writeAtStart) {
@@ -101,6 +104,12 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         return
       }
       readResumeRequest.current = resumeRequest
+      if (profile) {
+        setProfile(profile)
+        setCalibration(calibration)
+        setSettingUp(false)
+        setIssue(undefined)
+      }
       if (!result || (sessionRevision !== undefined && result.session.revision <= sessionRevision)) return
 
       setIssue(undefined)
