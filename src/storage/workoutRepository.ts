@@ -195,6 +195,10 @@ export class WorkoutRepository {
     return this.db.profiles.toCollection().first()
   }
 
+  async getCalibration(id: string): Promise<Calibration | undefined> {
+    return this.db.calibrations.get(id)
+  }
+
   async saveProfile(profile: Profile, initialCalibration?: Calibration): Promise<void> {
     const { profiles, calibrations } = this.db
     await this.db.transaction('rw', profiles, calibrations, async () => {
