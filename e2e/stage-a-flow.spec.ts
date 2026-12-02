@@ -341,3 +341,53 @@ test('retains the input on a failed set transaction and saves it once on retry',
   expect(retried.setLogs).toMatchObject([{ id: failed.sessions[0].currentSetId, actualReps: 2 }])
   expect(retried.sessions[0].revision).toBe(failed.sessions[0].revision + 1)
 })
+
+test('refreshes the saved phase and cursor when returning to a tab with an open session', async ({ page, context }) => {
+  await setupProfile(page)
+  await confirmReadiness(page)
+  await confirmWarmup(page)
+  const other = await context.newPage()
+  await other.clock.setFixedTime(new Date(time))
+  await other.goto('/')
+  await expect(other.getByRole('heading', { name: 'Подход 1 из 5' })).toBeVisible()
+
+  // Simulate tab visibility. Actions in both tabs use the same real IndexedDB.
+  async function setVisibility(visibility: DocumentVisibilityState) {
+    await page.evaluate((value) => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+      document.dispatchEvent(new Event('visibilitychange'))
+    }, visibility)
+  }
+
+  const input = page.getByRole('spinbutton')
+  await input.fill('2')
+  const firstSet = await readDatabase(page)
+  await setVisibility('hidden')
+  await setVisibility('visible')
+  expect(await readDatabase(page)).toEqual(firstSet)
+  await expect(input).toHaveValue('2')
+
+  await setVisibility('hidden')
+  await other.getByRole('spinbutton').fill('1')
+  await other.getByRole('button', { name: 'Подтвердить подход' }).click()
+  await expect(other.getByRole('timer')).toHaveText('2:00')
+  const resting = await readDatabase(other)
+  await expect(input).toHaveValue('2')
+  await setVisibility('visible')
+  await expect(page.getByRole('timer'), 'tab A restores the timer saved by tab B').toHaveText('2:00', { timeout: 3_000 })
+  await expect(page.getByText('Следующий подход: 2', { exact: true })).toBeVisible()
+  await expect(page.getByRole('spinbutton')).toHaveCount(0)
+  expect(await readDatabase(page)).toEqual(resting)
+
+  await setVisibility('hidden')
+  await other.getByRole('button', { name: 'Завершить досрочно' }).click()
+  await other.getByRole('button', { name: 'Сохранить итог' }).click()
+  await expect(other.getByRole('status')).toHaveText('Результат сохранён на этом устройстве.')
+  const saved = await readDatabase(other)
+  await expect(page.getByRole('heading', { name: 'Отдых' })).toBeVisible()
+  await setVisibility('visible')
+  await expect(page, 'tab A opens the result saved by tab B').toHaveURL(other.url(), { timeout: 3_000 })
+  await expect(page.getByRole('status')).toHaveText('Результат сохранён на этом устройстве.')
+  await expect(page.getByText('Всего повторений: 1', { exact: true })).toBeVisible()
+  expect(await readDatabase(page)).toEqual(saved)
+})

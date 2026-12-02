@@ -18,8 +18,9 @@ body {
   min-height: 100vh;
   min-height: 100dvh;
   margin-inline: auto;
-  padding: 1rem;
+  padding: min(1rem, 16px);
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto 1fr auto;
   gap: 1.5rem;
 }
@@ -32,12 +33,13 @@ h1 {
   margin: 0 0 0.75rem;
   line-height: 1.15;
   overflow-wrap: anywhere;
+  hyphens: auto;
 }
 
 .empty-message,
 .workout-card {
   margin: 0;
-  padding: 1rem;
+  padding: min(1rem, 16px);
   border: 1px solid var(--border);
   border-radius: 0.75rem;
   background: var(--surface);
@@ -45,7 +47,10 @@ h1 {
 
 .workout-card {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.75rem;
+  overflow-wrap: anywhere;
+  hyphens: auto;
 }
 
 .workout-card :is(h2, p) {
@@ -65,6 +70,7 @@ h1 {
 
 .workout-card :is(button, input) {
   box-sizing: border-box;
+  min-inline-size: 0;
   min-height: 44px;
   border: 1px solid var(--border);
   border-radius: 0.5rem;
@@ -118,7 +124,7 @@ h1 {
 
 .tabs {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 6rem), 1fr));
   gap: 0.25rem;
   padding: 0.25rem;
   border: 1px solid var(--border);

@@ -67,12 +67,59 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [finishingEarly, setFinishingEarly] = useState(false)
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState<{ message: string; conflict: boolean }>()
+  const [resumeRequest, requestResume] = useState(0)
   const writing = useRef(false)
+  const writeSequence = useRef(0)
+  const readResumeRequest = useRef(0)
   const navigate = useNavigate()
+  const sessionId = workout?.session.id
+  const sessionRevision = workout?.session.revision
+
+  useEffect(() => {
+    if (!sessionId) return
+    const requestVisibleSnapshot = () => {
+      if (document.visibilityState === 'visible') requestResume((previous) => previous + 1)
+    }
+    document.addEventListener('visibilitychange', requestVisibleSnapshot)
+    window.addEventListener('focus', requestVisibleSnapshot)
+    return () => {
+      document.removeEventListener('visibilitychange', requestVisibleSnapshot)
+      window.removeEventListener('focus', requestVisibleSnapshot)
+    }
+  }, [sessionId])
+
+  useEffect(() => {
+    if (!sessionId || sessionRevision === undefined || busy || writing.current || resumeRequest === readResumeRequest.current) return
+    let current = true
+    const writeAtStart = writeSequence.current
+    void repository.readSession(sessionId).then((result) => {
+      if (!current) return
+      // A local operation may have started before React committed the busy state.
+      if (writeSequence.current !== writeAtStart) {
+        requestResume((previous) => previous + 1)
+        return
+      }
+      readResumeRequest.current = resumeRequest
+      if (!result || result.session.revision <= sessionRevision) return
+
+      setIssue(undefined)
+      setFinishingEarly(false)
+      if (result.session.phase === 'summary') {
+        void navigate(`/workouts/${encodeURIComponent(sessionId)}`, { replace: true })
+      } else {
+        setWorkout(result)
+      }
+    }, () => {
+      // Keep the last snapshot and allow retry on the next activation.
+      if (current) readResumeRequest.current = resumeRequest
+    })
+    return () => { current = false }
+  }, [busy, navigate, repository, resumeRequest, sessionId, sessionRevision])
 
   async function run(operation: () => Promise<void>, failure = 'Не удалось сохранить. Повторите попытку.') {
     if (writing.current) return
     writing.current = true
+    writeSequence.current += 1
     setBusy(true)
     setIssue(undefined)
     try {
