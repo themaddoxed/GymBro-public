@@ -67,6 +67,14 @@ function resultRows(page: Page) {
   return page.getByRole('list', { name: 'Результаты подходов' }).getByRole('listitem')
 }
 
+// Simulate tab visibility. Actions in both tabs use the same real IndexedDB.
+async function setVisibility(page: Page, visibility: DocumentVisibilityState) {
+  await page.evaluate((value) => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, visibility)
+}
+
 test('Today saves five explicitly confirmed pull-up sets and reopens the exact saved result', async ({ page, context, baseURL }) => {
   const externalRequests: string[] = []
   await context.route('**/*', (route) => {
@@ -351,43 +359,65 @@ test('refreshes the saved phase and cursor when returning to a tab with an open 
   await other.goto('/')
   await expect(other.getByRole('heading', { name: 'Подход 1 из 5' })).toBeVisible()
 
-  // Simulate tab visibility. Actions in both tabs use the same real IndexedDB.
-  async function setVisibility(visibility: DocumentVisibilityState) {
-    await page.evaluate((value) => {
-      Object.defineProperty(document, 'visibilityState', { configurable: true, value })
-      document.dispatchEvent(new Event('visibilitychange'))
-    }, visibility)
-  }
-
   const input = page.getByRole('spinbutton')
   await input.fill('2')
   const firstSet = await readDatabase(page)
-  await setVisibility('hidden')
-  await setVisibility('visible')
+  await setVisibility(page, 'hidden')
+  await setVisibility(page, 'visible')
   expect(await readDatabase(page)).toEqual(firstSet)
   await expect(input).toHaveValue('2')
 
-  await setVisibility('hidden')
+  await setVisibility(page, 'hidden')
   await other.getByRole('spinbutton').fill('1')
   await other.getByRole('button', { name: 'Подтвердить подход' }).click()
   await expect(other.getByRole('timer')).toHaveText('2:00')
   const resting = await readDatabase(other)
   await expect(input).toHaveValue('2')
-  await setVisibility('visible')
+  await setVisibility(page, 'visible')
   await expect(page.getByRole('timer'), 'tab A restores the timer saved by tab B').toHaveText('2:00', { timeout: 3_000 })
   await expect(page.getByText('Следующий подход: 2', { exact: true })).toBeVisible()
   await expect(page.getByRole('spinbutton')).toHaveCount(0)
   expect(await readDatabase(page)).toEqual(resting)
 
-  await setVisibility('hidden')
+  await setVisibility(page, 'hidden')
   await other.getByRole('button', { name: 'Завершить досрочно' }).click()
   await other.getByRole('button', { name: 'Сохранить итог' }).click()
   await expect(other.getByRole('status')).toHaveText('Результат сохранён на этом устройстве.')
   const saved = await readDatabase(other)
   await expect(page.getByRole('heading', { name: 'Отдых' })).toBeVisible()
-  await setVisibility('visible')
+  await setVisibility(page, 'visible')
   await expect(page, 'tab A opens the result saved by tab B').toHaveURL(other.url(), { timeout: 3_000 })
   await expect(page.getByRole('status')).toHaveText('Результат сохранён на этом устройстве.')
   await expect(page.getByText('Всего повторений: 1', { exact: true })).toBeVisible()
   expect(await readDatabase(page)).toEqual(saved)
+})
+
+test('discovers a workout started in another tab while Today was on the start screen', async ({ page, context }) => {
+  await setupProfile(page)
+  const start = page.getByRole('button', { name: 'Начать', exact: true })
+  await expect(start).toBeVisible()
+  expect((await readDatabase(page)).sessions).toEqual([])
+  await setVisibility(page, 'hidden')
+
+  const other = await context.newPage()
+  await other.clock.setFixedTime(new Date(time))
+  await other.goto('/')
+  await confirmReadiness(other)
+  await confirmWarmup(other)
+  await other.getByRole('spinbutton').fill('1')
+  await other.getByRole('button', { name: 'Подтвердить подход' }).click()
+  await expect(other.getByRole('timer')).toHaveText('2:00')
+  const resting = await readDatabase(other)
+  expect(resting.sessions).toHaveLength(1)
+  expect(resting.setLogs).toHaveLength(1)
+  expect(resting.timers).toHaveLength(1)
+
+  await expect(start).toBeVisible()
+  await page.clock.setFixedTime(new Date(time + 30_000))
+  await setVisibility(page, 'visible')
+  await expect(page.getByRole('timer'), 'tab A discovers the workout started in tab B').toHaveText('1:30', { timeout: 3_000 })
+  await expect(page.getByText('Следующий подход: 2', { exact: true })).toBeVisible()
+  await expect(page.getByText('Всего повторений: 1', { exact: true })).toBeVisible()
+  await expect(start).toHaveCount(0)
+  expect(await readDatabase(page)).toEqual(resting)
 })

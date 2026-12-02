@@ -17,11 +17,10 @@ async function loadToday(repository: WorkoutRepository): Promise<TodayData> {
   const profile = await repository.getProfile()
   if (!profile) return { repository }
 
-  const [calibration, open] = await Promise.all([
+  const [calibration, workout] = await Promise.all([
     repository.getCalibration(profile.currentCalibrationId),
-    repository.getOpenSession(profile.id),
+    repository.readOpenSession(profile.id),
   ])
-  const workout = open && await repository.readSession(open.id)
   return { repository, profile, calibration, workout }
 }
 
@@ -72,11 +71,12 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const writeSequence = useRef(0)
   const readResumeRequest = useRef(0)
   const navigate = useNavigate()
+  const profileId = profile?.id
   const sessionId = workout?.session.id
   const sessionRevision = workout?.session.revision
 
   useEffect(() => {
-    if (!sessionId) return
+    if (!profileId) return
     const requestVisibleSnapshot = () => {
       if (document.visibilityState === 'visible') requestResume((previous) => previous + 1)
     }
@@ -86,13 +86,14 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       document.removeEventListener('visibilitychange', requestVisibleSnapshot)
       window.removeEventListener('focus', requestVisibleSnapshot)
     }
-  }, [sessionId])
+  }, [profileId])
 
   useEffect(() => {
-    if (!sessionId || sessionRevision === undefined || busy || writing.current || resumeRequest === readResumeRequest.current) return
+    if (!profileId || busy || writing.current || resumeRequest === readResumeRequest.current) return
     let current = true
     const writeAtStart = writeSequence.current
-    void repository.readSession(sessionId).then((result) => {
+    const snapshot = sessionId ? repository.readSession(sessionId) : repository.readOpenSession(profileId)
+    void snapshot.then((result) => {
       if (!current) return
       // A local operation may have started before React committed the busy state.
       if (writeSequence.current !== writeAtStart) {
@@ -100,12 +101,13 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         return
       }
       readResumeRequest.current = resumeRequest
-      if (!result || result.session.revision <= sessionRevision) return
+      if (!result || (sessionRevision !== undefined && result.session.revision <= sessionRevision)) return
 
       setIssue(undefined)
+      setCheckingReadiness(false)
       setFinishingEarly(false)
       if (result.session.phase === 'summary') {
-        void navigate(`/workouts/${encodeURIComponent(sessionId)}`, { replace: true })
+        void navigate(`/workouts/${encodeURIComponent(result.session.id)}`, { replace: true })
       } else {
         setWorkout(result)
       }
@@ -114,7 +116,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       if (current) readResumeRequest.current = resumeRequest
     })
     return () => { current = false }
-  }, [busy, navigate, repository, resumeRequest, sessionId, sessionRevision])
+  }, [busy, navigate, profileId, repository, resumeRequest, sessionId, sessionRevision])
 
   async function run(operation: () => Promise<void>, failure = 'Не удалось сохранить. Повторите попытку.') {
     if (writing.current) return
