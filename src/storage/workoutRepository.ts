@@ -195,6 +195,10 @@ export class WorkoutRepository {
     return this.db.profiles.toCollection().first()
   }
 
+  async getCalibration(id: string): Promise<Calibration | undefined> {
+    return this.db.calibrations.get(id)
+  }
+
   async saveProfile(profile: Profile, initialCalibration?: Calibration): Promise<void> {
     const { profiles, calibrations } = this.db
     await this.db.transaction('rw', profiles, calibrations, async () => {
@@ -268,15 +272,28 @@ export class WorkoutRepository {
   }
 
   async getOpenSession(profileId: string): Promise<Session | undefined> {
-    const session = await this.db.sessions.where('openProfileId').equals(profileId).first()
+    const session = await this.findOpenSession(profileId)
     return session && toSession(session)
   }
 
-  async readSession(sessionId: string) {
+  readSession(sessionId: string) {
+    return this.readSessionSnapshot(() => this.db.sessions.get(sessionId))
+  }
+
+  readOpenSession(profileId: string) {
+    return this.readSessionSnapshot(() => this.findOpenSession(profileId))
+  }
+
+  private findOpenSession(profileId: string) {
+    return this.db.sessions.where('openProfileId').equals(profileId).first()
+  }
+
+  private readSessionSnapshot(findSession: () => Promise<StoredSession | undefined>) {
     const { sessions, setLogs, timers, feedback } = this.db
     return this.db.transaction('r', sessions, setLogs, timers, feedback, async () => {
-      const session = await sessions.get(sessionId)
+      const session = await findSession()
       if (!session) return undefined
+      const sessionId = session.id
       return {
         session: toSession(session),
         sets: await setLogs.where('sessionId').equals(sessionId).toArray(),
