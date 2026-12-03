@@ -1,3 +1,4 @@
+import { pilotCatalogVersion } from '../catalog'
 import type { Calibration, PlanSnapshot, Profile } from '../storage/workoutRepository'
 
 export const approvedPlan = {
@@ -10,28 +11,6 @@ export const approvedPlan = {
 } as const
 
 const movementStandardId = 'pull-up-standard'
-const catalogVersion = 'gymbro-warmup-1'
-const warmupTitle = 'Разминка плеч и кистей перед подтягиваниями'
-
-// Published catalog versions retain their original cards. Source: docs/domain-and-warmup.md.
-const warmupCatalogs: Readonly<Record<string, {
-  readonly approvedTitle: string
-  readonly cards: readonly Readonly<{ title: string; instruction: string }>[]
-}>> = Object.freeze({
-  [catalogVersion]: Object.freeze({
-    approvedTitle: warmupTitle,
-    cards: Object.freeze([Object.freeze({
-      title: warmupTitle,
-      instruction: 'Встаньте прямо и опустите руки. Сделайте пять плавных кругов плечами вперёд и пять назад. Затем согните руки в локтях и сделайте по пять плавных кругов кистями в каждую сторону.',
-    })]),
-  }),
-})
-
-export function resolveWarmup(version: string) {
-  if (!Object.hasOwn(warmupCatalogs, version)) return undefined
-  const { approvedTitle, cards } = warmupCatalogs[version]
-  return cards.find(({ title }) => title === approvedTitle)
-}
 
 export function supportsApprovedPlan(profile: Profile, calibration: Calibration | undefined): calibration is Calibration {
   return calibration?.maxReps === approvedPlan.maxReps && calibration.movementStandardId === movementStandardId &&
@@ -64,7 +43,7 @@ export function createApprovedProfile(now: number, timezone: string): { profile:
 export function buildApprovedSnapshot(calibration: Calibration, sessionId: string): PlanSnapshot {
   const mainSets = Array.from({ length: approvedPlan.setCount }, () => approvedPlan.repsPerSet)
   return {
-    catalogVersion,
+    catalogVersion: pilotCatalogVersion,
     algorithmVersion: 'stage-a-1',
     prescriptionKey: 'pull-up-5x1',
     calibration: { ...calibration },
