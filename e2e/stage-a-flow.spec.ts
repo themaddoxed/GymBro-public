@@ -1,9 +1,8 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Calibration, Profile, ReadinessCheck, Session, SetLog, TimerState } from '../src/storage/workoutRepository'
+import approvedWarmup from '../fixtures/approved-warmup.json' with { type: 'json' }
 
 const time = Date.UTC(2026, 11, 2, 12)
-const warmupTitle = 'Разминка плеч и кистей перед подтягиваниями'
-const warmupInstruction = 'Встаньте прямо и опустите руки. Сделайте пять плавных кругов плечами вперёд и пять назад. Затем согните руки в локтях и сделайте по пять плавных кругов кистями в каждую сторону.'
 
 type StoredWorkoutData = {
   profiles: Profile[]
@@ -47,7 +46,7 @@ async function confirmReadiness(page: Page) {
   await expect(page.getByRole('heading', { name: 'Как вы себя чувствуете?' })).toBeVisible()
   await expect(page.getByRole('spinbutton')).toHaveCount(0)
   await page.getByRole('button', { name: 'Готов', exact: true }).click()
-  await expect(page.getByRole('heading', { name: warmupTitle, exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: approvedWarmup.name, exact: true })).toBeVisible()
 }
 
 async function confirmWarmup(page: Page) {
@@ -75,7 +74,7 @@ async function setVisibility(page: Page, visibility: DocumentVisibilityState) {
   }, visibility)
 }
 
-test('Today saves five explicitly confirmed pull-up sets and reopens the exact saved result', async ({ page, context, baseURL }) => {
+test('opens the catalog, saves five confirmed pull-up sets and reloads the exact direct result', async ({ page, context, baseURL }) => {
   const externalRequests: string[] = []
   await context.route('**/*', (route) => {
     if (new URL(route.request().url()).origin === baseURL) return route.fallback()
@@ -93,8 +92,20 @@ test('Today saves five explicitly confirmed pull-up sets and reopens the exact s
   expect(setup.calibrations[0]).toMatchObject({ id: setup.profiles[0].currentCalibrationId, maxReps: 3 })
   expect(setup.sessions).toEqual([])
 
+  const tabs = page.getByRole('navigation', { name: 'Основные разделы' })
+  await tabs.getByRole('link', { name: 'Упражнения' }).click()
+  await expect(page).toHaveURL('/exercises')
+  await expect(page.getByRole('heading', { name: 'Упражнения' })).toBeVisible()
+  const catalogWarmupTitle = page.locator('summary').and(page.getByText(approvedWarmup.name, { exact: true }))
+  await expect(catalogWarmupTitle).toHaveCount(1)
+  await catalogWarmupTitle.click()
+  const catalogWarmup = page.locator('details').filter({ has: catalogWarmupTitle })
+  await expect(catalogWarmup.getByText(approvedWarmup.instructions, { exact: true })).toBeVisible()
+  await expect(catalogWarmup.getByRole('link')).toHaveAttribute('href', approvedWarmup.sourceUrl)
+  await tabs.getByRole('link', { name: 'Сегодня' }).click()
+
   await confirmReadiness(page)
-  await expect(page.getByText(warmupInstruction, { exact: true })).toBeVisible()
+  await expect(page.getByText(approvedWarmup.instructions, { exact: true })).toBeVisible()
   await expect(page.getByText('Всего повторений: 0', { exact: true })).toBeVisible()
   await expect(page.getByRole('spinbutton')).toHaveCount(0)
   const warmup = await readDatabase(page)
@@ -110,8 +121,8 @@ test('Today saves five explicitly confirmed pull-up sets and reopens the exact s
   expect(warmup.setLogs).toEqual([])
 
   await page.reload()
-  await expect(page.getByRole('heading', { name: warmupTitle, exact: true })).toBeVisible()
-  await expect(page.getByText(warmupInstruction, { exact: true })).toBeVisible()
+  await expect(page.getByRole('heading', { name: approvedWarmup.name, exact: true })).toBeVisible()
+  await expect(page.getByText(approvedWarmup.instructions, { exact: true })).toBeVisible()
   await confirmWarmup(page)
 
   for (let ordinal = 1; ordinal <= 5; ordinal++) {
@@ -160,10 +171,22 @@ test('Today saves five explicitly confirmed pull-up sets and reopens the exact s
 
   await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
   await expect(page.getByRole('heading', { name: 'Подтягивания' })).toBeVisible()
-  await page.goto(url)
-  await expect(page.getByRole('status')).toHaveText('Результат сохранён на этом устройстве.')
+  const directResult = await page.goto(url)
+  expect(directResult?.status()).toBe(200)
+  await expect(page).toHaveURL(url)
   await expect(page.locator('code')).toHaveText(started.id)
   await expect(page.getByText('Всего повторений: 5')).toBeVisible()
+
+  const reloadedResult = await page.reload()
+  expect(reloadedResult?.status()).toBe(200)
+  await expect(page).toHaveURL(url)
+  await expect(page.getByRole('heading', { name: 'Тренировка завершена', exact: true })).toBeVisible()
+  await expect(page.getByRole('status')).toHaveText('Результат сохранён на этом устройстве.')
+  await expect(page.locator('code')).toHaveText(started.id)
+  await expect(page.getByText('Подтверждённые подходы: 5 из 5')).toBeVisible()
+  await expect(page.getByText('Всего повторений: 5')).toBeVisible()
+  await expect(resultRows(page).locator('strong')).toHaveText(['1', '1', '1', '1', '1'])
+  expect(await readDatabase(page)).toEqual(saved)
   expect(externalRequests).toEqual([])
 })
 

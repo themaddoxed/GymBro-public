@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router'
 import { WorkoutConflictError, WorkoutRepository, type Calibration, type Profile } from '../storage/workoutRepository'
-import { approvedPlan, buildApprovedSnapshot, createApprovedProfile, resolveWarmup, supportsApprovedPlan, workoutLocalDate } from './stageA'
+import { resolveWarmup } from '../catalog'
+import { approvedPlan, buildApprovedSnapshot, createApprovedProfile, supportsApprovedPlan, workoutLocalDate } from './stageA'
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
 import { RestStep, SetStep } from './WorkoutSteps'
 
@@ -216,8 +217,8 @@ function TodayFlow({ repository, ...initial }: TodayData) {
 
     if (phase === 'warmup') return (
       <>
-        <h2>{warmup.title}</h2>
-        <p>{warmup.instruction}</p>
+        <h2>{warmup.nameRu}</h2>
+        <p>{warmup.instructionsRu}</p>
         <p>Всего повторений: {getResult(current).total}</p>
         <button type="button" disabled={busy} onClick={enterSet}>Разминка выполнена</button>
       </>
