@@ -349,9 +349,26 @@ test.describe('exercise changes at 360×800', () => {
     }
   }
 
-  test('keeps one skip when a second touch lands on the next set after commit', async ({ page }) => {
+  test('keeps one skip when a second touch lands on the next set after commit', ({ page }) =>
+    checkDoubleTouchSkip(page))
+
+  test('keeps one skip when the next exercise label wraps', async ({ page }) => {
+    await page.addInitScript(() => document.addEventListener('DOMContentLoaded', () => {
+      const style = document.createElement('style')
+      style.textContent = '#current-exercise { max-inline-size: 12rem }'
+      document.head.append(style)
+    }))
+    await checkDoubleTouchSkip(page, true)
+  })
+
+  async function checkDoubleTouchSkip(page: Page, wrappedTitle = false) {
     const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
     const input = page.getByRole('spinbutton')
+    const exerciseLabel = page.locator('#current-exercise')
+    const hitArea = (point: { x: number; y: number }) => skip.evaluate((button, { x, y }) => {
+      const { left, top, right, bottom } = button.getBoundingClientRect()
+      return { left, top, right, bottom, hit: button.contains(document.elementFromPoint(x, y)) }
+    }, point)
     await completePullUpsWithExtras(page)
     expect(await page.evaluate(() => [innerWidth, innerHeight, navigator.maxTouchPoints]))
       .toEqual([360, 800, 1])
@@ -360,7 +377,13 @@ test.describe('exercise changes at 360×800', () => {
       await expect(extrasStep(page, ordinal)).toBeVisible()
       await skip.scrollIntoViewIfNeeded()
       const box = (await skip.boundingBox())!
-      const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+      // On 7→8 the longer label can move the next button down one line.
+      // Choose the midpoint of the portion of the button common to both layouts.
+      const shift = ordinal === 7
+        ? await exerciseLabel.evaluate(label => parseFloat(getComputedStyle(label).lineHeight))
+        : 0
+      const point = { x: box.x + box.width / 2, y: box.y + (box.height + shift) / 2 }
+      expect(await hitArea(point), `Set ${ordinal} at ${JSON.stringify(point)}`).toMatchObject({ hit: true })
       const touchAt = performance.now()
       await page.touchscreen.tap(point.x, point.y)
       await expect(extrasStep(page, ordinal + 1)).toBeVisible()
@@ -372,8 +395,12 @@ test.describe('exercise changes at 360×800', () => {
         id: session.planSnapshot.sets[ordinal - 1].id, exerciseId: session.planSnapshot.sets[ordinal - 1].exerciseId,
         status: 'skipped', attempted: false, actualReps: null,
       }])
-      expect(await skip.evaluate((button, { x, y }) => button.contains(document.elementFromPoint(x, y)), point))
-        .toBe(true)
+      const nextHitArea = await hitArea(point)
+      if (wrappedTitle && ordinal === 7) {
+        expect(await exerciseLabel.evaluate(label => label.getBoundingClientRect().height)).toBe(2 * shift)
+        expect(nextHitArea.top - box.y).toBe(shift)
+      }
+      expect(nextHitArea, `Set ${ordinal + 1} at ${JSON.stringify(point)}`).toMatchObject({ hit: true })
 
       // Repeat the actual touch point after IndexedDB and the UI have both advanced.
       const remaining = 105 - (performance.now() - touchAt)
@@ -400,7 +427,7 @@ test.describe('exercise changes at 360×800', () => {
     expect(setLogs.filter(log => log.ordinal === 9)).toMatchObject([{
       id: session.planSnapshot.sets[8].id, exerciseId: 'squat_bodyweight', actualReps: 8, status: 'done',
     }])
-  })
+  }
 
   test('accepts a deliberate keyboard skip after a touch skip', async ({ page }) => {
     const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
