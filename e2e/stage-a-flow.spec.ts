@@ -33,11 +33,18 @@ async function readDatabase(page: Page): Promise<StoredWorkoutData> {
   })
 }
 
-async function setupProfile(page: Page) {
+async function openProfileSetup(page: Page) {
   await page.clock.setFixedTime(new Date(time))
   await page.goto('/')
   await page.getByRole('button', { name: 'Настроить профиль' }).click()
-  await expect(page.getByText('Текущий максимум: 3. Цель: 10. Оборудование: турник.')).toBeVisible()
+}
+
+async function setupProfile(page: Page) {
+  await openProfileSetup(page)
+  await expect(page.getByLabel('Текущий максимум, со слов пользователя')).toHaveValue('3')
+  await expect(page.getByLabel('Цель по подтягиваниям')).toHaveValue('10')
+  await expect(page.getByRole('checkbox', { name: 'Турник', exact: true })).toBeChecked()
+  await expect(page.getByRole('checkbox', { name: 'Турник рассчитан на нагрузку в висе' })).toBeChecked()
   await page.getByRole('button', { name: 'Сохранить профиль' }).click()
 }
 
@@ -66,6 +73,13 @@ function resultRows(page: Page) {
   return page.getByRole('list', { name: 'Результаты подходов' }).getByRole('listitem')
 }
 
+function expectNoWorkoutRecords(data: StoredWorkoutData) {
+  expect(data.readinessChecks).toEqual([])
+  expect(data.sessions).toEqual([])
+  expect(data.setLogs).toEqual([])
+  expect(data.timers).toEqual([])
+}
+
 // Simulate tab visibility. Actions in both tabs use the same real IndexedDB.
 async function setVisibility(page: Page, visibility: DocumentVisibilityState) {
   await page.evaluate((value) => {
@@ -88,7 +102,10 @@ test('opens the catalog, saves five confirmed pull-up sets and reloads the exact
   await expect(page.getByRole('spinbutton')).toHaveCount(0)
   const setup = await readDatabase(page)
   expect(setup.profiles).toHaveLength(1)
-  expect(setup.profiles[0]).toMatchObject({ initialBaseline: 3, goalReps: 10, equipment: ['pull-up-bar'] })
+  expect(setup.profiles[0]).toMatchObject({
+    initialBaseline: 3, goalReps: 10, equipment: ['pull-up-bar', 'separate-parallel-bars'],
+    capabilities: ['Перекладина допускает вертикальную нагрузку в висе'],
+  })
   expect(setup.calibrations[0]).toMatchObject({ id: setup.profiles[0].currentCalibrationId, maxReps: 3 })
   expect(setup.sessions).toEqual([])
 
@@ -117,6 +134,7 @@ test('opens the catalog, saves five confirmed pull-up sets and reloads the exact
     catalogVersion: 'gymbro-warmup-1', algorithmVersion: 'stage-a-1',
     calibration: setup.calibrations[0], mainSets: [1, 1, 1, 1, 1], restSeconds: 120,
   })
+  expect(plan.sets.map(({ targetReps }) => targetReps)).toEqual([1, 1, 1, 1, 1])
   expect(new Set(plan.sets.map(({ id }) => id)).size).toBe(5)
   expect(warmup.setLogs).toEqual([])
 
@@ -188,6 +206,188 @@ test('opens the catalog, saves five confirmed pull-up sets and reloads the exact
   await expect(resultRows(page).locator('strong')).toHaveText(['1', '1', '1', '1', '1'])
   expect(await readDatabase(page)).toEqual(saved)
   expect(externalRequests).toEqual([])
+})
+
+for (const { max, goal, target, reached } of [
+  { max: 0, goal: 10 }, { max: 1, goal: 10 }, { max: 2, goal: 10, target: 1 },
+  { max: 3, goal: 10, target: 1 }, { max: 9, goal: 10, target: 4 }, { max: 10, goal: 10, reached: true },
+  { max: 3, goal: 20, target: 1 }, { max: 9, goal: 20, target: 4 }, { max: 10, goal: 20 },
+  { max: 3, goal: 2, reached: true },
+]) {
+  test(`shows the first screen for maximum ${max} and goal ${goal} without recording a workout`, async ({ page }) => {
+    await openProfileSetup(page)
+    await page.getByLabel('Текущий максимум, со слов пользователя').fill(String(max))
+    await page.getByLabel('Цель по подтягиваниям').fill(String(goal))
+    await page.getByRole('button', { name: 'Сохранить профиль' }).click()
+    await expect(page.getByText(`${max} из ${goal}. Источник результата — со слов пользователя.`, { exact: true })).toBeVisible()
+    const saved = await readDatabase(page)
+    expect(saved.profiles).toMatchObject([{ initialBaseline: max, goalReps: goal }])
+    expect(saved.calibrations).toMatchObject([{ source: 'initial', maxReps: max, sourceSessionId: null }])
+    expectNoWorkoutRecords(saved)
+
+    if (target === undefined) {
+      await expect(page.getByRole('heading', { name: reached ? 'Цель достигнута' : 'Журнал тренировок' })).toBeVisible()
+      await expect(page.getByRole('button', { name: 'Начать', exact: true })).toHaveCount(0)
+      await page.getByRole('link', { name: 'Открыть журнал' }).click()
+      await expect(page).toHaveURL('/progress')
+      await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+      expect(await readDatabase(page)).toEqual(saved)
+      return
+    }
+
+    await expect(page.getByText(`5 подходов по ${target} ${target === 1 ? 'повторению' : 'повторения'}`)).toBeVisible()
+    await expect(page.getByText('Отдых между подходами: 120 секунд')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Начать', exact: true })).toBeVisible()
+    if (max === 9 && goal === 20) {
+      await confirmReadiness(page)
+      const { sessions } = await readDatabase(page)
+      expect(sessions).toMatchObject([{
+        planSnapshot: {
+          mainSets: [4, 4, 4, 4, 4], restSeconds: 120,
+          prescriptionKey: JSON.stringify(['pull-up', 'stage-a-1', saved.calibrations[0].id, [4, 4, 4, 4, 4], 120]),
+        },
+      }])
+      expect(sessions[0].planSnapshot.sets.map(({ targetReps }) => targetReps)).toEqual([4, 4, 4, 4, 4])
+      await confirmWarmup(page)
+      await expect(page.getByText('Повторений по плану: 4')).toBeVisible()
+    }
+  })
+}
+
+test('confirms edited equipment, capabilities and two slots after a non-blocking 48-hour warning', async ({ page }) => {
+  await openProfileSetup(page)
+  await expect(page.getByLabel('Часовой пояс')).toHaveValue('Europe/Moscow')
+  await expect(page.getByLabel('Занятий в неделю')).toHaveValue('3')
+  for (const [index, day] of [1, 3, 5].entries()) {
+    await expect(page.getByLabel(`День занятия ${index + 1}`)).toHaveValue(String(day))
+    await expect(page.getByLabel(`Время занятия ${index + 1}`)).toHaveValue('19:00')
+  }
+  await expect(page.getByText('Между занятиями меньше 48 часов.', { exact: false })).toHaveCount(0)
+
+  await page.getByLabel('Имя', { exact: true }).fill('Тестовый профиль')
+  await page.getByLabel('Часовой пояс').fill('Asia/Tokyo')
+  await page.getByRole('checkbox', { name: 'Турник', exact: true }).uncheck()
+  await expect(page.getByRole('checkbox', { name: 'Турник рассчитан на нагрузку в висе' })).toBeDisabled()
+  await page.getByRole('checkbox', { name: 'Отдельные брусья устойчивы при вертикальном упоре' }).check()
+  await page.getByLabel('Занятий в неделю').selectOption('2')
+  await expect(page.getByLabel('День занятия 3')).toHaveCount(0)
+  // The short gap crosses from Sunday to Monday.
+  await page.getByLabel('День занятия 2').selectOption('7')
+  await page.getByLabel('Время занятия 1').fill('18:30')
+  await page.getByLabel('Время занятия 2').fill('20:15')
+  await expect(page.getByRole('status')).toContainText('Между занятиями меньше 48 часов.')
+  await page.getByRole('button', { name: 'Сохранить профиль' }).click()
+
+  const checkProfile = async () => {
+    await expect(page.getByRole('heading', { name: 'Профиль Тестовый профиль' })).toBeVisible()
+    await expect(page.getByText('Часовой пояс: Asia/Tokyo', { exact: true })).toBeVisible()
+    await expect(page.getByText('Оборудование: Отдельные брусья', { exact: true })).toBeVisible()
+    await expect(page.getByText('Подтверждённые возможности: Обе стойки устойчивы при вертикальном упоре', { exact: true })).toBeVisible()
+    await expect(page.getByText('Занятий в неделю: 2. Пн 18:30, Вс 20:15', { exact: true })).toBeVisible()
+    await expect(page.getByRole('status')).toContainText('Между занятиями меньше 48 часов.')
+    await expect(page.getByText('Для старта нужен турник с подтверждённой нагрузкой в висе.')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Начать', exact: true })).toHaveCount(0)
+  }
+  await checkProfile()
+  const saved = await readDatabase(page)
+  expect(saved.profiles).toMatchObject([{
+    name: 'Тестовый профиль', timezone: 'Asia/Tokyo', equipment: ['separate-parallel-bars'],
+    capabilities: ['Обе стойки устойчивы при вертикальном упоре'],
+  }])
+  expect(JSON.parse(String(saved.profiles[0].preferences.initialSchedule))).toEqual([
+    { weekday: 1, time: '18:30' }, { weekday: 7, time: '20:15' },
+  ])
+  expectNoWorkoutRecords(saved)
+  await page.reload()
+  await checkProfile()
+  expect(await readDatabase(page)).toEqual(saved)
+})
+
+test('blocks a pull-up plan when the bar capability is unchecked', async ({ page }) => {
+  await openProfileSetup(page)
+  await page.getByRole('checkbox', { name: 'Турник рассчитан на нагрузку в висе' }).uncheck()
+  await page.getByRole('button', { name: 'Сохранить профиль' }).click()
+  await expect(page.getByText('Для старта нужен турник с подтверждённой нагрузкой в висе.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Начать', exact: true })).toHaveCount(0)
+  expectNoWorkoutRecords(await readDatabase(page))
+})
+
+test('keeps entered values and writes no profile on invalid maximum, goal, timezone or schedule', async ({ page }) => {
+  await openProfileSetup(page)
+  const save = page.getByRole('button', { name: 'Сохранить профиль' })
+  const max = page.getByLabel('Текущий максимум, со слов пользователя')
+  const goal = page.getByLabel('Цель по подтягиваниям')
+  const timezone = page.getByLabel('Часовой пояс')
+  const day = page.getByLabel('День занятия 2')
+  const slotTime = page.getByRole('textbox', { name: 'Время занятия 2' })
+  await page.getByLabel('Имя', { exact: true }).fill('Тестовый профиль')
+  for (const { field, invalid, valid, message } of [
+    { field: max, invalid: '-1', valid: '3', message: 'Максимум должен быть целым числом от нуля' },
+    { field: goal, invalid: '0', valid: '10', message: 'Цель должна быть положительным целым числом' },
+    { field: goal, invalid: '2.5', valid: '10', message: 'Цель должна быть положительным целым числом' },
+    { field: goal, invalid: '', valid: '10', message: 'Цель должна быть положительным целым числом' },
+    { field: timezone, invalid: 'n/a', valid: 'UTC', message: 'Укажите действительный часовой пояс' },
+    { field: slotTime, invalid: '24:00', valid: '19:00', message: 'Укажите время в формате ЧЧ:ММ' },
+  ]) {
+    await field.fill(invalid)
+    await save.click()
+    await expect(page.getByRole('alert')).toContainText(message)
+    await expect(field).toHaveValue(invalid)
+    await field.fill(valid)
+  }
+  await day.selectOption('1')
+  await save.click()
+  await expect(page.getByRole('alert')).toHaveText('Выберите разные дни недели для занятий')
+  await expect(page.getByLabel('Имя', { exact: true })).toHaveValue('Тестовый профиль')
+  const invalid = await readDatabase(page)
+  expect(invalid.profiles).toEqual([])
+  expect(invalid.calibrations).toEqual([])
+  expectNoWorkoutRecords(invalid)
+
+  await day.selectOption('3')
+  await save.click()
+  await expect(page.getByRole('heading', { name: 'Подтягивания' })).toBeVisible()
+  const saved = await readDatabase(page)
+  expect(saved.profiles).toMatchObject([{ name: 'Тестовый профиль', timezone: 'UTC' }])
+  expectNoWorkoutRecords(saved)
+})
+
+test('opens the old pilot profile and starts a workout without changing the saved profile', async ({ page }) => {
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Настроить профиль' })).toBeVisible()
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('gymbro')
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    try {
+      const tx = db.transaction(['profiles', 'calibrations'], 'readwrite')
+      const done = new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve()
+        tx.onabort = () => reject(tx.error)
+      })
+      const id = crypto.randomUUID()
+      tx.objectStore('calibrations').add({
+        id, source: 'initial', maxReps: 3, movementStandardId: 'pull-up-standard', recordedAt: Date.now(), sourceSessionId: null,
+      } satisfies Calibration)
+      tx.objectStore('profiles').add({
+        id: crypto.randomUUID(), name: 'Локальный профиль', timezone: 'UTC', equipment: ['pull-up-bar'], capabilities: [],
+        goalReps: 10, initialBaseline: 3, currentCalibrationId: id, preferences: {},
+      } satisfies Profile)
+      await done
+    } finally {
+      db.close()
+    }
+  })
+  const old = await readDatabase(page)
+  await page.reload()
+  await expect(page.getByText('5 подходов по 1 повторению')).toBeVisible()
+  await confirmReadiness(page)
+  const started = await readDatabase(page)
+  expect(started.profiles).toEqual(old.profiles)
+  expect(started.calibrations).toEqual(old.calibrations)
+  expect(started.sessions).toMatchObject([{ phase: 'warmup', planSnapshot: { mainSets: [1, 1, 1, 1, 1] } }])
 })
 
 test('keeps a confirmed zero, an absolute rest deadline and its next-set cursor across reloads', async ({ page }) => {

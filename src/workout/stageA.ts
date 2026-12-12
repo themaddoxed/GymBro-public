@@ -2,18 +2,11 @@ import { pilotCatalogVersion } from '../catalog'
 import type { Calibration, PlanSnapshot, Profile } from '../storage/workoutRepository'
 
 const pullUpBar = 'pull-up-bar'
+const exerciseId = 'pull-up'
 const movementStandardId = 'pull-up-standard'
+const algorithmVersion = 'stage-a-1'
 const minutesPerDay = 24 * 60
 const minutesPerWeek = 7 * minutesPerDay
-
-export const approvedPlan = {
-  maxReps: 3,
-  goalReps: 10,
-  equipment: pullUpBar,
-  setCount: 5,
-  repsPerSet: 1,
-  restSeconds: 120,
-} as const
 
 export const equipmentOptions = [
   { value: pullUpBar, name: 'Турник', label: 'Турник рассчитан на нагрузку в висе', capability: 'Перекладина допускает вертикальную нагрузку в висе' },
@@ -25,9 +18,9 @@ export const weekdayOptions = [
   { value: 4, label: 'Чт' }, { value: 5, label: 'Пт' }, { value: 6, label: 'Сб' }, { value: 7, label: 'Вс' },
 ] as const
 
-type ScheduleSlot = { weekday: number; time: string }
+export type ScheduleSlot = { weekday: number; time: string }
 
-type InitialProfileInput = {
+export type InitialProfileInput = {
   name: string
   timezone: string
   maxReps: number
@@ -44,21 +37,22 @@ export function getInitialPlan(maxReps: number, goalReps: number) {
   if (maxReps < 2 || maxReps > 9) return { kind: 'manual', sets: null } as const
   return {
     kind: 'plan',
-    sets: Array.from({ length: approvedPlan.setCount }, () => Math.floor(maxReps / 2)),
-    restSeconds: approvedPlan.restSeconds,
+    sets: Array.from({ length: 5 }, () => Math.floor(maxReps / 2)),
+    restSeconds: 120,
   } as const
 }
 
-function checkSchedule(schedule: readonly ScheduleSlot[]) {
+export function checkSchedule(schedule: readonly ScheduleSlot[]) {
   if (schedule.length !== 2 && schedule.length !== 3) throw new RangeError('Выберите два или три занятия в неделю')
   const minutes = schedule.map(({ weekday, time }) => {
-    if (!weekdayOptions.some(({ value }) => value === weekday) || !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) {
-      throw new RangeError('Укажите день недели и время занятия')
-    }
+    if (!weekdayOptions.some(({ value }) => value === weekday)) throw new RangeError('Укажите день недели')
+    if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new RangeError('Укажите время в формате ЧЧ:ММ')
     const [hour, minute] = time.split(':').map(Number)
     return (weekday - 1) * minutesPerDay + hour * 60 + minute
   }).sort((a, b) => a - b)
-  if (new Set(minutes).size !== schedule.length) throw new RangeError('Занятия должны начинаться в разное время')
+  if (new Set(schedule.map(({ weekday }) => weekday)).size !== schedule.length) {
+    throw new RangeError('Выберите разные дни недели для занятий')
+  }
   return minutes.some((start, index) => {
     const next = index === minutes.length - 1 ? minutes[0] + minutesPerWeek : minutes[index + 1]
     return next - start < 2 * minutesPerDay
@@ -68,7 +62,12 @@ function checkSchedule(schedule: readonly ScheduleSlot[]) {
 export function createInitialProfile(input: InitialProfileInput, now: number) {
   const name = input.name.trim()
   if (!name) throw new RangeError('Укажите имя профиля')
-  new Intl.DateTimeFormat('ru', { timeZone: input.timezone })
+  const timezone = input.timezone.trim()
+  try {
+    new Intl.DateTimeFormat('ru', { timeZone: timezone })
+  } catch {
+    throw new RangeError('Укажите действительный часовой пояс, например Europe/Moscow')
+  }
   const initialPlan = getInitialPlan(input.maxReps, input.goalReps)
   const scheduleConflict = checkSchedule(input.schedule)
   const equipment = [...new Set(input.equipment)]
@@ -79,11 +78,6 @@ export function createInitialProfile(input: InitialProfileInput, now: number) {
   if (capabilities.some(item => !equipmentOptions.some(option => equipment.includes(option.value) && option.capability === item))) {
     throw new RangeError('Укажите оборудование для каждой подтверждённой возможности')
   }
-  const records = createProfileRecords({ ...input, name, equipment, capabilities }, now, { initialSchedule: JSON.stringify(input.schedule) })
-  return { ...records, initialPlan, scheduleConflict }
-}
-
-function createProfileRecords(input: Omit<InitialProfileInput, 'schedule'>, now: number, preferences: Profile['preferences'] = {}) {
   const calibration: Calibration = {
     id: crypto.randomUUID(),
     source: 'initial',
@@ -94,43 +88,55 @@ function createProfileRecords(input: Omit<InitialProfileInput, 'schedule'>, now:
   }
   const profile: Profile = {
     id: crypto.randomUUID(),
-    name: input.name,
-    timezone: input.timezone,
-    equipment: [...input.equipment],
-    capabilities: [...input.capabilities],
+    name,
+    timezone,
+    equipment,
+    capabilities,
     goalReps: input.goalReps,
     initialBaseline: calibration.maxReps,
     currentCalibrationId: calibration.id,
-    preferences,
+    preferences: { initialSchedule: JSON.stringify(input.schedule) },
   }
-  return { profile, calibration }
+  return { profile, calibration, initialPlan, scheduleConflict }
 }
 
-export function createApprovedProfile(now: number, timezone: string) {
-  return createProfileRecords({
-    name: 'Локальный профиль', timezone, maxReps: approvedPlan.maxReps, goalReps: approvedPlan.goalReps,
-    equipment: [approvedPlan.equipment], capabilities: [],
-  }, now)
+export function readInitialSchedule(profile: Profile): ScheduleSlot[] {
+  const stored = profile.preferences.initialSchedule
+  if (typeof stored !== 'string') return []
+  try {
+    const schedule: ScheduleSlot[] = JSON.parse(stored)
+    checkSchedule(schedule)
+    return schedule
+  } catch {
+    return []
+  }
 }
 
-export function supportsApprovedPlan(profile: Profile, calibration: Calibration | undefined): calibration is Calibration {
-  // The pilot screen still shows fixed targets. Keep its start gate aligned with the visible plan.
-  return calibration?.maxReps === approvedPlan.maxReps && calibration.movementStandardId === movementStandardId &&
-    profile.goalReps === approvedPlan.goalReps && profile.equipment.includes(approvedPlan.equipment)
+export function supportsPullUps(profile: Profile): boolean {
+  if (!profile.equipment.includes(pullUpBar)) return false
+  // The first pilot recorded the bar itself as confirmation before capabilities were editable.
+  return profile.preferences.initialSchedule === undefined || profile.capabilities.includes(equipmentOptions[0].capability)
 }
 
-export function buildApprovedSnapshot(calibration: Calibration, sessionId: string): PlanSnapshot {
-  const mainSets = Array.from({ length: approvedPlan.setCount }, () => approvedPlan.repsPerSet)
+export function getProfilePlan(profile: Profile, calibration: Calibration | undefined) {
+  if (calibration?.movementStandardId !== movementStandardId) return undefined
+  return getInitialPlan(calibration.maxReps, profile.goalReps)
+}
+
+type InitialPlan = Extract<ReturnType<typeof getInitialPlan>, { kind: 'plan' }>
+
+export function buildInitialSnapshot(calibration: Calibration, plan: InitialPlan, sessionId: string): PlanSnapshot {
+  const mainSets = [...plan.sets]
   return {
     catalogVersion: pilotCatalogVersion,
-    algorithmVersion: 'stage-a-1',
-    prescriptionKey: 'pull-up-5x1',
+    algorithmVersion,
+    prescriptionKey: JSON.stringify([exerciseId, algorithmVersion, calibration.id, mainSets, plan.restSeconds]),
     calibration: { ...calibration },
     mainSets,
-    restSeconds: approvedPlan.restSeconds,
+    restSeconds: plan.restSeconds,
     sets: mainSets.map((targetReps, index) => ({
       id: `${sessionId}:${index + 1}`,
-      exerciseId: 'pull-up',
+      exerciseId,
       movementStandardId,
       ordinal: index + 1,
       trackingUnit: 'reps',

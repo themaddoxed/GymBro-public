@@ -1,8 +1,11 @@
-import { useEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { Link, useNavigate } from 'react-router'
 import { WorkoutConflictError, WorkoutRepository, type Calibration, type Profile } from '../storage/workoutRepository'
 import { resolveWarmup } from '../catalog'
-import { approvedPlan, buildApprovedSnapshot, createApprovedProfile, supportsApprovedPlan, workoutLocalDate } from './stageA'
+import {
+  buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, getProfilePlan, readInitialSchedule,
+  supportsPullUps, weekdayOptions, workoutLocalDate, type ScheduleSlot,
+} from './stageA'
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
 import { RestStep, SetStep } from './WorkoutSteps'
 
@@ -156,7 +159,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     else setWorkout(result)
   }
 
-  function setup() {
+  function setup({ profile, calibration }: ReturnType<typeof createInitialProfile>) {
     return run(async () => {
       const existing = await repository.getProfile()
       if (existing) {
@@ -166,7 +169,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         setWorkout(data.workout)
         return
       }
-      const { profile, calibration } = createApprovedProfile(Date.now(), Intl.DateTimeFormat().resolvedOptions().timeZone)
       await repository.saveProfile(profile, calibration)
       setProfile(profile)
       setCalibration(calibration)
@@ -174,7 +176,9 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   }
 
   function confirmReadiness() {
-    if (!profile || !supportsApprovedPlan(profile, calibration)) return
+    if (!profile || !calibration || !supportsPullUps(profile)) return
+    const plan = getProfilePlan(profile, calibration)
+    if (plan?.kind !== 'plan') return
     return run(async () => {
       const open = await repository.getOpenSession(profile.id)
       if (open) {
@@ -186,7 +190,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         const session = await repository.startSession({
           id, profileId: profile.id, mode: 'standard', slotId: null, readinessCheckId, startedAt: now,
           timezoneAtStart: profile.timezone, localDate: workoutLocalDate(now, profile.timezone),
-          planSnapshot: buildApprovedSnapshot(calibration, id),
+          planSnapshot: buildInitialSnapshot(calibration, plan, id),
         }, { id: readinessCheckId, checkedAt: now, readiness: 'ready', painExerciseIds: [], resolvedPainEventIds: [] })
         setWorkout({ session, sets: [], timer: undefined, feedback: undefined })
       }
@@ -274,14 +278,19 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         <button type="button" onClick={() => setSettingUp(true)}>Настроить профиль</button>
       </>
     )
-    if (!profile) return (
+    if (!profile) return <ProfileSetup busy={busy} onSave={setup} />
+    const plan = getProfilePlan(profile, calibration)
+    const hasEquipment = supportsPullUps(profile)
+    if (plan?.kind !== 'plan' || !hasEquipment) return (
       <>
-        <h2>Настройка тренировки</h2>
-        <p>Текущий максимум: {approvedPlan.maxReps}. Цель: {approvedPlan.goalReps}. Оборудование: турник.</p>
-        <button type="button" disabled={busy} onClick={setup}>Сохранить профиль</button>
+        <h2>{plan?.kind === 'goal_complete' ? 'Цель достигнута' : 'Журнал тренировок'}</h2>
+        {plan?.kind === 'plan' && !hasEquipment &&
+          <p>Для старта нужен турник с подтверждённой нагрузкой в висе.</p>}
+        {!plan && <p>План тренировки пока недоступен.</p>}
+        <Link to="/progress">Открыть журнал</Link>
+        <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
-    if (!supportsApprovedPlan(profile, calibration)) return <p>План тренировки пока недоступен.</p>
     if (checkingReadiness) return (
       <>
         <h2>Как вы себя чувствуете?</h2>
@@ -294,9 +303,10 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     return (
       <>
         <h2>Подтягивания</h2>
-        <p>{approvedPlan.setCount} подходов по {approvedPlan.repsPerSet} повторению</p>
-        <p>Отдых между подходами: {approvedPlan.restSeconds} секунд</p>
+        <p>{plan.sets.length} подходов по {plan.sets[0]} {plan.sets[0] === 1 ? 'повторению' : 'повторения'}</p>
+        <p>Отдых между подходами: {plan.restSeconds} секунд</p>
         <button type="button" onClick={() => setCheckingReadiness(true)}>Начать</button>
+        <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
   }
@@ -310,5 +320,155 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           onClick={() => run(() => refreshWorkout(workout.session.id), 'Не удалось обновить состояние тренировки.')}>Обновить состояние</button>
       )}
     </section>
+  )
+}
+
+const suggestedSchedule: ScheduleSlot[] = [1, 3, 5].map((weekday) => ({ weekday, time: '19:00' }))
+const scheduleWarning = 'Между занятиями меньше 48 часов. Можно сохранить расписание или изменить дни и время.'
+
+function ProfileSetup({ busy, onSave }: {
+  busy: boolean
+  onSave: (records: ReturnType<typeof createInitialProfile>) => void
+}) {
+  const [schedule, setSchedule] = useState(suggestedSchedule)
+  const [scheduleCount, setScheduleCount] = useState(3)
+  const [equipment, setEquipment] = useState<string[]>(equipmentOptions.map(({ value }) => value))
+  const [capabilities, setCapabilities] = useState<string[]>([equipmentOptions[0].capability])
+  const [validationMessage, setValidationMessage] = useState('')
+  const visibleSchedule = schedule.slice(0, scheduleCount)
+  let scheduleConflict = false
+  try {
+    scheduleConflict = checkSchedule(visibleSchedule)
+  } catch {
+    // Report unfinished or invalid slots when the user confirms the form.
+  }
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    const fields = new FormData(event.currentTarget)
+    const numberField = (name: string) => {
+      const value = String(fields.get(name) ?? '').trim()
+      return value ? Number(value) : NaN
+    }
+    let records: ReturnType<typeof createInitialProfile>
+    try {
+      records = createInitialProfile({
+        name: String(fields.get('name') ?? ''),
+        timezone: String(fields.get('timezone') ?? ''),
+        maxReps: numberField('maxReps'),
+        goalReps: numberField('goalReps'),
+        equipment,
+        capabilities,
+        schedule: visibleSchedule,
+      }, Date.now())
+    } catch (error) {
+      setValidationMessage(error instanceof RangeError ? error.message : 'Проверьте значения профиля.')
+      return
+    }
+    setValidationMessage('')
+    onSave(records)
+  }
+
+  function updateSlot(index: number, patch: Partial<ScheduleSlot>) {
+    setSchedule((previous) => previous.map((slot, position) => position === index ? { ...slot, ...patch } : slot))
+  }
+
+  return (
+    <>
+      <h2>Настройка тренировки</h2>
+      <form className="workout-form" noValidate onSubmit={submit}>
+        <label htmlFor="profile-name">Имя</label>
+        <input id="profile-name" name="name" defaultValue="Локальный профиль" required />
+        <label htmlFor="profile-max">Текущий максимум, со слов пользователя</label>
+        <input id="profile-max" name="maxReps" type="number" min="0" step="1" defaultValue="3" required />
+        <label htmlFor="profile-goal">Цель по подтягиваниям</label>
+        <input id="profile-goal" name="goalReps" type="number" min="1" step="1" defaultValue="10" required />
+        <label htmlFor="profile-timezone">Часовой пояс</label>
+        <input id="profile-timezone" name="timezone" defaultValue="Europe/Moscow" required />
+        <fieldset className="workout-form" style={{ minInlineSize: 0 }}>
+          <legend>Оборудование и возможности</legend>
+          {equipmentOptions.map(({ value, name, label, capability }) => (
+            <div key={value} className="workout-form">
+              <SetupCheckbox checked={equipment.includes(value)} onChange={(checked) => {
+                setEquipment((previous) => checked ? [...previous, value] : previous.filter((item) => item !== value))
+                if (!checked) setCapabilities((previous) => previous.filter((item) => item !== capability))
+              }}>{name}</SetupCheckbox>
+              <SetupCheckbox checked={capabilities.includes(capability)} disabled={!equipment.includes(value)}
+                onChange={(checked) => setCapabilities((previous) =>
+                  checked ? [...previous, capability] : previous.filter((item) => item !== capability))}>
+                {label}
+              </SetupCheckbox>
+            </div>
+          ))}
+        </fieldset>
+        <fieldset className="workout-form" style={{ minInlineSize: 0 }}>
+          <legend>Расписание</legend>
+          <label htmlFor="profile-schedule-count">Занятий в неделю</label>
+          <select id="profile-schedule-count" value={scheduleCount} onChange={(event) => setScheduleCount(Number(event.target.value))}
+            style={scheduleSelectStyle}>
+            {[2, 3].map((count) => <option key={count} value={count}>{count}</option>)}
+          </select>
+          <p id="profile-time-format">Формат времени ЧЧ:ММ.</p>
+          {visibleSchedule.map(({ weekday, time }, index) => (
+            <div className="workout-form" key={index}>
+              <label htmlFor={`profile-day-${index}`}>День занятия {index + 1}</label>
+              <select id={`profile-day-${index}`} value={weekday} style={scheduleSelectStyle}
+                onChange={(event) => updateSlot(index, { weekday: Number(event.target.value) })}>
+                {weekdayOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+              </select>
+              <label htmlFor={`profile-time-${index}`}>Время занятия {index + 1}</label>
+              <input id={`profile-time-${index}`} value={time} aria-describedby="profile-time-format" required
+                onChange={(event) => updateSlot(index, { time: event.target.value })} />
+            </div>
+          ))}
+          {scheduleConflict && <p role="status">{scheduleWarning}</p>}
+        </fieldset>
+        {validationMessage && <p role="alert">{validationMessage}</p>}
+        <button type="submit" disabled={busy}>Сохранить профиль</button>
+      </form>
+    </>
+  )
+}
+
+const scheduleSelectStyle = { font: 'inherit', minHeight: 44, minInlineSize: 0 }
+
+function SetupCheckbox({ checked, onChange, disabled, children }: {
+  checked: boolean
+  onChange: (checked: boolean) => void
+  disabled?: boolean
+  children: string
+}) {
+  return (
+    <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+      <input type="checkbox" checked={checked} disabled={disabled}
+        onChange={(event) => onChange(event.target.checked)} />
+      <span>{children}</span>
+    </label>
+  )
+}
+
+function ProfileDetails({ profile, calibration }: { profile: Profile; calibration: Calibration | undefined }) {
+  const schedule = readInitialSchedule(profile)
+  const equipment = equipmentOptions.filter(({ value }) => profile.equipment.includes(value))
+  return (
+    <>
+      <h3 style={{ margin: 0 }}>Профиль {profile.name}</h3>
+      {calibration && (
+        <p>{calibration.maxReps} из {profile.goalReps}. Источник результата — {calibration.source === 'initial'
+          ? 'со слов пользователя' : 'контрольный тест'}.</p>
+      )}
+      <p>Часовой пояс: {profile.timezone}</p>
+      <p>Оборудование: {equipment.map(({ name }) => name).join(', ') || 'не указано'}</p>
+      <p>Подтверждённые возможности: {equipment
+        .filter(({ capability }) => profile.capabilities.includes(capability))
+        .map(({ capability }) => capability).join(', ') || 'не указаны'}</p>
+      {schedule.length > 0 && (
+        <>
+          <p>Занятий в неделю: {schedule.length}. {schedule.map(({ weekday, time }) =>
+            `${weekdayOptions.find(({ value }) => value === weekday)?.label} ${time}`).join(', ')}</p>
+          {checkSchedule(schedule) && <p role="status">{scheduleWarning}</p>}
+        </>
+      )}
+    </>
   )
 }
