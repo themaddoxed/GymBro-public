@@ -1,8 +1,8 @@
-import { pilotCatalogVersion } from '../catalog'
+import { exercises, pilotCatalogVersion } from '../catalog'
 import type { Calibration, PlanSnapshot, Profile } from '../storage/workoutRepository'
 
 const pullUpBar = 'pull-up-bar'
-const exerciseId = 'pull-up'
+export const pullUpId = 'pull-up'
 const movementStandardId = 'pull-up-standard'
 const algorithmVersion = 'stage-a-1'
 const minuteMs = 60_000
@@ -161,22 +161,45 @@ export function getProfilePlan(profile: Profile, calibration: Calibration | unde
 
 type InitialPlan = Extract<ReturnType<typeof getInitialPlan>, { kind: 'plan' }>
 
-export function buildInitialSnapshot(calibration: Calibration, plan: InitialPlan, sessionId: string): PlanSnapshot {
+export type WorkoutTemplate = 'main' | 'withExtras'
+
+export const optionalBlock = [
+  { id: 'pushup_floor', count: 2, reps: 6 },
+  { id: 'squat_bodyweight', count: 2, reps: 8 },
+].map(({ id, count, reps }) => {
+  const exercise = exercises.find(item => item.id === id && item.assignment === 'optional')
+  if (!exercise) throw new Error(`Упражнение не найдено в дополнительном блоке: ${id}`)
+  return { exercise, count, reps }
+})
+
+export function exerciseName(id: string) {
+  return id === pullUpId ? 'Подтягивания' : exercises.find(item => item.id === id)?.nameRu ?? id
+}
+
+export function buildInitialSnapshot(
+  calibration: Calibration, plan: InitialPlan, sessionId: string, template: WorkoutTemplate,
+): PlanSnapshot {
   const mainSets = [...plan.sets]
+  const targets = mainSets.map(targetReps => ({ exerciseId: pullUpId, movementStandardId, targetReps }))
+  if (template === 'withExtras') {
+    for (const { exercise, count, reps } of optionalBlock) {
+      for (let i = 0; i < count; i++) {
+        targets.push({ exerciseId: exercise.id, movementStandardId: exercise.movementStandardId, targetReps: reps })
+      }
+    }
+  }
   return {
     catalogVersion: pilotCatalogVersion,
     algorithmVersion,
-    prescriptionKey: JSON.stringify([exerciseId, algorithmVersion, calibration.id, mainSets, plan.restSeconds]),
+    prescriptionKey: JSON.stringify([pullUpId, algorithmVersion, calibration.id, mainSets, plan.restSeconds]),
     calibration: { ...calibration },
     mainSets,
     restSeconds: plan.restSeconds,
-    sets: mainSets.map((targetReps, index) => ({
+    sets: targets.map((target, index) => ({
+      ...target,
       id: `${sessionId}:${index + 1}`,
-      exerciseId,
-      movementStandardId,
       ordinal: index + 1,
       trackingUnit: 'reps',
-      targetReps,
       targetSeconds: null,
       restAfter: index < mainSets.length - 1,
     })),

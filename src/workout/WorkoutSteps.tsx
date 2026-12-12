@@ -30,10 +30,11 @@ export function RestStep({ deadline, ordinal, busy, onStart }: {
   )
 }
 
-export function SetStep({ ordinal, count, target, busy, onConfirm }: {
+export function SetStep({ ordinal, count, target, exerciseLabelId, busy, onConfirm }: {
   ordinal: number
   count: number
   target: number | null
+  exerciseLabelId?: string
   busy: boolean
   onConfirm: (reps: number) => void
 }) {
@@ -44,13 +45,14 @@ export function SetStep({ ordinal, count, target, busy, onConfirm }: {
   return (
     <>
       <h2>Подход {ordinal} из {count}</h2>
-      <p>Повторений по плану: {target}</p>
+      <p id="set-target">Повторений по плану: {target}</p>
       <form className="workout-form" onSubmit={(event) => {
         event.preventDefault()
         if (valid) onConfirm(reps)
       }}>
         <label htmlFor="actual-reps">Выполнено повторений</label>
         <input id="actual-reps" type="number" inputMode="numeric" min="0" step="1" required
+          aria-describedby={exerciseLabelId ? `${exerciseLabelId} set-target` : 'set-target'}
           value={value} disabled={busy} onChange={(event) => setValue(event.target.value)} />
         <button type="submit" disabled={busy || !valid}>Подтвердить подход</button>
       </form>

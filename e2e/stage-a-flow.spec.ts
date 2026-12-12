@@ -49,10 +49,14 @@ async function setupProfile(page: Page) {
   await page.getByRole('button', { name: 'Сохранить профиль' }).click()
 }
 
-async function confirmReadiness(page: Page) {
-  await page.getByRole('button', { name: 'Начать', exact: true }).click()
+async function confirmReadiness(page: Page, start = 'Начать') {
+  const startButton = page.getByRole('button', { name: start, exact: true })
+  await expect(startButton).toBeVisible()
+  const before = await readDatabase(page)
+  await startButton.click()
   await expect(page.getByRole('heading', { name: 'Как вы себя чувствуете?' })).toBeVisible()
   await expect(page.getByRole('spinbutton')).toHaveCount(0)
+  expect(await readDatabase(page)).toEqual(before)
   await page.getByRole('button', { name: 'Готов', exact: true }).click()
   await expect(page.getByRole('heading', { name: approvedWarmup.name, exact: true })).toBeVisible()
 }
@@ -60,6 +64,12 @@ async function confirmReadiness(page: Page) {
 async function confirmWarmup(page: Page) {
   await page.getByRole('button', { name: 'Разминка выполнена' }).click()
   await expect(page.getByRole('heading', { name: 'Подход 1 из 5' })).toBeVisible()
+}
+
+async function finishRest(page: Page, ordinal: number) {
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+  await page.clock.setFixedTime(new Date(time + ordinal * 120_000))
+  await page.getByRole('button', { name: 'Можно начинать', exact: true }).click()
 }
 
 async function clickTwice(button: Locator) {
@@ -155,9 +165,7 @@ test('opens the catalog, saves five confirmed pull-up sets and reloads the exact
     else await confirm.click()
     if (ordinal < 5) {
       await expect(page.getByText(`Следующий подход: ${ordinal + 1}`, { exact: true })).toBeVisible()
-      await expect(page.getByRole('timer')).toHaveText('2:00')
-      await page.clock.setFixedTime(new Date(time + ordinal * 120_000))
-      await page.getByRole('button', { name: 'Можно начинать', exact: true }).click()
+      await finishRest(page, ordinal)
     }
   }
 
@@ -211,11 +219,13 @@ test('opens the catalog, saves five confirmed pull-up sets and reloads the exact
 
 for (const { max, goal, target, reached } of [
   { max: 0, goal: 10 }, { max: 1, goal: 10 }, { max: 2, goal: 10, target: 1 },
-  { max: 3, goal: 10, target: 1 }, { max: 9, goal: 10, target: 4 }, { max: 10, goal: 10, reached: true },
+  { max: 3, goal: 10, target: 1 }, { max: 4, goal: 10, target: 2 }, { max: 5, goal: 10, target: 2 },
+  { max: 6, goal: 10, target: 3 }, { max: 7, goal: 10, target: 3 }, { max: 8, goal: 10, target: 4 },
+  { max: 9, goal: 10, target: 4 }, { max: 10, goal: 10, reached: true },
   { max: 3, goal: 20, target: 1 }, { max: 9, goal: 20, target: 4 }, { max: 10, goal: 20 },
   { max: 3, goal: 2, reached: true },
 ]) {
-  test(`shows the first screen for maximum ${max} and goal ${goal} without recording a workout`, async ({ page }) => {
+  test(`shows the first screen for maximum ${max} and goal ${goal} and starts only on confirmation`, async ({ page }) => {
     await openProfileSetup(page)
     await page.getByLabel('Текущий максимум, со слов пользователя').fill(String(max))
     await page.getByLabel('Цель по подтягиваниям').fill(String(goal))
@@ -228,7 +238,7 @@ for (const { max, goal, target, reached } of [
 
     if (target === undefined) {
       await expect(page.getByRole('heading', { name: reached ? 'Цель достигнута' : 'Журнал тренировок' })).toBeVisible()
-      await expect(page.getByRole('button', { name: 'Начать', exact: true })).toHaveCount(0)
+      await expect(page.getByRole('button', { name: /^Начать/ })).toHaveCount(0)
       await page.getByRole('link', { name: 'Открыть журнал' }).click()
       await expect(page).toHaveURL('/progress')
       await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
@@ -236,24 +246,156 @@ for (const { max, goal, target, reached } of [
       return
     }
 
-    await expect(page.getByText(`5 подходов по ${target} ${target === 1 ? 'повторению' : 'повторения'}`)).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Подтягивания', exact: true })).toBeInViewport()
+    await expect(page.getByText(`5 подходов по ${target} ${target === 1 ? 'повторению' : 'повторения'}`)).toBeInViewport()
     await expect(page.getByText('Отдых между подходами: 120 секунд')).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Начать', exact: true })).toBeVisible()
-    if (max === 9 && goal === 20) {
-      await confirmReadiness(page)
-      const { sessions } = await readDatabase(page)
-      expect(sessions).toMatchObject([{
-        planSnapshot: {
-          mainSets: [4, 4, 4, 4, 4], restSeconds: 120,
-          prescriptionKey: JSON.stringify(['pull-up', 'stage-a-1', saved.calibrations[0].id, [4, 4, 4, 4, 4], 120]),
-        },
-      }])
-      expect(sessions[0].planSnapshot.sets.map(({ targetReps }) => targetReps)).toEqual([4, 4, 4, 4, 4])
-      await confirmWarmup(page)
-      await expect(page.getByText('Повторений по плану: 4')).toBeVisible()
-    }
+    await expect(page.getByText('Для тренировки нужен турник.', { exact: true })).toBeVisible()
+    await expect(page.getByText(/8 мин отдыха/)).toBeVisible()
+    await expect(page.getByText(/15–25 минут с дополнениями/)).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Начать', exact: true })).toBeInViewport()
+    await confirmReadiness(page)
+    await expect(page.getByText(approvedWarmup.instructions, { exact: true })).toBeVisible()
+    const { sessions, setLogs } = await readDatabase(page)
+    const mainSets = Array(5).fill(target)
+    expect(sessions).toMatchObject([{
+      phase: 'warmup', mode: 'standard',
+      planSnapshot: {
+        mainSets, restSeconds: 120,
+        prescriptionKey: JSON.stringify(['pull-up', 'stage-a-1', saved.calibrations[0].id, mainSets, 120]),
+      },
+    }])
+    expect(sessions[0].planSnapshot.sets.map(({ exerciseId, targetReps }) => [exerciseId, targetReps]))
+      .toEqual(mainSets.map(reps => ['pull-up', reps]))
+    expect(setLogs).toEqual([])
+    await confirmWarmup(page)
+    await expect(page.getByText(`Повторений по плану: ${target}`)).toBeVisible()
   })
 }
+
+test('switches back to the main plan before starting and saves no optional exercises', async ({ page }) => {
+  await setupProfile(page)
+  await page.getByRole('button', { name: 'Начать с дополнениями' }).click()
+  await expect(page.getByText('Отжимания от пола 2×6', { exact: true })).toBeVisible()
+  await expect(page.getByText('Приседания с собственным весом 2×8', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: 'Назад' }).click()
+  await expect(page.getByText('Без дополнительных упражнений', { exact: true })).toBeVisible()
+  await confirmReadiness(page)
+  await page.reload()
+  await expect(page.getByRole('heading', { name: approvedWarmup.name })).toBeVisible()
+  const { sessions: [session] } = await readDatabase(page)
+  expect(session.planSnapshot.sets.map(set => set.exerciseId)).toEqual(Array(5).fill('pull-up'))
+  await confirmWarmup(page)
+})
+
+test('includes only confirmed extras and keeps pull-up targets, key and volume separate', async ({ page }) => {
+  await setupProfile(page)
+  await confirmReadiness(page, 'Начать с дополнениями')
+  const { sessions: [session], calibrations: [calibration] } = await readDatabase(page)
+  const { planSnapshot: plan } = session
+  const mainSets = [1, 1, 1, 1, 1]
+  expect(plan.mainSets).toEqual(mainSets)
+  expect(plan.prescriptionKey).toBe(JSON.stringify(['pull-up', 'stage-a-1', calibration.id, mainSets, 120]))
+  expect(plan.sets.slice(5).map(set => [set.exerciseId, set.targetReps])).toEqual([
+    ['pushup_floor', 6], ['pushup_floor', 6], ['squat_bodyweight', 8], ['squat_bodyweight', 8],
+  ])
+  await page.getByRole('button', { name: 'Разминка выполнена' }).click()
+  const targets = [...mainSets, 6, 6, 8, 8]
+  for (const [index, target] of targets.entries()) {
+    const ordinal = index + 1
+    await expect(page.getByRole('heading', { name: `Подход ${ordinal} из 9` })).toBeVisible()
+    const name = ordinal <= 5 ? 'Подтягивания' : ordinal <= 7 ? 'Отжимания от пола' : 'Приседания с собственным весом'
+    await expect(page.getByText(name, { exact: true })).toBeVisible()
+    await expect(page.getByText(`Повторений по плану: ${target}`)).toBeVisible()
+    await page.getByRole('spinbutton').fill(String(target))
+    await page.getByRole('button', { name: 'Подтвердить подход' }).click()
+    if (ordinal < 5) await finishRest(page, ordinal)
+  }
+  await page.getByRole('button', { name: 'Сохранить итог' }).click()
+  await expect(page.getByRole('heading', { name: 'Тренировка завершена' })).toBeVisible()
+  await expect(page.getByText('Всего подтягиваний: 5', { exact: true })).toBeVisible()
+  await expect(resultRows(page).locator('strong')).toHaveText(targets.map(String))
+  expect((await readDatabase(page)).sessions[0].planSnapshot).toEqual(plan)
+})
+
+async function checkExerciseText(text: Locator) {
+  await expect(text).toBeVisible()
+  const bounds = await text.evaluate(element => {
+    const { top, bottom, left, right } = element.getBoundingClientRect()
+    const covered = Array.from(document.querySelectorAll('body *')).some(other => {
+      if (!['sticky', 'fixed'].includes(getComputedStyle(other).position) || other.contains(element)) return false
+      const box = other.getBoundingClientRect()
+      return box.left < right && box.right > left && box.top < bottom && box.bottom > top
+    })
+    return { top, bottom, left, right, covered, fullyInside: top >= 0 && bottom <= innerHeight && left >= 0 && right <= innerWidth }
+  })
+  expect.soft(bounds, `${await text.innerText()} ${JSON.stringify(bounds)}`).toMatchObject({ fullyInside: true, covered: false })
+}
+
+test.describe('exercise changes at 360×800', () => {
+  test.use({ viewport: { width: 360, height: 800 }, isMobile: true, hasTouch: true, reducedMotion: 'reduce' })
+
+  for (const zoom of [100, 200]) {
+    test(`shows 5→6 and 7→8 before input and saves each new exercise once at ${zoom}%`, async ({ page }) => {
+      await page.addInitScript(scale => document.addEventListener('DOMContentLoaded', () => {
+        document.documentElement.style.setProperty('font-size', `${scale}%`, 'important')
+      }), zoom)
+      const tap = (name: string) => page.getByRole('button', { name, exact: true }).tap()
+      const step = (ordinal: number) => page.getByRole('heading', { name: `Подход ${ordinal} из 9` })
+      await openProfileSetup(page)
+      await page.getByLabel('Текущий максимум, со слов пользователя').fill('9')
+      await tap('Сохранить профиль')
+      await tap('Начать с дополнениями')
+      await tap('Готов')
+      await expect(page.getByRole('heading', { name: approvedWarmup.name })).toBeVisible()
+      await page.reload()
+      await tap('Разминка выполнена')
+
+      const changes = new Map([
+        [6, { name: 'Отжимания от пола', exerciseId: 'pushup_floor', target: 6 }],
+        [8, { name: 'Приседания с собственным весом', exerciseId: 'squat_bodyweight', target: 8 }],
+      ])
+      for (const [index, actualReps] of [5, 4, 4, 4, 4, 6, 0, 8].entries()) {
+        const ordinal = index + 1
+        await expect(step(ordinal)).toBeVisible()
+        const change = changes.get(ordinal)
+        if (change) {
+          // Read the new screen before any action that could reveal it by scrolling or focusing.
+          expect(await page.evaluate(() => [innerWidth, innerHeight, getComputedStyle(document.documentElement).fontSize]))
+            .toEqual([360, 800, zoom === 200 ? '32px' : '16px'])
+          await checkExerciseText(page.getByText(change.name, { exact: true }))
+          await checkExerciseText(page.getByText(`Повторений по плану: ${change.target}`, { exact: true }))
+        }
+        if (ordinal === 7) {
+          await page.getByRole('link', { name: 'Прогресс' }).tap()
+          await page.getByRole('link', { name: 'Сегодня' }).tap()
+          await expect(step(7)).toBeVisible()
+          await page.reload()
+          await expect(step(7)).toBeVisible()
+        }
+        await page.getByRole('spinbutton').tap()
+        await page.keyboard.type(String(actualReps))
+        if (zoom === 200 && changes.has(ordinal + 1)) {
+          await page.mouse.move(180, 400)
+          await page.mouse.wheel(0, 480)
+          await expect(page.locator('.workout-card > strong')).not.toBeInViewport()
+        }
+        await tap('Подтвердить подход')
+        if (ordinal < 5) await finishRest(page, ordinal)
+        if (change) {
+          await expect(step(ordinal + 1)).toBeVisible()
+          await page.reload()
+          await expect(step(ordinal + 1)).toBeVisible()
+          const { sessions: [session], setLogs } = await readDatabase(page)
+          expect(setLogs).toHaveLength(ordinal)
+          expect(setLogs.filter(log => log.ordinal === ordinal)).toMatchObject([{
+            id: session.planSnapshot.sets[index].id, sessionId: session.id, ordinal,
+            exerciseId: change.exerciseId, actualReps, status: 'done',
+          }])
+        }
+      }
+    })
+  }
+})
 
 test('calculates five single repetitions and two minutes of rest at maximum three', () => {
   expect(getInitialPlan(3, 10)).toEqual({ kind: 'plan', sets: [1, 1, 1, 1, 1], restSeconds: 120 })
@@ -370,7 +512,7 @@ test('confirms edited equipment, capabilities and two slots after a non-blocking
     await expect(page.getByText('Занятий в неделю: 2. Пн 18:30, Вс 20:15', { exact: true })).toBeVisible()
     await expect(page.getByRole('status')).toContainText(intervalWarning)
     await expect(page.getByText('Для старта нужен турник с подтверждённой нагрузкой в висе.')).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Начать', exact: true })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: /^Начать/ })).toHaveCount(0)
   }
   await checkProfile()
   const saved = await readDatabase(page)
@@ -392,7 +534,7 @@ test('blocks a pull-up plan when the bar capability is unchecked', async ({ page
   await page.getByRole('checkbox', { name: 'Турник рассчитан на нагрузку в висе' }).uncheck()
   await page.getByRole('button', { name: 'Сохранить профиль' }).click()
   await expect(page.getByText('Для старта нужен турник с подтверждённой нагрузкой в висе.')).toBeVisible()
-  await expect(page.getByRole('button', { name: 'Начать', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: /^Начать/ })).toHaveCount(0)
   expectNoWorkoutRecords(await readDatabase(page))
 })
 
@@ -562,11 +704,7 @@ test('saves and reopens a partial result when all five sets are confirmed but on
     await expect(page.getByRole('heading', { name: `Подход ${ordinal} из 5` })).toBeVisible()
     await page.getByRole('spinbutton').fill(String(actual))
     await page.getByRole('button', { name: 'Подтвердить подход' }).click()
-    if (ordinal < actuals.length) {
-      await expect(page.getByRole('timer')).toHaveText('2:00')
-      await page.clock.setFixedTime(new Date(time + ordinal * 120_000))
-      await page.getByRole('button', { name: 'Можно начинать', exact: true }).click()
-    }
+    if (ordinal < actuals.length) await finishRest(page, ordinal)
   }
 
   await expect(page.getByRole('heading', { name: 'Все подходы подтверждены' })).toBeVisible()
