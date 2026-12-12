@@ -10,6 +10,8 @@ import {
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
 import { RestStep, SetStep } from './WorkoutSteps'
 
+const skipRepeatWindowMs = 300
+
 type TodayData = {
   repository: WorkoutRepository
   profile?: Profile
@@ -78,6 +80,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [issue, setIssue] = useState<{ message: string; conflict: boolean }>()
   const [resumeRequest, requestResume] = useState(0)
   const writing = useRef(false)
+  const skipPointerUntil = useRef(0)
   const writeSequence = useRef(0)
   const readResumeRequest = useRef(0)
   const navigate = useNavigate()
@@ -260,10 +263,15 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     const set = planSnapshot.sets.find(({ id }) => id === session.currentSetId)
     if (!set || (phase === 'rest' && !timer)) return <p role="alert">Не удалось восстановить текущий подход.</p>
 
-    const record = (actual: number | null) => run(async () => {
-      await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now())
-      await refreshWorkout(id)
-    })
+    const record = (actual: number | null, pointerSkip = false) => {
+      if (pointerSkip && performance.now() < skipPointerUntil.current) return
+      return run(async () => {
+        await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now())
+        await refreshWorkout(id)
+        // The next set can replace the skip button before a second tap arrives.
+        if (pointerSkip) skipPointerUntil.current = performance.now() + skipRepeatWindowMs
+      })
+    }
 
     return (
       <>
@@ -274,7 +282,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           <SetStep key={set.id} ordinal={set.ordinal} count={planSnapshot.sets.length} target={set.targetReps} busy={busy}
             exerciseLabelId={hasExtras ? 'current-exercise' : undefined}
             instructions={exerciseInstructions(set.exerciseId)}
-            onConfirm={record} onSkip={set.exerciseId === pullUpId ? undefined : () => record(null)} />
+            onConfirm={record} onSkip={set.exerciseId === pullUpId ? undefined : (pointer) => record(null, pointer)} />
         )}
         <p>{hasExtras ? 'Всего подтягиваний' : 'Всего повторений'}: {total}</p>
         <button type="button" className="secondary" disabled={busy}

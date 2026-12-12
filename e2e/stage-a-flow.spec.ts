@@ -335,6 +335,88 @@ async function checkExerciseText(text: Locator) {
 test.describe('exercise changes at 360×800', () => {
   test.use({ viewport: { width: 360, height: 800 }, isMobile: true, hasTouch: true, reducedMotion: 'reduce' })
 
+  const extrasStep = (page: Page, ordinal: number) => page.getByRole('heading', { name: `Подход ${ordinal} из 9` })
+
+  async function completePullUpsWithExtras(page: Page) {
+    await setupProfile(page)
+    await confirmReadiness(page, 'Начать с дополнениями')
+    await page.getByRole('button', { name: 'Разминка выполнена' }).tap()
+    for (let ordinal = 1; ordinal <= 5; ordinal += 1) {
+      await expect(extrasStep(page, ordinal)).toBeVisible()
+      await page.getByRole('spinbutton').fill('1')
+      await page.getByRole('button', { name: 'Подтвердить подход' }).tap()
+      if (ordinal < 5) await finishRest(page, ordinal)
+    }
+  }
+
+  test('keeps one skip when a second touch lands on the next set after commit', async ({ page }) => {
+    const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
+    const input = page.getByRole('spinbutton')
+    await completePullUpsWithExtras(page)
+    expect(await page.evaluate(() => [innerWidth, innerHeight, navigator.maxTouchPoints]))
+      .toEqual([360, 800, 1])
+
+    for (const ordinal of [6, 7, 8]) {
+      await expect(extrasStep(page, ordinal)).toBeVisible()
+      await skip.scrollIntoViewIfNeeded()
+      const box = (await skip.boundingBox())!
+      const point = { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+      const touchAt = performance.now()
+      await page.touchscreen.tap(point.x, point.y)
+      await expect(extrasStep(page, ordinal + 1)).toBeVisible()
+      const committed = await readDatabase(page)
+      const { sessions: [session], setLogs } = committed
+      expect(session.currentSetId).toBe(session.planSnapshot.sets[ordinal].id)
+      expect(setLogs).toHaveLength(ordinal)
+      expect(setLogs.filter(log => log.ordinal === ordinal)).toMatchObject([{
+        id: session.planSnapshot.sets[ordinal - 1].id, exerciseId: session.planSnapshot.sets[ordinal - 1].exerciseId,
+        status: 'skipped', attempted: false, actualReps: null,
+      }])
+      expect(await skip.evaluate((button, { x, y }) => button.contains(document.elementFromPoint(x, y)), point))
+        .toBe(true)
+
+      // Repeat the actual touch point after IndexedDB and the UI have both advanced.
+      const remaining = 105 - (performance.now() - touchAt)
+      if (remaining > 0) await page.waitForTimeout(remaining)
+      await page.touchscreen.tap(point.x, point.y)
+      expect(await readDatabase(page)).toEqual(committed)
+      await expect(extrasStep(page, ordinal + 1)).toBeVisible()
+
+      if (ordinal === 6 || ordinal === 8) {
+        await page.reload()
+        await expect(extrasStep(page, ordinal + 1)).toBeVisible()
+        expect(await readDatabase(page)).toEqual(committed)
+      } else {
+        // The next loop deliberately skips set 8 on the same page after the guard expires.
+        await page.waitForTimeout(350)
+      }
+    }
+
+    await input.fill('8')
+    await input.press('Enter')
+    await expect(page.getByRole('heading', { name: 'Подходы завершены' })).toBeVisible()
+    const { sessions: [session], setLogs } = await readDatabase(page)
+    expect(setLogs).toHaveLength(9)
+    expect(setLogs.filter(log => log.ordinal === 9)).toMatchObject([{
+      id: session.planSnapshot.sets[8].id, exerciseId: 'squat_bodyweight', actualReps: 8, status: 'done',
+    }])
+  })
+
+  test('accepts a deliberate keyboard skip after a touch skip', async ({ page }) => {
+    const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
+    await completePullUpsWithExtras(page)
+
+    await expect(extrasStep(page, 6)).toBeVisible()
+    await skip.tap()
+    await expect(extrasStep(page, 7)).toBeVisible()
+    await skip.press('Enter')
+    await expect(extrasStep(page, 8)).toBeVisible()
+    const { sessions: [session], setLogs } = await readDatabase(page)
+    expect(setLogs).toHaveLength(7)
+    expect(setLogs.filter(log => log.status === 'skipped').map(log => log.id))
+      .toEqual(session.planSnapshot.sets.slice(5, 7).map(set => set.id))
+  })
+
   for (const zoom of [100, 200]) {
     test(`shows 5→6 and 7→8 before input and saves each new exercise once at ${zoom}%`, async ({ page }) => {
       await page.addInitScript(scale => document.addEventListener('DOMContentLoaded', () => {
