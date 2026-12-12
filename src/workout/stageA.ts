@@ -176,6 +176,12 @@ export function exerciseName(id: string) {
   return id === pullUpId ? 'Подтягивания' : exercises.find(item => item.id === id)?.nameRu ?? id
 }
 
+export function exerciseInstructions(id: string) {
+  // Stage A stores the campaign pull-up under its original internal ID.
+  const catalogId = id === pullUpId ? 'pullup_strict_pronated' : id
+  return exercises.find(item => item.id === catalogId)?.instructionsRu
+}
+
 export function buildInitialSnapshot(
   calibration: Calibration, plan: InitialPlan, sessionId: string, template: WorkoutTemplate,
 ): PlanSnapshot {

@@ -1,6 +1,7 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Calibration, Profile, ReadinessCheck, Session, SetLog, TimerState } from '../src/storage/workoutRepository'
 import { checkSchedule, getInitialPlan } from '../src/workout/stageA'
+import { exercises } from '../src/catalog'
 import approvedWarmup from '../fixtures/approved-warmup.json' with { type: 'json' }
 
 const time = Date.UTC(2026, 11, 2, 12)
@@ -392,6 +393,79 @@ test.describe('exercise changes at 360×800', () => {
             exerciseId: change.exerciseId, actualReps, status: 'done',
           }])
         }
+      }
+    })
+
+    test(`shows instructions for the current exercise without changing the saved sets at ${zoom}%`, async ({ page }) => {
+      await page.addInitScript(scale => document.addEventListener('DOMContentLoaded', () => {
+        document.documentElement.style.setProperty('font-size', `${scale}%`, 'important')
+      }), zoom)
+      const technique = page.locator('summary').filter({ hasText: 'Техника выполнения' })
+      const input = page.getByRole('spinbutton')
+      const confirm = page.getByRole('button', { name: 'Подтвердить подход' })
+      const plans = [
+        ...Array.from({ length: 5 }, () => ({ exerciseId: 'pull-up', catalogId: 'pullup_strict_pronated', reps: 1 })),
+        ...Array.from({ length: 2 }, () => ({ exerciseId: 'pushup_floor', catalogId: 'pushup_floor', reps: 6 })),
+        { exerciseId: 'squat_bodyweight', catalogId: 'squat_bodyweight', reps: 8 },
+      ]
+
+      await setupProfile(page)
+      await confirmReadiness(page, 'Начать с дополнениями')
+      await page.getByRole('button', { name: 'Разминка выполнена' }).tap()
+      const workoutUrl = page.url()
+
+      for (const [index, plan] of plans.entries()) {
+        const ordinal = index + 1
+        await expect(page.getByRole('heading', { name: `Подход ${ordinal} из 9` })).toBeVisible()
+        const exercise = exercises.find(exercise => exercise.id === plan.catalogId)!
+        const currentText = page.getByText(exercise.instructionsRu, { exact: true })
+        if (ordinal >= 5) {
+          expect(await page.evaluate(() => [innerWidth, innerHeight, getComputedStyle(document.documentElement).fontSize]))
+            .toEqual([360, 800, zoom === 200 ? '32px' : '16px'])
+          if (ordinal === 6 || ordinal === 8) {
+            await checkExerciseText(page.getByText(exercise.nameRu, { exact: true }))
+            await checkExerciseText(page.getByText(`Повторений по плану: ${plan.reps}`, { exact: true }))
+            await checkExerciseText(technique)
+          }
+          await expect(technique).toBeVisible()
+          expect((await technique.boundingBox())?.height).toBeGreaterThanOrEqual(44)
+          await expect(currentText).toBeHidden()
+
+          const before = await readDatabase(page)
+          expect(before.setLogs).toHaveLength(index)
+          await input.fill(String(plan.reps))
+          await technique.press('Enter')
+          await expect(technique).toBeFocused()
+          await expect(currentText).toBeVisible()
+          await expect(input).toHaveValue(String(plan.reps))
+          await expect(page).toHaveURL(workoutUrl)
+          expect(await readDatabase(page)).toEqual(before)
+          await technique.press('Space')
+          await expect(technique).toBeFocused()
+          await expect(currentText).toBeHidden()
+          await expect(input).toHaveValue(String(plan.reps))
+          await technique.tap()
+          await expect(currentText).toBeVisible()
+          await expect(input).toHaveValue(String(plan.reps))
+          for (const other of exercises.filter(exercise => exercise.id !== plan.catalogId)) {
+            await expect(page.getByText(other.instructionsRu, { exact: true })).toHaveCount(0)
+          }
+        } else {
+          await input.fill(String(plan.reps))
+        }
+        await confirm.tap()
+        if (ordinal < 5) await finishRest(page, ordinal)
+      }
+
+      await expect(page.getByRole('heading', { name: 'Подход 9 из 9' })).toBeVisible()
+      await page.reload()
+      await expect(page.getByRole('heading', { name: 'Подход 9 из 9' })).toBeVisible()
+      const { sessions: [session], setLogs } = await readDatabase(page)
+      expect(setLogs).toHaveLength(plans.length)
+      for (const [index, { exerciseId, reps }] of plans.entries()) {
+        expect(setLogs.filter(log => log.ordinal === index + 1)).toMatchObject([{
+          id: session.planSnapshot.sets[index].id, sessionId: session.id, exerciseId, actualReps: reps, status: 'done',
+        }])
       }
     })
 

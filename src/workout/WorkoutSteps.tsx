@@ -30,11 +30,12 @@ export function RestStep({ deadline, ordinal, busy, onStart }: {
   )
 }
 
-export function SetStep({ ordinal, count, target, exerciseLabelId, busy, onConfirm, onSkip }: {
+export function SetStep({ ordinal, count, target, exerciseLabelId, instructions, busy, onConfirm, onSkip }: {
   ordinal: number
   count: number
   target: number | null
   exerciseLabelId?: string
+  instructions?: string
   busy: boolean
   onConfirm: (reps: number) => void
   onSkip?: () => void
@@ -47,6 +48,14 @@ export function SetStep({ ordinal, count, target, exerciseLabelId, busy, onConfi
     <>
       <h2>Подход {ordinal} из {count}</h2>
       <p id="set-target">Повторений по плану: {target}</p>
+      {instructions && (
+        <details>
+          <summary style={{ minHeight: 44, paddingBlock: '0.25em', boxSizing: 'border-box', cursor: 'pointer' }}>
+            Техника выполнения
+          </summary>
+          <p>{instructions}</p>
+        </details>
+      )}
       <form className="workout-form" onSubmit={(event) => {
         event.preventDefault()
         if (valid) onConfirm(reps)

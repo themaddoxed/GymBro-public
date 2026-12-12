@@ -3,8 +3,9 @@ import { Link, useNavigate } from 'react-router'
 import { WorkoutConflictError, WorkoutRepository, type Calibration, type Profile } from '../storage/workoutRepository'
 import { resolveWarmup } from '../catalog'
 import {
-  buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, exerciseName, getProfilePlan,
-  optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate, type ScheduleSlot, type WorkoutTemplate,
+  buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, exerciseInstructions, exerciseName,
+  getProfilePlan, optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate,
+  type ScheduleSlot, type WorkoutTemplate,
 } from './stageA'
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
 import { RestStep, SetStep } from './WorkoutSteps'
@@ -272,6 +273,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         ) : (
           <SetStep key={set.id} ordinal={set.ordinal} count={planSnapshot.sets.length} target={set.targetReps} busy={busy}
             exerciseLabelId={hasExtras ? 'current-exercise' : undefined}
+            instructions={exerciseInstructions(set.exerciseId)}
             onConfirm={record} onSkip={set.exerciseId === pullUpId ? undefined : () => record(null)} />
         )}
         <p>{hasExtras ? 'Всего подтягиваний' : 'Всего повторений'}: {total}</p>
