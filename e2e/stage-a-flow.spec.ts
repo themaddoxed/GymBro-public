@@ -409,6 +409,14 @@ test.describe('exercise changes at 360×800', () => {
       expect(await readDatabase(page)).toEqual(committed)
       await expect(extrasStep(page, ordinal + 1)).toBeVisible()
 
+      if (ordinal === 6) {
+        // A small offset still hits the next skip button, outside the same-point guard.
+        const shiftedPoint = { x: point.x + 16, y: point.y }
+        expect(await hitArea(shiftedPoint)).toMatchObject({ hit: true })
+        await page.touchscreen.tap(shiftedPoint.x, shiftedPoint.y)
+        expect(await readDatabase(page)).toEqual(committed)
+      }
+
       if (ordinal === 6 || ordinal === 8) {
         await page.reload()
         await expect(extrasStep(page, ordinal + 1)).toBeVisible()
@@ -427,6 +435,71 @@ test.describe('exercise changes at 360×800', () => {
     expect(setLogs.filter(log => log.ordinal === 9)).toMatchObject([{
       id: session.planSnapshot.sets[8].id, exerciseId: 'squat_bodyweight', actualReps: 8, status: 'done',
     }])
+  }
+
+  for (const alternateMetrics of [false, true]) {
+    const metrics = alternateMetrics ? 'different font metrics' : 'default font metrics'
+    test(`keeps the next set when a second touch hits early finish with ${metrics}`, async ({ page }, testInfo) => {
+      const technique = page.getByText('Техника выполнения', { exact: true })
+      const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
+      const finish = page.getByRole('button', { name: 'Завершить досрочно', exact: true })
+      await completePullUpsWithExtras(page)
+      await expect(extrasStep(page, 6)).toBeVisible()
+      if (alternateMetrics) {
+        await page.addStyleTag({ content: '.workout-card details p { font: 17px/1.5 Arial, sans-serif; max-inline-size: 16rem }' })
+      }
+
+      // Set 7 has the same exercise and starts with its instructions closed.
+      const closedFinish = (await finish.boundingBox())!
+      await technique.tap()
+      await expect(page.locator('details')).toHaveAttribute('open', '')
+      const openSkip = (await skip.boundingBox())!
+      const top = Math.max(openSkip.y, closedFinish.y)
+      const bottom = Math.min(openSkip.y + openSkip.height, closedFinish.y + closedFinish.height)
+      expect(bottom - top, JSON.stringify({ openSkip, closedFinish })).toBeGreaterThan(4)
+      const point = { x: openSkip.x + openSkip.width / 2, y: (top + bottom) / 2 }
+      const hits = (control: Locator) => control.evaluate((element, { x, y }) =>
+        element.contains(document.elementFromPoint(x, y)), point)
+      expect(await hits(skip)).toBe(true)
+
+      const touchAt = performance.now()
+      await page.touchscreen.tap(point.x, point.y)
+      await expect(extrasStep(page, 7)).toBeVisible()
+      await expect(page.locator('details')).not.toHaveAttribute('open')
+      const committed = await readDatabase(page)
+      expect(committed.setLogs).toHaveLength(6)
+      const { sessions: [session] } = committed
+      expect(session.currentSetId).toBe(session.planSnapshot.sets[6].id)
+      expect(committed.setLogs.filter(log => log.ordinal === 6)).toMatchObject([{
+        id: session.planSnapshot.sets[5].id, status: 'skipped', attempted: false,
+      }])
+      expect(await hits(finish)).toBe(true)
+      await page.evaluate(() => {
+        document.addEventListener('pointerdown', event => {
+          document.documentElement.dataset.repeatTouchTarget = (event.target as Element).closest('button')?.textContent
+        }, { capture: true, once: true })
+      })
+
+      const remaining = 105 - (performance.now() - touchAt)
+      if (remaining > 0) await page.waitForTimeout(remaining)
+      await page.touchscreen.tap(point.x, point.y)
+      await expect(page.locator('html')).toHaveAttribute('data-repeat-touch-target', 'Завершить досрочно')
+      await testInfo.attach('touch-geometry', {
+        body: JSON.stringify({ openSkip, closedFinish, point, secondTarget: 'Завершить досрочно' }),
+        contentType: 'application/json',
+      })
+      expect(await readDatabase(page)).toEqual(committed)
+      await expect(extrasStep(page, 7)).toBeVisible()
+      await expect(page.getByRole('heading', { name: 'Досрочное завершение' })).toHaveCount(0)
+
+      await technique.tap()
+      await expect(page.locator('details')).toHaveAttribute('open', '')
+      await technique.press('Tab')
+      await expect(page.getByRole('spinbutton')).toBeFocused()
+      await page.reload()
+      await expect(extrasStep(page, 7)).toBeVisible()
+      expect(await readDatabase(page)).toEqual(committed)
+    })
   }
 
   test('accepts a deliberate keyboard skip after a touch skip', async ({ page }) => {
