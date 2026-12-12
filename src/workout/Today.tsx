@@ -4,7 +4,7 @@ import { WorkoutConflictError, WorkoutRepository, type Calibration, type Profile
 import { resolveWarmup } from '../catalog'
 import {
   buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, exerciseName, getProfilePlan,
-  optionalBlock, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate, type ScheduleSlot, type WorkoutTemplate,
+  optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate, type ScheduleSlot, type WorkoutTemplate,
 } from './stageA'
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
 import { RestStep, SetStep } from './WorkoutSteps'
@@ -238,9 +238,10 @@ function TodayFlow({ repository, ...initial }: TodayData) {
 
     if (phase === 'feedback' || finishingEarly) {
       const status = confirmed === 0 ? 'abandoned' : allTargetsMet ? 'completed' : 'partial'
+      const heading = confirmed === planSnapshot.sets.length ? 'Все подходы подтверждены' : 'Подходы завершены'
       return (
         <>
-          <h2>{phase === 'feedback' ? 'Все подходы подтверждены' : 'Досрочное завершение'}</h2>
+          <h2>{phase === 'feedback' ? heading : 'Досрочное завершение'}</h2>
           <p>Итог ещё не сохранён.</p>
           <WorkoutResult workout={current} />
           <button type="button" disabled={busy} onClick={() => run(async () => {
@@ -258,6 +259,11 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     const set = planSnapshot.sets.find(({ id }) => id === session.currentSetId)
     if (!set || (phase === 'rest' && !timer)) return <p role="alert">Не удалось восстановить текущий подход.</p>
 
+    const record = (actual: number | null) => run(async () => {
+      await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now())
+      await refreshWorkout(id)
+    })
+
     return (
       <>
         {hasExtras && <ExerciseLabel exerciseId={set.exerciseId} />}
@@ -266,10 +272,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         ) : (
           <SetStep key={set.id} ordinal={set.ordinal} count={planSnapshot.sets.length} target={set.targetReps} busy={busy}
             exerciseLabelId={hasExtras ? 'current-exercise' : undefined}
-            onConfirm={(actual) => run(async () => {
-              await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now())
-              await refreshWorkout(id)
-            })} />
+            onConfirm={record} onSkip={set.exerciseId === pullUpId ? undefined : () => record(null)} />
         )}
         <p>{hasExtras ? 'Всего подтягиваний' : 'Всего повторений'}: {total}</p>
         <button type="button" className="secondary" disabled={busy}

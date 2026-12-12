@@ -30,13 +30,14 @@ export function RestStep({ deadline, ordinal, busy, onStart }: {
   )
 }
 
-export function SetStep({ ordinal, count, target, exerciseLabelId, busy, onConfirm }: {
+export function SetStep({ ordinal, count, target, exerciseLabelId, busy, onConfirm, onSkip }: {
   ordinal: number
   count: number
   target: number | null
   exerciseLabelId?: string
   busy: boolean
   onConfirm: (reps: number) => void
+  onSkip?: () => void
 }) {
   const [value, setValue] = useState('')
   const reps = Number(value)
@@ -56,6 +57,8 @@ export function SetStep({ ordinal, count, target, exerciseLabelId, busy, onConfi
           value={value} disabled={busy} onChange={(event) => setValue(event.target.value)} />
         <button type="submit" disabled={busy || !valid}>Подтвердить подход</button>
       </form>
+      {onSkip && <button type="button" className="secondary" disabled={busy}
+        aria-describedby={exerciseLabelId} onClick={onSkip}>Пропустить подход</button>}
     </>
   )
 }

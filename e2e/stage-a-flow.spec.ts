@@ -394,6 +394,91 @@ test.describe('exercise changes at 360×800', () => {
         }
       }
     })
+
+    test(`skips both push-up sets and saves a partial workout at ${zoom}%`, async ({ page }) => {
+      await page.addInitScript(scale => document.addEventListener('DOMContentLoaded', () => {
+        document.documentElement.style.setProperty('font-size', `${scale}%`, 'important')
+      }), zoom)
+      const step = (ordinal: number) => page.getByRole('heading', { name: `Подход ${ordinal} из 9` })
+      const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
+      const confirm = page.getByRole('button', { name: 'Подтвердить подход' })
+      await setupProfile(page)
+      await confirmReadiness(page, 'Начать с дополнениями')
+      await page.getByRole('button', { name: 'Разминка выполнена' }).tap()
+
+      for (let ordinal = 1; ordinal <= 5; ordinal += 1) {
+        await expect(step(ordinal)).toBeVisible()
+        await expect(skip).toHaveCount(0)
+        await page.getByRole('spinbutton').fill('1')
+        await confirm.tap()
+        if (ordinal < 5) await finishRest(page, ordinal)
+      }
+
+      for (const ordinal of [6, 7]) {
+        await expect(step(ordinal)).toBeVisible()
+        await checkExerciseText(page.getByText('Отжимания от пола', { exact: true }))
+        await expect(confirm).toBeDisabled()
+        await expect(skip).toBeEnabled()
+        await skip.tap()
+        await expect(step(ordinal + 1)).toBeVisible()
+        if (ordinal === 7) {
+          expect(await page.evaluate(() => [innerWidth, innerHeight, getComputedStyle(document.documentElement).fontSize]))
+            .toEqual([360, 800, zoom === 200 ? '32px' : '16px'])
+          await checkExerciseText(page.getByText('Приседания с собственным весом', { exact: true }))
+        }
+        await page.reload()
+        await expect(step(ordinal + 1)).toBeVisible()
+        const { sessions: [session], setLogs } = await readDatabase(page)
+        expect(setLogs).toHaveLength(ordinal)
+        expect(setLogs.filter(log => log.ordinal === ordinal)).toMatchObject([{
+          id: session.planSnapshot.sets[ordinal - 1].id, sessionId: session.id, ordinal,
+          exerciseId: 'pushup_floor', status: 'skipped', attempted: false,
+          actualReps: null, actualSeconds: null, performedAt: null, formConfirmed: false,
+        }])
+      }
+
+      // At 100% compare skipped, zero and unperformed. At 200% meet all
+      // remaining targets so the skips alone cause the partial result.
+      const finishEarly = zoom === 100
+      const squatReps = finishEarly ? [0] : [8, 8]
+      for (const [index, actualReps] of squatReps.entries()) {
+        await expect(step(8 + index)).toBeVisible()
+        await page.getByRole('spinbutton').fill(String(actualReps))
+        await confirm.tap()
+      }
+      if (finishEarly) {
+        await expect(step(9)).toBeVisible()
+        await page.getByRole('button', { name: 'Завершить досрочно' }).tap()
+      } else {
+        await expect(page.getByRole('heading', { name: 'Подходы завершены' })).toBeVisible()
+      }
+
+      await page.getByRole('button', { name: 'Сохранить итог' }).tap()
+      const summaryHeading = page.getByRole('heading', { name: 'Неполная тренировка' })
+      await expect(summaryHeading).toBeVisible()
+      const saved = await readDatabase(page)
+      expect(saved.sessions).toMatchObject([{ phase: 'summary', status: 'partial' }])
+      expect(saved.setLogs).toHaveLength(7 + squatReps.length)
+      for (const [index, actualReps] of squatReps.entries()) {
+        const ordinal = 8 + index
+        expect(saved.setLogs.filter(log => log.ordinal === ordinal)).toMatchObject([{
+          id: saved.sessions[0].planSnapshot.sets[ordinal - 1].id, sessionId: saved.sessions[0].id, ordinal,
+          exerciseId: 'squat_bodyweight', status: 'done', attempted: true, actualReps, performedAt: time + 4 * 120_000,
+        }])
+      }
+      await page.reload()
+      await expect(summaryHeading).toBeVisible()
+      await expect(page.getByText(`Подтверждённые подходы: ${5 + squatReps.length} из 9`)).toBeVisible()
+      await expect(page.getByText('Всего подтягиваний: 5', { exact: true })).toBeVisible()
+      await expect(resultRows(page).locator('span')).toHaveText([
+        ...[1, 2, 3, 4, 5].map(ordinal => `Подход ${ordinal} · Подтягивания`),
+        'Подход 6 · Отжимания от пола', 'Подход 7 · Отжимания от пола',
+        'Подход 8 · Приседания с собственным весом', 'Подход 9 · Приседания с собственным весом',
+      ])
+      const squatResults = finishEarly ? ['0', 'Не выполнен'] : ['8', '8']
+      await expect(resultRows(page).locator('strong')).toHaveText(['1', '1', '1', '1', '1', 'Пропущен', 'Пропущен', ...squatResults])
+      expect(await readDatabase(page)).toEqual(saved)
+    })
   }
 })
 
