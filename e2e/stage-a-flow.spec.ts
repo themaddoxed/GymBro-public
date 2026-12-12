@@ -1,5 +1,6 @@
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Calibration, Profile, ReadinessCheck, Session, SetLog, TimerState } from '../src/storage/workoutRepository'
+import { checkSchedule, getInitialPlan } from '../src/workout/stageA'
 import approvedWarmup from '../fixtures/approved-warmup.json' with { type: 'json' }
 
 const time = Date.UTC(2026, 11, 2, 12)
@@ -33,8 +34,8 @@ async function readDatabase(page: Page): Promise<StoredWorkoutData> {
   })
 }
 
-async function openProfileSetup(page: Page) {
-  await page.clock.setFixedTime(new Date(time))
+async function openProfileSetup(page: Page, now = time) {
+  await page.clock.setFixedTime(new Date(now))
   await page.goto('/')
   await page.getByRole('button', { name: 'Настроить профиль' }).click()
 }
@@ -254,6 +255,89 @@ for (const { max, goal, target, reached } of [
   })
 }
 
+test('calculates five single repetitions and two minutes of rest at maximum three', () => {
+  expect(getInitialPlan(3, 10)).toEqual({ kind: 'plan', sets: [1, 1, 1, 1, 1], restSeconds: 120 })
+})
+
+const berlin = 'Europe/Berlin'
+const berlinSpring = Date.UTC(2027, 2, 26)
+const berlinAutumn = Date.UTC(2027, 9, 29)
+const intervalWarning = /между занятиями меньше 48 часов/i
+
+test('checks elapsed time through both Berlin clock changes and the closing weekly interval', () => {
+  const fridaySunday = (sunday: string, friday = '19:00') => [{ weekday: 5, time: friday }, { weekday: 7, time: sunday }]
+
+  expect(checkSchedule(fridaySunday('19:00'), berlin, berlinSpring)).toBe(true) // 47 hours
+  expect(checkSchedule(fridaySunday('20:00'), berlin, berlinSpring)).toBe(false) // 48 hours
+  expect(checkSchedule(fridaySunday('19:00'), 'UTC', berlinSpring)).toBe(false) // 48 hours
+  expect(checkSchedule(fridaySunday('19:00'), berlin, berlinAutumn)).toBe(false) // 49 hours
+  expect(checkSchedule(fridaySunday('18:00'), berlin, berlinAutumn)).toBe(false) // 48 hours
+  expect(checkSchedule(fridaySunday('17:59'), berlin, berlinAutumn)).toBe(true) // 47h 59m
+  expect(checkSchedule(fridaySunday('02:30', '02:30'), berlin, berlinSpring)).toBe(false) // moves to Sunday 03:30
+  expect(checkSchedule(fridaySunday('02:30', '03:00'), berlin, berlinAutumn)).toBe(true) // uses the first 02:30
+  expect(checkSchedule([{ weekday: 1, time: '18:30' }, { weekday: 7, time: '20:15' }], 'UTC', time)).toBe(true)
+})
+
+test('updates the spring clock-change warning while editing timezone with the network disconnected', async ({ page, context }) => {
+  await openProfileSetup(page, berlinSpring)
+  await context.setOffline(true)
+  await page.getByLabel('Занятий в неделю').selectOption('2')
+  await page.getByLabel('День занятия 1').selectOption('5')
+  await page.getByLabel('День занятия 2').selectOption('7')
+  const timezone = page.getByLabel('Часовой пояс')
+  const warning = page.getByText(intervalWarning)
+
+  await timezone.fill(berlin)
+  await expect(warning).toBeVisible()
+  await timezone.fill('UTC')
+  await expect(warning).toHaveCount(0)
+  await timezone.fill('Europe/')
+  await expect(warning).toHaveCount(0)
+  await timezone.fill(berlin)
+  await expect(warning).toBeVisible()
+
+  await page.getByRole('button', { name: 'Сохранить профиль' }).click()
+  await expect(page.getByText(`Часовой пояс: ${berlin}`)).toBeVisible()
+  await expect(warning).toBeVisible()
+  const saved = await readDatabase(page)
+  expect(saved.profiles).toMatchObject([{ timezone: berlin }])
+  expectNoWorkoutRecords(saved)
+  await context.setOffline(false)
+  await page.reload()
+  await expect(warning).toBeVisible()
+  expect(await readDatabase(page)).toEqual(saved)
+})
+
+test('leaves 49 and exactly 48 elapsed hours clear across the autumn clock change', async ({ page }) => {
+  await openProfileSetup(page, berlinAutumn)
+  await page.getByLabel('Занятий в неделю').selectOption('2')
+  await page.getByLabel('День занятия 1').selectOption('5')
+  await page.getByLabel('День занятия 2').selectOption('7')
+  await page.getByLabel('Часовой пояс').fill(berlin)
+  const warning = page.getByText(intervalWarning)
+  const sunday = page.getByLabel('Время занятия 2')
+  await expect(warning).toHaveCount(0)
+  await sunday.fill('18:00')
+  await expect(warning).toHaveCount(0)
+  await sunday.fill('17:59')
+  await expect(warning).toBeVisible()
+})
+
+test('saves two different times on the same day after an interval warning', async ({ page }) => {
+  await openProfileSetup(page)
+  await page.getByLabel('Занятий в неделю').selectOption('2')
+  await page.getByLabel('День занятия 2').selectOption('1')
+  await page.getByLabel('Время занятия 1').fill('09:00')
+  await expect(page.getByRole('status')).toContainText(intervalWarning)
+  await page.getByRole('button', { name: 'Сохранить профиль' }).click()
+  await expect(page.getByText('Занятий в неделю: 2. Пн 09:00, Пн 19:00', { exact: true })).toBeVisible()
+  const saved = await readDatabase(page)
+  expect(JSON.parse(String(saved.profiles[0].preferences.initialSchedule))).toEqual([
+    { weekday: 1, time: '09:00' }, { weekday: 1, time: '19:00' },
+  ])
+  expectNoWorkoutRecords(saved)
+})
+
 test('confirms edited equipment, capabilities and two slots after a non-blocking 48-hour warning', async ({ page }) => {
   await openProfileSetup(page)
   await expect(page.getByLabel('Часовой пояс')).toHaveValue('Europe/Moscow')
@@ -262,7 +346,7 @@ test('confirms edited equipment, capabilities and two slots after a non-blocking
     await expect(page.getByLabel(`День занятия ${index + 1}`)).toHaveValue(String(day))
     await expect(page.getByLabel(`Время занятия ${index + 1}`)).toHaveValue('19:00')
   }
-  await expect(page.getByText('Между занятиями меньше 48 часов.', { exact: false })).toHaveCount(0)
+  await expect(page.getByText(intervalWarning)).toHaveCount(0)
 
   await page.getByLabel('Имя', { exact: true }).fill('Тестовый профиль')
   await page.getByLabel('Часовой пояс').fill('Asia/Tokyo')
@@ -275,7 +359,7 @@ test('confirms edited equipment, capabilities and two slots after a non-blocking
   await page.getByLabel('День занятия 2').selectOption('7')
   await page.getByLabel('Время занятия 1').fill('18:30')
   await page.getByLabel('Время занятия 2').fill('20:15')
-  await expect(page.getByRole('status')).toContainText('Между занятиями меньше 48 часов.')
+  await expect(page.getByRole('status')).toContainText(intervalWarning)
   await page.getByRole('button', { name: 'Сохранить профиль' }).click()
 
   const checkProfile = async () => {
@@ -284,7 +368,7 @@ test('confirms edited equipment, capabilities and two slots after a non-blocking
     await expect(page.getByText('Оборудование: Отдельные брусья', { exact: true })).toBeVisible()
     await expect(page.getByText('Подтверждённые возможности: Обе стойки устойчивы при вертикальном упоре', { exact: true })).toBeVisible()
     await expect(page.getByText('Занятий в неделю: 2. Пн 18:30, Вс 20:15', { exact: true })).toBeVisible()
-    await expect(page.getByRole('status')).toContainText('Между занятиями меньше 48 часов.')
+    await expect(page.getByRole('status')).toContainText(intervalWarning)
     await expect(page.getByText('Для старта нужен турник с подтверждённой нагрузкой в висе.')).toBeVisible()
     await expect(page.getByRole('button', { name: 'Начать', exact: true })).toHaveCount(0)
   }
@@ -327,6 +411,7 @@ test('keeps entered values and writes no profile on invalid maximum, goal, timez
     { field: goal, invalid: '2.5', valid: '10', message: 'Цель должна быть положительным целым числом' },
     { field: goal, invalid: '', valid: '10', message: 'Цель должна быть положительным целым числом' },
     { field: timezone, invalid: 'n/a', valid: 'UTC', message: 'Укажите действительный часовой пояс' },
+    { field: timezone, invalid: '+03:00', valid: 'UTC', message: 'Укажите действительный часовой пояс' },
     { field: slotTime, invalid: '24:00', valid: '19:00', message: 'Укажите время в формате ЧЧ:ММ' },
   ]) {
     await field.fill(invalid)
@@ -337,7 +422,7 @@ test('keeps entered values and writes no profile on invalid maximum, goal, timez
   }
   await day.selectOption('1')
   await save.click()
-  await expect(page.getByRole('alert')).toHaveText('Выберите разные дни недели для занятий')
+  await expect(page.getByRole('alert')).toHaveText('Для каждого занятия укажите своё сочетание дня и времени')
   await expect(page.getByLabel('Имя', { exact: true })).toHaveValue('Тестовый профиль')
   const invalid = await readDatabase(page)
   expect(invalid.profiles).toEqual([])

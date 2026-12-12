@@ -5,8 +5,9 @@ const pullUpBar = 'pull-up-bar'
 const exerciseId = 'pull-up'
 const movementStandardId = 'pull-up-standard'
 const algorithmVersion = 'stage-a-1'
-const minutesPerDay = 24 * 60
-const minutesPerWeek = 7 * minutesPerDay
+const minuteMs = 60_000
+const dayMs = 24 * 60 * minuteMs
+const weekMs = 7 * dayMs
 
 export const equipmentOptions = [
   { value: pullUpBar, name: 'Турник', label: 'Турник рассчитан на нагрузку в висе', capability: 'Перекладина допускает вертикальную нагрузку в висе' },
@@ -42,34 +43,69 @@ export function getInitialPlan(maxReps: number, goalReps: number) {
   } as const
 }
 
-export function checkSchedule(schedule: readonly ScheduleSlot[]) {
+function scheduleOffsets(schedule: readonly ScheduleSlot[]) {
   if (schedule.length !== 2 && schedule.length !== 3) throw new RangeError('Выберите два или три занятия в неделю')
-  const minutes = schedule.map(({ weekday, time }) => {
+  const offsets = schedule.map(({ weekday, time }) => {
     if (!weekdayOptions.some(({ value }) => value === weekday)) throw new RangeError('Укажите день недели')
     if (!/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(time)) throw new RangeError('Укажите время в формате ЧЧ:ММ')
     const [hour, minute] = time.split(':').map(Number)
-    return (weekday - 1) * minutesPerDay + hour * 60 + minute
-  }).sort((a, b) => a - b)
-  if (new Set(schedule.map(({ weekday }) => weekday)).size !== schedule.length) {
-    throw new RangeError('Выберите разные дни недели для занятий')
-  }
-  return minutes.some((start, index) => {
-    const next = index === minutes.length - 1 ? minutes[0] + minutesPerWeek : minutes[index + 1]
-    return next - start < 2 * minutesPerDay
+    return (weekday - 1) * dayMs + (hour * 60 + minute) * minuteMs
   })
+  if (new Set(offsets).size !== schedule.length) {
+    throw new RangeError('Для каждого занятия укажите своё сочетание дня и времени')
+  }
+  return offsets
+}
+
+function scheduleFormatter(timezone: string) {
+  try {
+    const formatter = new Intl.DateTimeFormat('en-GB', {
+      timeZone: timezone.trim(), calendar: 'iso8601', numberingSystem: 'latn', hourCycle: 'h23',
+      year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+    })
+    if (!/^[+-]/.test(formatter.resolvedOptions().timeZone)) return formatter
+  } catch {
+    // Unknown time zone identifier.
+  }
+  throw new RangeError('Укажите действительный часовой пояс, например Europe/Moscow или UTC')
+}
+
+// Use a UTC timestamp as a sortable representation of local date and time fields.
+function localClock(formatter: Intl.DateTimeFormat, instant: number) {
+  const parts = Object.fromEntries(formatter.formatToParts(instant).map(({ type, value }) => [type, Number(value)]))
+  const { year, month, day, hour, minute, second } = parts
+  return Date.UTC(year, month - 1, day, hour, minute, second)
+}
+
+function toInstant(formatter: Intl.DateTimeFormat, clock: number) {
+  const candidates = [-dayMs, dayMs].map((shift) => {
+    const sample = clock + shift
+    const offset = localClock(formatter, sample) - sample
+    return clock - offset
+  }).sort((a, b) => a - b)
+  // For a repeated time use the earlier instant. For a skipped time move forward by the gap.
+  return candidates.find((candidate) => localClock(formatter, candidate) === clock) ?? candidates[1]
+}
+
+export function checkSchedule(schedule: readonly ScheduleSlot[], timezone: string, now: number) {
+  const formatter = scheduleFormatter(timezone)
+  const offsets = scheduleOffsets(schedule)
+  const today = new Date(localClock(formatter, now))
+  const midnight = today.setUTCHours(0, 0, 0, 0)
+  const monday = midnight - ((today.getUTCDay() + 6) % 7) * dayMs
+  // Look ahead through one complete weekly cycle of future slots, including the closing interval.
+  const upcoming = [0, weekMs, 2 * weekMs].flatMap((week) =>
+    offsets.map((offset) => toInstant(formatter, monday + week + offset)),
+  ).filter((instant) => instant >= now).sort((a, b) => a - b).slice(0, schedule.length + 1)
+  return upcoming.some((instant, index) => index > 0 && instant - upcoming[index - 1] < 2 * dayMs)
 }
 
 export function createInitialProfile(input: InitialProfileInput, now: number) {
   const name = input.name.trim()
   if (!name) throw new RangeError('Укажите имя профиля')
   const timezone = input.timezone.trim()
-  try {
-    new Intl.DateTimeFormat('ru', { timeZone: timezone })
-  } catch {
-    throw new RangeError('Укажите действительный часовой пояс, например Europe/Moscow')
-  }
   const initialPlan = getInitialPlan(input.maxReps, input.goalReps)
-  const scheduleConflict = checkSchedule(input.schedule)
+  const scheduleConflict = checkSchedule(input.schedule, timezone, now)
   const equipment = [...new Set(input.equipment)]
   const capabilities = [...new Set(input.capabilities)]
   if (equipment.some(item => !equipmentOptions.some(option => option.value === item))) {
@@ -105,7 +141,7 @@ export function readInitialSchedule(profile: Profile): ScheduleSlot[] {
   if (typeof stored !== 'string') return []
   try {
     const schedule: ScheduleSlot[] = JSON.parse(stored)
-    checkSchedule(schedule)
+    scheduleOffsets(schedule)
     return schedule
   } catch {
     return []

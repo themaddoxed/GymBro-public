@@ -324,7 +324,16 @@ function TodayFlow({ repository, ...initial }: TodayData) {
 }
 
 const suggestedSchedule: ScheduleSlot[] = [1, 3, 5].map((weekday) => ({ weekday, time: '19:00' }))
-const scheduleWarning = 'Между занятиями меньше 48 часов. Можно сохранить расписание или изменить дни и время.'
+const scheduleWarning = 'В ближайшем цикле расписания между занятиями меньше 48 часов. Можно сохранить расписание или изменить дни и время.'
+
+function hasScheduleConflict(schedule: readonly ScheduleSlot[], timezone: string) {
+  try {
+    return checkSchedule(schedule, timezone, Date.now())
+  } catch {
+    // Report unfinished or invalid slots when the user confirms the form.
+    return false
+  }
+}
 
 function ProfileSetup({ busy, onSave }: {
   busy: boolean
@@ -332,16 +341,12 @@ function ProfileSetup({ busy, onSave }: {
 }) {
   const [schedule, setSchedule] = useState(suggestedSchedule)
   const [scheduleCount, setScheduleCount] = useState(3)
+  const [timezone, setTimezone] = useState('Europe/Moscow')
   const [equipment, setEquipment] = useState<string[]>(equipmentOptions.map(({ value }) => value))
   const [capabilities, setCapabilities] = useState<string[]>([equipmentOptions[0].capability])
   const [validationMessage, setValidationMessage] = useState('')
   const visibleSchedule = schedule.slice(0, scheduleCount)
-  let scheduleConflict = false
-  try {
-    scheduleConflict = checkSchedule(visibleSchedule)
-  } catch {
-    // Report unfinished or invalid slots when the user confirms the form.
-  }
+  const scheduleConflict = hasScheduleConflict(visibleSchedule, timezone)
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -354,7 +359,7 @@ function ProfileSetup({ busy, onSave }: {
     try {
       records = createInitialProfile({
         name: String(fields.get('name') ?? ''),
-        timezone: String(fields.get('timezone') ?? ''),
+        timezone,
         maxReps: numberField('maxReps'),
         goalReps: numberField('goalReps'),
         equipment,
@@ -376,7 +381,7 @@ function ProfileSetup({ busy, onSave }: {
   return (
     <>
       <h2>Настройка тренировки</h2>
-      <form className="workout-form" noValidate onSubmit={submit}>
+      <form className="workout-form" noValidate onSubmit={submit} onChange={() => setValidationMessage('')}>
         <label htmlFor="profile-name">Имя</label>
         <input id="profile-name" name="name" defaultValue="Локальный профиль" required />
         <label htmlFor="profile-max">Текущий максимум, со слов пользователя</label>
@@ -384,7 +389,7 @@ function ProfileSetup({ busy, onSave }: {
         <label htmlFor="profile-goal">Цель по подтягиваниям</label>
         <input id="profile-goal" name="goalReps" type="number" min="1" step="1" defaultValue="10" required />
         <label htmlFor="profile-timezone">Часовой пояс</label>
-        <input id="profile-timezone" name="timezone" defaultValue="Europe/Moscow" required />
+        <input id="profile-timezone" value={timezone} onChange={(event) => setTimezone(event.target.value)} required />
         <fieldset className="workout-form" style={{ minInlineSize: 0 }}>
           <legend>Оборудование и возможности</legend>
           {equipmentOptions.map(({ value, name, label, capability }) => (
@@ -466,7 +471,7 @@ function ProfileDetails({ profile, calibration }: { profile: Profile; calibratio
         <>
           <p>Занятий в неделю: {schedule.length}. {schedule.map(({ weekday, time }) =>
             `${weekdayOptions.find(({ value }) => value === weekday)?.label} ${time}`).join(', ')}</p>
-          {checkSchedule(schedule) && <p role="status">{scheduleWarning}</p>}
+          {hasScheduleConflict(schedule, profile.timezone) && <p role="status">{scheduleWarning}</p>}
         </>
       )}
     </>
