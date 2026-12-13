@@ -1,6 +1,9 @@
 import Dexie, { type EntityTable } from 'dexie'
+import {
+  acquireWorkoutLock, currentWorkoutToken, releaseWorkoutLock, takeReloadToken, workoutLockAvailable, workoutLockName,
+} from './workoutWriteLock'
 
-export const workoutDatabaseVersion = 1
+export const workoutDatabaseVersion = 2
 
 export type Profile = {
   id: string
@@ -116,6 +119,7 @@ export type SetConfirmation = {
 
 // Missing secondary keys are omitted from IndexedDB indexes.
 type StoredSession = Session & { openProfileId?: string }
+type WorkoutOwner = { profileId: string; token: string }
 
 class WorkoutDatabase extends Dexie {
   profiles!: EntityTable<Profile, 'id'>
@@ -125,10 +129,11 @@ class WorkoutDatabase extends Dexie {
   setLogs!: EntityTable<SetLog, 'id'>
   timers!: EntityTable<TimerState, 'sessionId'>
   feedback!: EntityTable<Feedback, 'sessionId'>
+  workoutOwners!: EntityTable<WorkoutOwner, 'profileId'>
 
   constructor(name: string) {
     super(name)
-    this.version(workoutDatabaseVersion).stores({
+    this.version(1).stores({
       profiles: 'id',
       calibrations: 'id',
       readinessChecks: 'id',
@@ -137,6 +142,7 @@ class WorkoutDatabase extends Dexie {
       timers: 'sessionId',
       feedback: 'sessionId',
     })
+    this.version(workoutDatabaseVersion).stores({ workoutOwners: 'profileId' })
   }
 }
 
@@ -144,6 +150,13 @@ export class WorkoutConflictError extends Error {
   constructor(message: string) {
     super(message)
     this.name = 'WorkoutConflictError'
+  }
+}
+
+export class WorkoutOwnershipError extends WorkoutConflictError {
+  constructor(message = 'Право записи изменилось. Проверьте текущее состояние тренировки') {
+    super(message)
+    this.name = 'WorkoutOwnershipError'
   }
 }
 
@@ -191,6 +204,60 @@ export class WorkoutRepository {
     this.db.close()
   }
 
+  getWriteToken(profileId: string) {
+    return currentWorkoutToken(this.lockName(profileId))
+  }
+
+  isWriteAvailable(profileId: string) {
+    return workoutLockAvailable(this.lockName(profileId))
+  }
+
+  claimWriteAccess(profileId: string, sessionId: string) {
+    return this.acquireWriteAccess(profileId, sessionId)
+  }
+
+  restoreWriteAccess(profileId: string, sessionId: string) {
+    const current = this.getWriteToken(profileId)
+    if (current) return Promise.resolve(current)
+    const previous = takeReloadToken(this.lockName(profileId))
+    return previous ? this.acquireWriteAccess(profileId, sessionId, previous) : Promise.resolve(undefined)
+  }
+
+  private lockName(profileId: string) {
+    return workoutLockName(this.db.name, profileId)
+  }
+
+  private acquireWriteAccess(profileId: string, sessionId: string, previous?: string) {
+    if (typeof navigator === 'undefined' || !navigator.locks) {
+      throw new WorkoutOwnershipError('Браузер не поддерживает блокировку записи тренировки')
+    }
+    const { sessions, workoutOwners } = this.db
+    return acquireWorkoutLock(this.lockName(profileId), (token) =>
+      this.db.transaction('rw', sessions, workoutOwners, async () => {
+        if ((await this.findOpenSession(profileId))?.id !== sessionId) return false
+        if (previous && (await workoutOwners.get(profileId))?.token !== previous) return false
+        await workoutOwners.put({ profileId, token })
+        return true
+      }),
+    )
+  }
+
+  // Passing null represents a command rendered without write access. Repository
+  // callers that omit the argument can use their document's grant or reload it.
+  private async resolveWriteToken(sessionId: string, token: string | null | undefined) {
+    if (token !== undefined) return token ?? undefined
+    const session = await this.db.sessions.get(sessionId)
+    if (session?.openProfileId) return this.restoreWriteAccess(session.profileId, sessionId)
+    return undefined
+  }
+
+  private async requireWriteAccess(profileId: string, token: string | undefined) {
+    if (!token || (await this.db.workoutOwners.get(profileId))?.token !== token ||
+        this.getWriteToken(profileId) !== token) {
+      throw new WorkoutOwnershipError()
+    }
+  }
+
   async getProfile(): Promise<Profile | undefined> {
     return this.db.profiles.toCollection().first()
   }
@@ -222,8 +289,30 @@ export class WorkoutRepository {
   }
 
   async startSession(input: SessionStart, readiness?: ReadinessCheck): Promise<Session> {
-    const { profiles, calibrations, sessions, readinessChecks, setLogs } = this.db
-    return this.db.transaction('rw', profiles, calibrations, sessions, readinessChecks, setLogs, async () => {
+    const { profileId } = input
+    const current = this.getWriteToken(profileId)
+    if (current) return this.insertSession(input, readiness, current, false)
+    if (typeof navigator === 'undefined' || !navigator.locks) {
+      throw new WorkoutOwnershipError('Браузер не поддерживает блокировку записи тренировки')
+    }
+    let started: Session | undefined
+    const token = await acquireWorkoutLock(this.lockName(profileId), async (token) => {
+      started = await this.insertSession(input, readiness, token, true)
+      return true
+    })
+    if (!token || !started) throw new WorkoutOwnershipError('Тренировка уже открыта в другой вкладке')
+    return started
+  }
+
+  private insertSession(input: SessionStart, readiness: ReadinessCheck | undefined, token: string, claiming: boolean) {
+    const { profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners } = this.db
+    return this.db.transaction('rw', [profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners], async () => {
+      if (claiming) {
+        if (await this.findOpenSession(input.profileId)) throw new WorkoutOwnershipError()
+        await workoutOwners.put({ profileId: input.profileId, token })
+      } else {
+        await this.requireWriteAccess(input.profileId, token)
+      }
       const profile = await profiles.get(input.profileId)
       const { calibration: snapshot, sets } = input.planSnapshot
       if (!profile || profile.currentCalibrationId !== snapshot.id) {
@@ -303,10 +392,12 @@ export class WorkoutRepository {
     })
   }
 
-  async enterSet(sessionId: string, expectedRevision: number, now: number): Promise<Session> {
-    const { sessions, timers } = this.db
-    return this.db.transaction('rw', sessions, timers, async () => {
+  async enterSet(sessionId: string, expectedRevision: number, now: number, writeToken?: string | null): Promise<Session> {
+    const token = await this.resolveWriteToken(sessionId, writeToken)
+    const { sessions, timers, workoutOwners } = this.db
+    return this.db.transaction('rw', sessions, timers, workoutOwners, async () => {
       const session = requireSession(await sessions.get(sessionId))
+      await this.requireWriteAccess(session.profileId, token)
       requireRevision(session, expectedRevision)
       if (session.status !== 'active' || !session.currentSetId ||
           (session.phase !== 'warmup' && session.phase !== 'rest')) {
@@ -325,9 +416,10 @@ export class WorkoutRepository {
     })
   }
 
-  async recordSet(command: SetConfirmation, savedAt: number): Promise<SetLog> {
-    const { sessions, setLogs, timers } = this.db
-    return this.db.transaction('rw', sessions, setLogs, timers, async () => {
+  async recordSet(command: SetConfirmation, savedAt: number, writeToken?: string | null): Promise<SetLog> {
+    const token = await this.resolveWriteToken(command.sessionId, writeToken)
+    const { sessions, setLogs, timers, workoutOwners } = this.db
+    return this.db.transaction('rw', sessions, setLogs, timers, workoutOwners, async () => {
       const previous = await setLogs.get(command.setId)
       if (previous && previous.status !== 'pending') {
         const previousActual = previous.actualReps ?? previous.actualSeconds
@@ -339,6 +431,7 @@ export class WorkoutRepository {
         throw new WorkoutConflictError('Подход уже сохранён с другими данными')
       }
       const session = requireSession(await sessions.get(command.sessionId))
+      await this.requireWriteAccess(session.profileId, token)
       requireRevision(session, command.expectedRevision)
       const plannedSets = session.planSnapshot.sets
       const index = plannedSets.findIndex(({ id }) => id === command.setId)
@@ -387,9 +480,12 @@ export class WorkoutRepository {
     })
   }
 
-  async setPaused(sessionId: string, expectedRevision: number, paused: boolean, now: number): Promise<Session> {
-    return this.db.transaction('rw', this.db.sessions, async () => {
-      const session = requireSession(await this.db.sessions.get(sessionId))
+  async setPaused(sessionId: string, expectedRevision: number, paused: boolean, now: number, writeToken?: string | null): Promise<Session> {
+    const token = await this.resolveWriteToken(sessionId, writeToken)
+    const { sessions, workoutOwners } = this.db
+    return this.db.transaction('rw', sessions, workoutOwners, async () => {
+      const session = requireSession(await sessions.get(sessionId))
+      await this.requireWriteAccess(session.profileId, token)
       requireRevision(session, expectedRevision)
       if (session.status !== (paused ? 'active' : 'paused')) {
         throw new WorkoutConflictError('Проверьте текущее состояние тренировки')
@@ -406,7 +502,7 @@ export class WorkoutRepository {
         revision: session.revision + 1,
         pauseIntervals,
       }
-      await this.db.sessions.put(updated)
+      await sessions.put(updated)
       return toSession(updated)
     })
   }
@@ -418,11 +514,14 @@ export class WorkoutRepository {
     status: TerminalStatus
     endedAt: number
     feedback?: Omit<Feedback, 'sessionId'>
-  }): Promise<Session> {
-    const { sessions, timers, feedback } = this.db
-    return this.db.transaction('rw', sessions, timers, feedback, async () => {
+  }, writeToken?: string | null): Promise<Session> {
+    const token = await this.resolveWriteToken(input.sessionId, writeToken)
+    const { sessions, timers, feedback, workoutOwners } = this.db
+    let finalized = false
+    const result = await this.db.transaction('rw', sessions, timers, feedback, workoutOwners, async () => {
       const session = requireSession(await sessions.get(input.sessionId))
       if (session.status !== 'active' && session.status !== 'paused') return toSession(session)
+      await this.requireWriteAccess(session.profileId, token)
       requireRevision(session, input.expectedRevision)
       const updated: Session = {
         ...toSession(session),
@@ -439,7 +538,11 @@ export class WorkoutRepository {
       if (input.feedback) await feedback.add({ ...input.feedback, sessionId: session.id })
       await timers.delete(session.id)
       await sessions.put(updated)
+      await workoutOwners.delete(session.profileId)
+      finalized = true
       return updated
     })
+    if (finalized && token) await releaseWorkoutLock(this.lockName(result.profileId), token)
+    return result
   }
 }
