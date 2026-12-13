@@ -1,13 +1,17 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router'
 import { WorkoutConflictError, WorkoutRepository, type Calibration, type Profile } from '../storage/workoutRepository'
 import { resolveWarmup } from '../catalog'
 import {
-  buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, getProfilePlan, readInitialSchedule,
-  supportsPullUps, weekdayOptions, workoutLocalDate, type ScheduleSlot,
+  buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, exerciseInstructions, exerciseName,
+  getProfilePlan, optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate,
+  type ScheduleSlot, type WorkoutTemplate,
 } from './stageA'
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
-import { RestStep, SetStep } from './WorkoutSteps'
+import { isTouchClick, RestStep, SetStep, type SkipTouch } from './WorkoutSteps'
+
+const skipRepeatWindowMs = 300
+const skipRepeatRadiusPx = 12
 
 type TodayData = {
   repository: WorkoutRepository
@@ -71,18 +75,43 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [calibration, setCalibration] = useState(initial.calibration)
   const [workout, setWorkout] = useState(initial.workout)
   const [settingUp, setSettingUp] = useState(false)
-  const [checkingReadiness, setCheckingReadiness] = useState(false)
+  const [template, setTemplate] = useState<WorkoutTemplate>()
   const [finishingEarly, setFinishingEarly] = useState(false)
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState<{ message: string; conflict: boolean }>()
   const [resumeRequest, requestResume] = useState(0)
   const writing = useRef(false)
+  const recentSkip = useRef<(SkipTouch & { until: number }) | undefined>(undefined)
   const writeSequence = useRef(0)
   const readResumeRequest = useRef(0)
   const navigate = useNavigate()
   const profileId = profile?.id
   const sessionId = workout?.session.id
   const sessionRevision = workout?.session.revision
+
+  useEffect(() => {
+    // The setup form can leave the plan above the viewport on mobile.
+    if (profileId) window.scrollTo(0, 0)
+  }, [profileId, template])
+
+  useEffect(() => {
+    function blockRepeatedSkip(event: MouseEvent) {
+      const previous = recentSkip.current
+      if (!previous || !isTouchClick(event) || performance.now() >= previous.until) return
+      const { clientX, clientY } = event
+      const { left, top, right, bottom } = previous.area
+      const insideOldButton = clientX >= left && clientX < right && clientY >= top && clientY < bottom
+      const nearOriginalTouch = Math.hypot(clientX - previous.clientX, clientY - previous.clientY) <= skipRepeatRadiusPx
+      if (!insideOldButton && !nearOriginalTouch) return
+
+      // The next screen can place a different control where the skip button was.
+      event.preventDefault()
+      event.stopPropagation()
+    }
+
+    window.addEventListener('click', blockRepeatedSkip, true)
+    return () => window.removeEventListener('click', blockRepeatedSkip, true)
+  }, [])
 
   useEffect(() => {
     const requestVisibleSnapshot = () => {
@@ -117,7 +146,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       if (!result || (sessionRevision !== undefined && result.session.revision <= sessionRevision)) return
 
       setIssue(undefined)
-      setCheckingReadiness(false)
+      setTemplate(undefined)
       setFinishingEarly(false)
       if (result.session.phase === 'summary') {
         void navigate(`/workouts/${encodeURIComponent(result.session.id)}`, { replace: true })
@@ -176,7 +205,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   }
 
   function confirmReadiness() {
-    if (!profile || !calibration || !supportsPullUps(profile)) return
+    if (!template || !profile || !calibration || !supportsPullUps(profile)) return
     const plan = getProfilePlan(profile, calibration)
     if (plan?.kind !== 'plan') return
     return run(async () => {
@@ -190,11 +219,11 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         const session = await repository.startSession({
           id, profileId: profile.id, mode: 'standard', slotId: null, readinessCheckId, startedAt: now,
           timezoneAtStart: profile.timezone, localDate: workoutLocalDate(now, profile.timezone),
-          planSnapshot: buildInitialSnapshot(calibration, plan, id),
+          planSnapshot: buildInitialSnapshot(calibration, plan, id, template),
         }, { id: readinessCheckId, checkedAt: now, readiness: 'ready', painExerciseIds: [], resolvedPainEventIds: [] })
         setWorkout({ session, sets: [], timer: undefined, feedback: undefined })
       }
-      setCheckingReadiness(false)
+      setTemplate(undefined)
     })
   }
 
@@ -219,11 +248,12 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       await refreshWorkout(id)
     })
 
+    const { confirmed, allTargetsMet, hasExtras, total } = getResult(current)
     if (phase === 'warmup') return (
       <>
         <h2>{warmup.nameRu}</h2>
         <p>{warmup.instructionsRu}</p>
-        <p>Всего повторений: {getResult(current).total}</p>
+        <p>Всего повторений: {total}</p>
         <button type="button" disabled={busy} onClick={enterSet}>Разминка выполнена</button>
       </>
     )
@@ -231,11 +261,11 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     if (phase === 'summary') return <button type="button" onClick={() => showSummary(id)}>Открыть сохранённый результат</button>
 
     if (phase === 'feedback' || finishingEarly) {
-      const { confirmed, allTargetsMet } = getResult(current)
       const status = confirmed === 0 ? 'abandoned' : allTargetsMet ? 'completed' : 'partial'
+      const heading = confirmed === planSnapshot.sets.length ? 'Все подходы подтверждены' : 'Подходы завершены'
       return (
         <>
-          <h2>{phase === 'feedback' ? 'Все подходы подтверждены' : 'Досрочное завершение'}</h2>
+          <h2>{phase === 'feedback' ? heading : 'Досрочное завершение'}</h2>
           <p>Итог ещё не сохранён.</p>
           <WorkoutResult workout={current} />
           <button type="button" disabled={busy} onClick={() => run(async () => {
@@ -253,18 +283,26 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     const set = planSnapshot.sets.find(({ id }) => id === session.currentSetId)
     if (!set || (phase === 'rest' && !timer)) return <p role="alert">Не удалось восстановить текущий подход.</p>
 
+    const record = (actual: number | null, skipTouch?: SkipTouch) => {
+      return run(async () => {
+        await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now())
+        await refreshWorkout(id)
+        recentSkip.current = skipTouch && { ...skipTouch, until: performance.now() + skipRepeatWindowMs }
+      })
+    }
+
     return (
       <>
+        {hasExtras && <ExerciseLabel exerciseId={set.exerciseId} />}
         {phase === 'rest' && timer ? (
           <RestStep key={set.id} deadline={timer.restEndsAt} ordinal={set.ordinal} busy={busy} onStart={enterSet} />
         ) : (
           <SetStep key={set.id} ordinal={set.ordinal} count={planSnapshot.sets.length} target={set.targetReps} busy={busy}
-            onConfirm={(actual) => run(async () => {
-              await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now())
-              await refreshWorkout(id)
-            })} />
+            exerciseLabelId={hasExtras ? 'current-exercise' : undefined}
+            instructions={exerciseInstructions(set.exerciseId)}
+            onConfirm={record} onSkip={set.exerciseId === pullUpId ? undefined : (touch) => record(null, touch)} />
         )}
-        <p>Всего повторений: {getResult(current).total}</p>
+        <p>{hasExtras ? 'Всего подтягиваний' : 'Всего повторений'}: {total}</p>
         <button type="button" className="secondary" disabled={busy}
           onClick={() => { setFinishingEarly(true); setIssue(undefined) }}>Завершить досрочно</button>
       </>
@@ -291,21 +329,33 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
-    if (checkingReadiness) return (
+    if (template) return (
       <>
         <h2>Как вы себя чувствуете?</h2>
+        {template === 'withExtras' ? (
+          <>
+            <OptionalBlock />
+            <p>Подтвердите, что вам подходят эти упражнения и нагрузка.</p>
+          </>
+        ) : <p>Без дополнительных упражнений</p>}
         <p>Нажмите «Готов», если чувствуете себя хорошо и у вас ничего не болит.</p>
         <button type="button" disabled={busy} onClick={confirmReadiness}>Готов</button>
         <button type="button" className="secondary" disabled={busy}
-          onClick={() => { setCheckingReadiness(false); setIssue(undefined) }}>Назад</button>
+          onClick={() => { setTemplate(undefined); setIssue(undefined) }}>Назад</button>
       </>
     )
     return (
       <>
         <h2>Подтягивания</h2>
+        <p>Для тренировки нужен турник.</p>
         <p>{plan.sets.length} подходов по {plan.sets[0]} {plan.sets[0] === 1 ? 'повторению' : 'повторения'}</p>
         <p>Отдых между подходами: {plan.restSeconds} секунд</p>
-        <button type="button" onClick={() => setCheckingReadiness(true)}>Начать</button>
+        <strong id="main-plan">Без дополнительных упражнений</strong>
+        <p>Длительность — {(plan.sets.length - 1) * plan.restSeconds / 60} мин отдыха плюс время на разминку и подходы.</p>
+        <button type="button" aria-describedby="main-plan" onClick={() => setTemplate('main')}>Начать</button>
+        <strong>15–25 минут с дополнениями</strong>
+        <OptionalBlock />
+        <button type="button" className="secondary" onClick={() => setTemplate('withExtras')}>Начать с дополнениями</button>
         <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
@@ -320,6 +370,25 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           onClick={() => run(() => refreshWorkout(workout.session.id), 'Не удалось обновить состояние тренировки.')}>Обновить состояние</button>
       )}
     </section>
+  )
+}
+
+function ExerciseLabel({ exerciseId }: { exerciseId: string }) {
+  // Reveal the new task before paint without resetting scroll while the user enters reps.
+  useLayoutEffect(() => {
+    window.scrollTo(0, 0)
+  }, [exerciseId])
+
+  return <strong id="current-exercise">{exerciseName(exerciseId)}</strong>
+}
+
+function OptionalBlock() {
+  return (
+    <div>
+      {optionalBlock.map(({ exercise, count, reps }) => (
+        <p key={exercise.id}>{exercise.nameRu}&nbsp;{count}×{reps}</p>
+      ))}
+    </div>
   )
 }
 
