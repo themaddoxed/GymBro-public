@@ -30,6 +30,10 @@ export function RestStep({ deadline, ordinal, busy, onStart }: {
   )
 }
 
+export function isTouchClick(event: MouseEvent): boolean {
+  return 'pointerType' in event && event.pointerType === 'touch'
+}
+
 export type SkipTouch = {
   clientX: number
   clientY: number
@@ -74,8 +78,8 @@ export function SetStep({ ordinal, count, target, exerciseLabelId, instructions,
       </form>
       {onSkip && <button type="button" className="secondary" disabled={busy}
         aria-describedby={exerciseLabelId}
-        onClick={({ detail, clientX, clientY, currentTarget }) =>
-          onSkip(detail > 0 ? { clientX, clientY, area: currentTarget.getBoundingClientRect() } : undefined)}>
+        onClick={({ nativeEvent, clientX, clientY, currentTarget }) =>
+          onSkip(isTouchClick(nativeEvent) ? { clientX, clientY, area: currentTarget.getBoundingClientRect() } : undefined)}>
         Пропустить подход
       </button>}
     </>

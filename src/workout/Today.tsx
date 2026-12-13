@@ -8,7 +8,7 @@ import {
   type ScheduleSlot, type WorkoutTemplate,
 } from './stageA'
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
-import { RestStep, SetStep, type SkipTouch } from './WorkoutSteps'
+import { isTouchClick, RestStep, SetStep, type SkipTouch } from './WorkoutSteps'
 
 const skipRepeatWindowMs = 300
 const skipRepeatRadiusPx = 12
@@ -97,7 +97,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   useEffect(() => {
     function blockRepeatedSkip(event: MouseEvent) {
       const previous = recentSkip.current
-      if (!previous || event.detail === 0 || performance.now() >= previous.until) return
+      if (!previous || !isTouchClick(event) || performance.now() >= previous.until) return
       const { clientX, clientY } = event
       const { left, top, right, bottom } = previous.area
       const insideOldButton = clientX >= left && clientX < right && clientY >= top && clientY < bottom
@@ -284,12 +284,10 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     if (!set || (phase === 'rest' && !timer)) return <p role="alert">Не удалось восстановить текущий подход.</p>
 
     const record = (actual: number | null, skipTouch?: SkipTouch) => {
-      // A repeated tap can also move within the next skip button.
-      if (skipTouch && performance.now() < (recentSkip.current?.until ?? 0)) return
       return run(async () => {
         await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now())
         await refreshWorkout(id)
-        if (skipTouch) recentSkip.current = { ...skipTouch, until: performance.now() + skipRepeatWindowMs }
+        recentSkip.current = skipTouch && { ...skipTouch, until: performance.now() + skipRepeatWindowMs }
       })
     }
 

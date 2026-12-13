@@ -566,6 +566,111 @@ test.describe('exercise changes at 360×800', () => {
   })
 
   for (const zoom of [100, 200]) {
+    test(`opens technique with the first mouse click after a touch skip at ${zoom}%`, async ({ page }, testInfo) => {
+      await page.addInitScript(scale => document.addEventListener('DOMContentLoaded', () => {
+        document.documentElement.style.setProperty('font-size', `${scale}%`, 'important')
+      }), zoom)
+      await completePullUpsWithExtras(page)
+      await expect(extrasStep(page, 6)).toBeVisible()
+      const input = page.getByRole('spinbutton')
+      const confirm = page.getByRole('button', { name: 'Подтвердить подход', exact: true })
+      const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
+      const technique = page.getByText('Техника выполнения', { exact: true })
+      const details = page.locator('.workout-card details')
+      await input.fill('6')
+      await confirm.tap()
+      await expect(extrasStep(page, 7)).toBeVisible()
+      expect(await page.evaluate(() => [innerWidth, innerHeight, getComputedStyle(document.documentElement).fontSize]))
+        .toEqual([360, 800, zoom === 200 ? '32px' : '16px'])
+
+      const closedTechniqueCenter = await technique.evaluate(element => {
+        const { top, height } = element.getBoundingClientRect()
+        return scrollY + top + height / 2
+      })
+      await technique.tap()
+      await expect(details).toHaveAttribute('open', '')
+      if (zoom === 200) {
+        // Align the open skip button with the closed summary's height in the viewport.
+        await skip.evaluate((element, center) => {
+          const { top, height } = element.getBoundingClientRect()
+          scrollBy(0, top + height / 2 - center)
+        }, closedTechniqueCenter)
+      } else {
+        await skip.scrollIntoViewIfNeeded()
+      }
+      const scroll = await page.evaluate(() => scrollY)
+      if (zoom === 200) expect(scroll).toBeGreaterThan(0)
+      const oldSkip = (await skip.boundingBox())!
+      const touch = { x: Math.round(oldSkip.x + oldSkip.width / 2), y: Math.round(oldSkip.y + oldSkip.height / 2) }
+      const hits = (control: Locator, point: typeof touch) => control.evaluate((element, { x, y }) =>
+        element.contains(document.elementFromPoint(x, y)), point)
+      expect(await hits(skip, touch), JSON.stringify({ oldSkip, touch, scroll })).toBe(true)
+
+      type PointerHit = { pointerType: string; target: string; time: number; x: number; y: number }
+      await page.evaluate(() => {
+        const hits: PointerHit[] = []
+        document.addEventListener('pointerdown', event => {
+          const target = (event.target as Element).closest('button, summary')
+          hits.push({
+            pointerType: event.pointerType, target: target?.textContent?.trim() ?? '',
+            time: event.timeStamp, x: event.clientX, y: event.clientY,
+          })
+          document.documentElement.dataset.mixedPointerHits = JSON.stringify(hits)
+        }, true)
+      })
+      await page.touchscreen.tap(touch.x, touch.y)
+      await expect(extrasStep(page, 8)).toBeVisible()
+      const committed = await readDatabase(page)
+      const nextTechnique = (await technique.boundingBox())!
+      const mouse = { x: Math.round(nextTechnique.x + nextTechnique.width / 2) + 16,
+        y: Math.round(nextTechnique.y + nextTechnique.height / 2) }
+      expect(await hits(technique, mouse), JSON.stringify({ nextTechnique, mouse })).toBe(true)
+      if (zoom === 200) {
+        expect(mouse.x).toBeGreaterThanOrEqual(oldSkip.x)
+        expect(mouse.x).toBeLessThan(oldSkip.x + oldSkip.width)
+        expect(mouse.y).toBeGreaterThanOrEqual(oldSkip.y)
+        expect(mouse.y).toBeLessThan(oldSkip.y + oldSkip.height)
+      }
+      await page.mouse.click(mouse.x, mouse.y)
+      const pointerHits: PointerHit[] = JSON.parse((await page.locator('html').getAttribute('data-mixed-pointer-hits'))!)
+      const elapsed = pointerHits[1]?.time - pointerHits[0]?.time
+      await testInfo.attach('mixed-pointer-geometry', {
+        body: JSON.stringify({ scroll, oldSkip, nextTechnique, pointerHits, elapsed }),
+        contentType: 'application/json',
+      })
+      expect(pointerHits).toMatchObject([
+        { pointerType: 'touch', target: 'Пропустить подход', ...touch },
+        { pointerType: 'mouse', target: 'Техника выполнения', ...mouse },
+      ])
+      expect(elapsed).toBeGreaterThan(0)
+      expect(elapsed).toBeLessThan(300)
+      await expect(details, 'the first mouse click opens the next technique').toHaveAttribute('open', '')
+      await expect(extrasStep(page, 8)).toBeVisible()
+      expect(await readDatabase(page)).toEqual(committed)
+      const { sessions: [session], setLogs } = committed
+      const skipped = { id: session.planSnapshot.sets[6].id, sessionId: session.id, ordinal: 7,
+        exerciseId: 'pushup_floor', status: 'skipped', attempted: false, actualReps: null }
+      expect(session.currentSetId).toBe(session.planSnapshot.sets[7].id)
+      expect(setLogs).toHaveLength(7)
+      expect(setLogs.filter(log => log.ordinal === 7)).toMatchObject([skipped])
+
+      await page.reload()
+      await expect(extrasStep(page, 8)).toBeVisible()
+      expect(await readDatabase(page)).toEqual(committed)
+      await input.fill('8')
+      await confirm.tap()
+      await expect(extrasStep(page, 9)).toBeVisible()
+      await page.reload()
+      await expect(extrasStep(page, 9)).toBeVisible()
+      const saved = await readDatabase(page)
+      expect(saved.setLogs).toHaveLength(8)
+      expect(saved.setLogs.filter(log => log.ordinal === 7)).toMatchObject([skipped])
+      expect(saved.setLogs.filter(log => log.ordinal === 8)).toMatchObject([{
+        id: session.planSnapshot.sets[7].id, sessionId: session.id, ordinal: 8,
+        exerciseId: 'squat_bodyweight', actualReps: 8, status: 'done',
+      }])
+    })
+
     test(`shows 5→6 and 7→8 before input and saves each new exercise once at ${zoom}%`, async ({ page }) => {
       await page.addInitScript(scale => document.addEventListener('DOMContentLoaded', () => {
         document.documentElement.style.setProperty('font-size', `${scale}%`, 'important')
