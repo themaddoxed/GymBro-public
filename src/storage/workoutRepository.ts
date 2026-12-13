@@ -1,6 +1,9 @@
 import Dexie, { type EntityTable } from 'dexie'
+import {
+  isRestrictedExercise, painExerciseOptions, readinessExerciseId, summarizeReadiness, type ReadinessState,
+} from '../workout/readiness'
 
-export const workoutDatabaseVersion = 1
+export const workoutDatabaseVersion = 2
 
 export type Profile = {
   id: string
@@ -29,6 +32,8 @@ export type ReadinessCheck = {
   readiness: 'ready' | 'tired' | 'pain'
   painExerciseIds: string[]
   resolvedPainEventIds: string[]
+  draftPainExerciseIds?: string[]
+  sessionId?: string
 }
 
 export type PlannedSet = {
@@ -117,10 +122,12 @@ export type SetConfirmation = {
 // Missing secondary keys are omitted from IndexedDB indexes.
 type StoredSession = Session & { openProfileId?: string }
 
+type ReadinessTable = EntityTable<ReadinessCheck, 'id'>
+
 class WorkoutDatabase extends Dexie {
   profiles!: EntityTable<Profile, 'id'>
   calibrations!: EntityTable<Calibration, 'id'>
-  readinessChecks!: EntityTable<ReadinessCheck, 'id'>
+  readinessChecks!: ReadinessTable
   sessions!: EntityTable<StoredSession, 'id'>
   setLogs!: EntityTable<SetLog, 'id'>
   timers!: EntityTable<TimerState, 'sessionId'>
@@ -128,7 +135,7 @@ class WorkoutDatabase extends Dexie {
 
   constructor(name: string) {
     super(name)
-    this.version(workoutDatabaseVersion).stores({
+    this.version(1).stores({
       profiles: 'id',
       calibrations: 'id',
       readinessChecks: 'id',
@@ -136,6 +143,9 @@ class WorkoutDatabase extends Dexie {
       setLogs: 'id, sessionId, &[sessionId+exerciseId+ordinal]',
       timers: 'sessionId',
       feedback: 'sessionId',
+    })
+    this.version(workoutDatabaseVersion).stores({
+      readinessChecks: 'id, readiness, *resolvedPainEventIds',
     })
   }
 }
@@ -145,6 +155,29 @@ export class WorkoutConflictError extends Error {
     super(message)
     this.name = 'WorkoutConflictError'
   }
+}
+
+async function readReadinessState(table: ReadinessTable): Promise<ReadinessState> {
+  const painEvents = await table.where('readiness').equals('pain').toArray()
+  const confirmedIds = painEvents.filter(({ painExerciseIds }) => painExerciseIds.length > 0).map(({ id }) => id)
+  const resolutions = confirmedIds.length > 0
+    ? await table.where('resolvedPainEventIds').anyOf(confirmedIds).distinct().toArray()
+    : []
+  return summarizeReadiness(painEvents, resolutions)
+}
+
+function requireAvailableLoad(state: ReadinessState, sets: readonly PlannedSet[]) {
+  if (state.draft) throw new WorkoutConflictError('Сначала подтвердите затронутые упражнения')
+  if (sets.some(({ exerciseId }) => isRestrictedExercise(exerciseId, state.blockedExerciseIds))) {
+    throw new WorkoutConflictError('План содержит упражнения с активным ограничением из-за боли')
+  }
+}
+
+function requirePainDraft(check: ReadinessCheck | undefined): ReadinessCheck {
+  if (check?.readiness !== 'pain' || check.painExerciseIds.length > 0) {
+    throw new WorkoutConflictError('Выбор затронутых упражнений уже изменился')
+  }
+  return check
 }
 
 function requireUniquePlannedSets(sets: PlannedSet[]) {
@@ -174,6 +207,28 @@ function requireRevision(session: Session, expectedRevision: number) {
 
 function toSession({ openProfileId: _openProfileId, ...session }: StoredSession): Session {
   return session
+}
+
+function changePause(session: StoredSession, paused: boolean, now: number): StoredSession {
+  const pauseIntervals = [...session.pauseIntervals]
+  if (paused) pauseIntervals.push({ startedAt: now, endedAt: null })
+  else {
+    const index = pauseIntervals.length - 1
+    const interval = pauseIntervals[index]
+    if (interval?.endedAt === null) pauseIntervals[index] = { ...interval, endedAt: now }
+  }
+  return { ...session, status: paused ? 'paused' : 'active', revision: session.revision + 1, pauseIntervals }
+}
+
+function withPain(sessionId: string, previous: Feedback | undefined, exerciseIds: string[], stoppedWork = false): Feedback {
+  return {
+    sessionId,
+    mainBlockEffort: previous?.mainBlockEffort ?? 'unknown',
+    userNote: previous?.userNote ?? '',
+    pain: true,
+    painExerciseIds: [...new Set([...(previous?.painExerciseIds ?? []), ...exerciseIds].map(readinessExerciseId))],
+    earlyFinishReason: previous?.earlyFinishReason ?? (stoppedWork ? 'pain' : null),
+  }
 }
 
 export class WorkoutRepository {
@@ -221,6 +276,107 @@ export class WorkoutRepository {
     })
   }
 
+  readReadiness(): Promise<ReadinessState> {
+    const { readinessChecks } = this.db
+    return this.db.transaction('r', readinessChecks, () => readReadinessState(readinessChecks))
+  }
+
+  async beginPainDraft(profileId: string, now: number, source?: { sessionId: string; expectedRevision: number }): Promise<void> {
+    const { profiles, readinessChecks, sessions, feedback } = this.db
+    await this.db.transaction('rw', profiles, readinessChecks, sessions, feedback, async () => {
+      if (!await profiles.get(profileId)) throw new WorkoutConflictError('Локальный профиль не найден')
+      if ((await readReadinessState(readinessChecks)).draft) return
+      const open = await this.findOpenSession(profileId)
+      if (open?.id !== source?.sessionId) {
+        throw new WorkoutConflictError('Проверьте текущее состояние тренировки')
+      }
+      if (open && source) requireRevision(open, source.expectedRevision)
+      await readinessChecks.add({
+        id: crypto.randomUUID(), checkedAt: now, readiness: 'pain', painExerciseIds: [], resolvedPainEventIds: [],
+        ...(open && { sessionId: open.id }),
+      })
+      if (open) {
+        const paused = open.status === 'active' ? changePause(open, true, now) : { ...open, revision: open.revision + 1 }
+        await sessions.put(paused)
+        await feedback.put(withPain(open.id, await feedback.get(open.id), []))
+      }
+    })
+  }
+
+  async selectPainExercise(draftId: string, exerciseId: string, selected: boolean): Promise<void> {
+    const id = readinessExerciseId(exerciseId)
+    if (!painExerciseOptions.some((option) => option.id === id)) {
+      throw new WorkoutConflictError('Упражнение не найдено в каталоге')
+    }
+    const { readinessChecks } = this.db
+    await this.db.transaction('rw', readinessChecks, async () => {
+      const draft = requirePainDraft(await readinessChecks.get(draftId))
+      const choices = new Set(draft.draftPainExerciseIds ?? [])
+      if (selected) choices.add(id)
+      else choices.delete(id)
+      await readinessChecks.put({ ...draft, draftPainExerciseIds: [...choices] })
+    })
+  }
+
+  async confirmPainDraft(profileId: string, draftId: string, expectedExerciseIds: readonly string[], now: number): Promise<void> {
+    const { profiles, readinessChecks, sessions, feedback, timers } = this.db
+    await this.db.transaction('rw', profiles, readinessChecks, sessions, feedback, timers, async () => {
+      if (!await profiles.get(profileId)) throw new WorkoutConflictError('Локальный профиль не найден')
+      const draft = requirePainDraft(await readinessChecks.get(draftId))
+      const { draftPainExerciseIds = [], ...event } = draft
+      const exerciseIds = [...new Set(draftPainExerciseIds.map(readinessExerciseId))]
+      const expected = new Set(expectedExerciseIds.map(readinessExerciseId))
+      if (exerciseIds.length === 0 || exerciseIds.some((id) => !painExerciseOptions.some((option) => option.id === id))) {
+        throw new WorkoutConflictError('Выберите затронутые упражнения из каталога')
+      }
+      if (expected.size !== exerciseIds.length || exerciseIds.some((id) => !expected.has(id))) {
+        throw new WorkoutConflictError('Сверьте текущий список затронутых упражнений')
+      }
+      await readinessChecks.put({ ...event, painExerciseIds: exerciseIds })
+
+      const open = await this.findOpenSession(profileId)
+      if (!open || open.id !== draft.sessionId) {
+        const source = draft.sessionId ? await sessions.get(draft.sessionId) : undefined
+        if (source?.profileId === profileId) {
+          await feedback.put(withPain(source.id, await feedback.get(source.id), exerciseIds))
+        }
+        return
+      }
+
+      const index = open.planSnapshot.sets.findIndex(({ id }) => id === open.currentSetId)
+      const remaining = index < 0 ? [] : open.planSnapshot.sets.slice(index)
+      const stopsWork = remaining.some(({ exerciseId }) => isRestrictedExercise(exerciseId, exerciseIds))
+      const marked = withPain(open.id, await feedback.get(open.id), exerciseIds, stopsWork)
+      const { blockedExerciseIds } = await readReadinessState(readinessChecks)
+      const blocked = [...blockedExerciseIds, ...marked.painExerciseIds]
+      const next = remaining.find(({ exerciseId }) => !isRestrictedExercise(exerciseId, blocked))
+      const finishedWork = !next && index >= 0
+      const paused = open.status === 'active' ? changePause(open, true, now) : open
+      await feedback.put(marked)
+      await sessions.put({
+        ...paused, revision: open.revision + 1,
+        currentSetId: next?.id ?? null,
+        phase: finishedWork ? 'feedback' : open.phase,
+      })
+      if (finishedWork) await timers.delete(open.id)
+    })
+  }
+
+  async resolvePainEvent(eventId: string, now: number): Promise<void> {
+    const { readinessChecks } = this.db
+    await this.db.transaction('rw', readinessChecks, async () => {
+      const event = await readinessChecks.get(eventId)
+      if (event?.readiness !== 'pain' || event.painExerciseIds.length === 0) {
+        throw new WorkoutConflictError('Подтверждённая отметка боли не найдена')
+      }
+      const { restrictions } = await readReadinessState(readinessChecks)
+      if (!restrictions.some(({ id }) => id === eventId)) return
+      await readinessChecks.add({
+        id: crypto.randomUUID(), checkedAt: now, readiness: 'ready', painExerciseIds: [], resolvedPainEventIds: [eventId],
+      })
+    })
+  }
+
   async startSession(input: SessionStart, readiness?: ReadinessCheck): Promise<Session> {
     const { profiles, calibrations, sessions, readinessChecks, setLogs } = this.db
     return this.db.transaction('rw', profiles, calibrations, sessions, readinessChecks, setLogs, async () => {
@@ -244,8 +400,11 @@ export class WorkoutRepository {
       if (existingLogs.some((log) => log !== undefined)) {
         throw new WorkoutConflictError('План содержит подход, уже сохранённый в другой тренировке')
       }
+      requireAvailableLoad(await readReadinessState(readinessChecks), sets)
       if (readiness) {
-        if (readiness.id !== input.readinessCheckId) {
+        if (readiness.id !== input.readinessCheckId || readiness.readiness === 'pain' ||
+            readiness.painExerciseIds.length > 0 || readiness.resolvedPainEventIds.length > 0 ||
+            readiness.draftPainExerciseIds?.length) {
           throw new WorkoutConflictError('Проверьте отметку самочувствия')
         }
         await readinessChecks.add(readiness)
@@ -304,14 +463,15 @@ export class WorkoutRepository {
   }
 
   async enterSet(sessionId: string, expectedRevision: number, now: number): Promise<Session> {
-    const { sessions, timers } = this.db
-    return this.db.transaction('rw', sessions, timers, async () => {
+    const { sessions, timers, readinessChecks } = this.db
+    return this.db.transaction('rw', sessions, timers, readinessChecks, async () => {
       const session = requireSession(await sessions.get(sessionId))
       requireRevision(session, expectedRevision)
-      if (session.status !== 'active' || !session.currentSetId ||
-          (session.phase !== 'warmup' && session.phase !== 'rest')) {
+      const set = session.planSnapshot.sets.find(({ id }) => id === session.currentSetId)
+      if (session.status !== 'active' || !set || (session.phase !== 'warmup' && session.phase !== 'rest')) {
         throw new WorkoutConflictError('Переход к подходу недоступен')
       }
+      requireAvailableLoad(await readReadinessState(readinessChecks), [set])
       if (session.phase === 'rest') {
         const timer = await timers.get(sessionId)
         if (!timer || now < timer.restEndsAt) {
@@ -326,8 +486,8 @@ export class WorkoutRepository {
   }
 
   async recordSet(command: SetConfirmation, savedAt: number): Promise<SetLog> {
-    const { sessions, setLogs, timers } = this.db
-    return this.db.transaction('rw', sessions, setLogs, timers, async () => {
+    const { sessions, setLogs, timers, readinessChecks, feedback } = this.db
+    return this.db.transaction('rw', sessions, setLogs, timers, readinessChecks, feedback, async () => {
       const previous = await setLogs.get(command.setId)
       if (previous && previous.status !== 'pending') {
         const previousActual = previous.actualReps ?? previous.actualSeconds
@@ -346,6 +506,8 @@ export class WorkoutRepository {
           session.currentSetId !== command.setId || (previous && previous.sessionId !== session.id)) {
         throw new WorkoutConflictError('Тренировка ожидает другой подход')
       }
+      const readiness = await readReadinessState(readinessChecks)
+      requireAvailableLoad(readiness, [plannedSets[index]])
       const { actual, formConfirmed } = command
       if (actual !== null && (!Number.isSafeInteger(actual) || actual < 0)) {
         throw new RangeError('Введите целое неотрицательное значение')
@@ -354,7 +516,9 @@ export class WorkoutRepository {
         throw new WorkoutConflictError('Пропущенный подход не содержит результата')
       }
       const { restAfter, ...planned } = plannedSets[index]
-      const next = plannedSets[index + 1]
+      const stopped = (await feedback.get(session.id))?.painExerciseIds ?? []
+      const blocked = [...readiness.blockedExerciseIds, ...stopped]
+      const next = plannedSets.slice(index + 1).find(({ exerciseId }) => !isRestrictedExercise(exerciseId, blocked))
       const resting = restAfter && actual !== null && next !== undefined
       const log: SetLog = {
         ...planned,
@@ -388,25 +552,19 @@ export class WorkoutRepository {
   }
 
   async setPaused(sessionId: string, expectedRevision: number, paused: boolean, now: number): Promise<Session> {
-    return this.db.transaction('rw', this.db.sessions, async () => {
-      const session = requireSession(await this.db.sessions.get(sessionId))
+    const { sessions, readinessChecks } = this.db
+    return this.db.transaction('rw', sessions, readinessChecks, async () => {
+      const session = requireSession(await sessions.get(sessionId))
       requireRevision(session, expectedRevision)
       if (session.status !== (paused ? 'active' : 'paused')) {
         throw new WorkoutConflictError('Проверьте текущее состояние тренировки')
       }
-      const pauseIntervals = [...session.pauseIntervals]
-      if (paused) pauseIntervals.push({ startedAt: now, endedAt: null })
-      else {
-        const interval = pauseIntervals[pauseIntervals.length - 1]
-        pauseIntervals[pauseIntervals.length - 1] = { ...interval, endedAt: now }
+      if (!paused) {
+        const set = session.planSnapshot.sets.find(({ id }) => id === session.currentSetId)
+        requireAvailableLoad(await readReadinessState(readinessChecks), set ? [set] : [])
       }
-      const updated: StoredSession = {
-        ...session,
-        status: paused ? 'paused' : 'active',
-        revision: session.revision + 1,
-        pauseIntervals,
-      }
-      await this.db.sessions.put(updated)
+      const updated = changePause(session, paused, now)
+      await sessions.put(updated)
       return toSession(updated)
     })
   }
@@ -436,7 +594,15 @@ export class WorkoutRepository {
         })),
         revision: session.revision + 1,
       }
-      if (input.feedback) await feedback.add({ ...input.feedback, sessionId: session.id })
+      if (input.feedback) {
+        const previous = await feedback.get(session.id)
+        const submitted = { ...input.feedback, sessionId: session.id }
+        await feedback.put(previous?.pain ? withPain(session.id, {
+          ...submitted,
+          painExerciseIds: previous.painExerciseIds,
+          earlyFinishReason: submitted.earlyFinishReason ?? previous.earlyFinishReason,
+        }, submitted.painExerciseIds) : submitted)
+      }
       await timers.delete(session.id)
       await sessions.put(updated)
       return updated

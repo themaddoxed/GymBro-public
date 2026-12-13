@@ -1,7 +1,9 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, useNavigate } from 'react-router'
-import { WorkoutConflictError, WorkoutRepository, type Calibration, type Profile } from '../storage/workoutRepository'
+import { WorkoutConflictError, WorkoutRepository, type Calibration, type Profile, type ReadinessCheck } from '../storage/workoutRepository'
 import { resolveWarmup } from '../catalog'
+import { PainRestrictions, PainSelection } from './ReadinessControls'
+import { isRestrictedExercise, type ReadinessState } from './readiness'
 import {
   buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, exerciseInstructions, exerciseName,
   getProfilePlan, optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate,
@@ -15,6 +17,7 @@ const skipRepeatRadiusPx = 12
 
 type TodayData = {
   repository: WorkoutRepository
+  readiness: ReadinessState
   profile?: Profile
   calibration?: Calibration
   workout?: Workout
@@ -24,17 +27,23 @@ async function loadToday(
   repository: WorkoutRepository,
   known: { profileId?: string; sessionId?: string } = {},
 ): Promise<TodayData> {
-  if (known.sessionId) return { repository, workout: await repository.readSession(known.sessionId) }
-  if (known.profileId) return { repository, workout: await repository.readOpenSession(known.profileId) }
+  const { sessionId, profileId } = known
+  if (sessionId || profileId) {
+    const [readiness, workout] = await Promise.all([
+      repository.readReadiness(),
+      sessionId ? repository.readSession(sessionId) : repository.readOpenSession(profileId!),
+    ])
+    return { repository, readiness, workout }
+  }
 
-  const profile = await repository.getProfile()
-  if (!profile) return { repository }
+  const [profile, readiness] = await Promise.all([repository.getProfile(), repository.readReadiness()])
+  if (!profile) return { repository, readiness }
 
   const [calibration, workout] = await Promise.all([
     repository.getCalibration(profile.currentCalibrationId),
     repository.readOpenSession(profile.id),
   ])
-  return { repository, profile, calibration, workout }
+  return { repository, readiness, profile, calibration, workout }
 }
 
 export function Today() {
@@ -74,6 +83,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [profile, setProfile] = useState(initial.profile)
   const [calibration, setCalibration] = useState(initial.calibration)
   const [workout, setWorkout] = useState(initial.workout)
+  const [readiness, setReadiness] = useState(initial.readiness)
   const [settingUp, setSettingUp] = useState(false)
   const [template, setTemplate] = useState<WorkoutTemplate>()
   const [finishingEarly, setFinishingEarly] = useState(false)
@@ -88,11 +98,12 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const profileId = profile?.id
   const sessionId = workout?.session.id
   const sessionRevision = workout?.session.revision
+  const draft = readiness.draft
 
   useEffect(() => {
     // The setup form can leave the plan above the viewport on mobile.
     if (profileId) window.scrollTo(0, 0)
-  }, [profileId, template])
+  }, [profileId, template, draft?.id])
 
   useEffect(() => {
     function blockRepeatedSkip(event: MouseEvent) {
@@ -129,7 +140,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     if (busy || writing.current || resumeRequest === readResumeRequest.current) return
     let current = true
     const writeAtStart = writeSequence.current
-    void loadToday(repository, { profileId, sessionId }).then(({ profile, calibration, workout: result }) => {
+    void loadToday(repository, { profileId, sessionId }).then((updated) => {
       if (!current) return
       // A local operation may have started before React committed the busy state.
       if (writeSequence.current !== writeAtStart) {
@@ -137,12 +148,14 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         return
       }
       readResumeRequest.current = resumeRequest
-      if (profile) {
-        setProfile(profile)
-        setCalibration(calibration)
+      setReadiness(updated.readiness)
+      if (updated.profile) {
+        setProfile(updated.profile)
+        setCalibration(updated.calibration)
         setSettingUp(false)
         setIssue(undefined)
       }
+      const result = updated.workout
       if (!result || (sessionRevision !== undefined && result.session.revision <= sessionRevision)) return
 
       setIssue(undefined)
@@ -182,20 +195,28 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   }
 
   async function refreshWorkout(sessionId: string) {
-    const result = await repository.readSession(sessionId)
+    const data = await loadToday(repository, { sessionId })
+    const result = data.workout
     if (!result) throw new WorkoutConflictError('Тренировка не найдена')
+    setReadiness(data.readiness)
     if (result.session.phase === 'summary') showSummary(result.session.id)
     else setWorkout(result)
+  }
+
+  async function refreshState() {
+    if (sessionId) return refreshWorkout(sessionId)
+    const data = await loadToday(repository)
+    setProfile(data.profile)
+    setCalibration(data.calibration)
+    setReadiness(data.readiness)
+    setWorkout(data.workout)
   }
 
   function setup({ profile, calibration }: ReturnType<typeof createInitialProfile>) {
     return run(async () => {
       const existing = await repository.getProfile()
       if (existing) {
-        const data = await loadToday(repository)
-        setProfile(data.profile)
-        setCalibration(data.calibration)
-        setWorkout(data.workout)
+        await refreshState()
         return
       }
       await repository.saveProfile(profile, calibration)
@@ -204,7 +225,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     })
   }
 
-  function confirmReadiness() {
+  function confirmReadiness(choice: 'ready' | 'tired') {
     if (!template || !profile || !calibration || !supportsPullUps(profile)) return
     const plan = getProfilePlan(profile, calibration)
     if (plan?.kind !== 'plan') return
@@ -220,47 +241,61 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           id, profileId: profile.id, mode: 'standard', slotId: null, readinessCheckId, startedAt: now,
           timezoneAtStart: profile.timezone, localDate: workoutLocalDate(now, profile.timezone),
           planSnapshot: buildInitialSnapshot(calibration, plan, id, template),
-        }, { id: readinessCheckId, checkedAt: now, readiness: 'ready', painExerciseIds: [], resolvedPainEventIds: [] })
+        }, { id: readinessCheckId, checkedAt: now, readiness: choice, painExerciseIds: [], resolvedPainEventIds: [] })
         setWorkout({ session, sets: [], timer: undefined, feedback: undefined })
       }
       setTemplate(undefined)
     })
   }
 
+  function markPain() {
+    if (!profileId) return
+    return run(async () => {
+      const source = workout && { sessionId: workout.session.id, expectedRevision: workout.session.revision }
+      await repository.beginPainDraft(profileId, Date.now(), source)
+      await refreshState()
+      setTemplate(undefined)
+    })
+  }
+
+  function painSelection(check: ReadinessCheck) {
+    return (
+      <PainSelection key={check.id} draft={check} busy={busy} onSelect={(id, selected) => run(async () => {
+        await repository.selectPainExercise(check.id, id, selected)
+        setReadiness(await repository.readReadiness())
+      })} onConfirm={(ids) => run(async () => {
+        if (!profileId) return
+        await repository.confirmPainDraft(profileId, check.id, ids, Date.now())
+        await refreshState()
+        setTemplate(undefined)
+      })} />
+    )
+  }
+
+  function painRestrictions() {
+    return <PainRestrictions restrictions={readiness.restrictions} busy={busy} onResolve={(id) => run(async () => {
+      await repository.resolvePainEvent(id, Date.now())
+      await refreshState()
+    })} />
+  }
+
+  function finishEarlyButton() {
+    return <button type="button" className="secondary" disabled={busy}
+      onClick={() => { setFinishingEarly(true); setIssue(undefined) }}>Завершить досрочно</button>
+  }
+
+  function painButton() {
+    return <button type="button" className="secondary" disabled={busy} onClick={markPain}>Есть боль</button>
+  }
+
   function workoutContent(current: Workout) {
     const { session, timer } = current
     const { id, revision, phase, planSnapshot } = session
-    const warmup = resolveWarmup(planSnapshot.catalogVersion)
-    if (!warmup) return <p role="alert">Версия каталога этой тренировки недоступна.</p>
-
-    if (session.status === 'paused') return (
-      <>
-        <h2>Тренировка на паузе</h2>
-        <button type="button" disabled={busy} onClick={() => run(async () => {
-          await repository.setPaused(id, revision, false, Date.now())
-          await refreshWorkout(id)
-        })}>Продолжить тренировку</button>
-      </>
-    )
-
-    const enterSet = () => run(async () => {
-      await repository.enterSet(id, revision, Date.now())
-      await refreshWorkout(id)
-    })
-
     const { confirmed, allTargetsMet, hasExtras, total } = getResult(current)
-    if (phase === 'warmup') return (
-      <>
-        <h2>{warmup.nameRu}</h2>
-        <p>{warmup.instructionsRu}</p>
-        <p>Всего повторений: {total}</p>
-        <button type="button" disabled={busy} onClick={enterSet}>Разминка выполнена</button>
-      </>
-    )
 
     if (phase === 'summary') return <button type="button" onClick={() => showSummary(id)}>Открыть сохранённый результат</button>
 
-    if (phase === 'feedback' || finishingEarly) {
+    if (finishingEarly || (phase === 'feedback' && !draft && (session.status !== 'paused' || current.feedback?.pain))) {
       const status = confirmed === 0 ? 'abandoned' : allTargetsMet ? 'completed' : 'partial'
       const heading = confirmed === planSnapshot.sets.length ? 'Все подходы подтверждены' : 'Подходы завершены'
       return (
@@ -271,16 +306,65 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           <button type="button" disabled={busy} onClick={() => run(async () => {
             const result = await repository.finalizeSession({
               sessionId: id, expectedRevision: revision, status, endedAt: Date.now(),
+              ...(draft && { feedback: {
+                mainBlockEffort: current.feedback?.mainBlockEffort ?? 'unknown',
+                pain: true, painExerciseIds: current.feedback?.painExerciseIds ?? [],
+                earlyFinishReason: 'pain', userNote: current.feedback?.userNote ?? '',
+              } }),
             })
             showSummary(result.id)
           })}>Сохранить итог</button>
           {finishingEarly && <button type="button" className="secondary" disabled={busy}
-            onClick={() => { setFinishingEarly(false); setIssue(undefined) }}>Продолжить тренировку</button>}
+            onClick={() => { setFinishingEarly(false); setIssue(undefined) }}>
+            {draft ? 'Вернуться к выбору упражнений' : 'Продолжить тренировку'}
+          </button>}
+          {phase === 'feedback' && !finishingEarly && painButton()}
         </>
       )
     }
 
+    if (draft) return <>{painSelection(draft)}{finishEarlyButton()}</>
+
     const set = planSnapshot.sets.find(({ id }) => id === session.currentSetId)
+    const blocked = set && isRestrictedExercise(set.exerciseId, readiness.blockedExerciseIds)
+    if (session.status === 'paused' || blocked) return (
+      <>
+        <h2>Тренировка на паузе</h2>
+        {blocked ? <p>Текущий подход заблокирован из-за активной отметки боли.</p> : (
+          <button type="button" disabled={busy} onClick={() => run(async () => {
+            await repository.setPaused(id, revision, false, Date.now())
+            await refreshWorkout(id)
+          })}>Продолжить тренировку</button>
+        )}
+        {finishEarlyButton()}
+        {painButton()}
+        {painRestrictions()}
+      </>
+    )
+
+    const warmup = resolveWarmup(planSnapshot.catalogVersion)
+    if (!warmup) return <p role="alert">Версия каталога этой тренировки недоступна.</p>
+
+    const enterSet = () => run(async () => {
+      await repository.enterSet(id, revision, Date.now())
+      await refreshWorkout(id)
+    })
+    const pauseButton = <button type="button" className="secondary" disabled={busy} onClick={() => run(async () => {
+      await repository.setPaused(id, revision, true, Date.now())
+      await refreshWorkout(id)
+    })}>Пауза тренировки</button>
+
+    if (phase === 'warmup') return (
+      <>
+        <h2>{warmup.nameRu}</h2>
+        <p>{warmup.instructionsRu}</p>
+        <p>Всего повторений: {total}</p>
+        <button type="button" disabled={busy} onClick={enterSet}>Разминка выполнена</button>
+        {pauseButton}
+        {painButton()}
+      </>
+    )
+
     if (!set || (phase === 'rest' && !timer)) return <p role="alert">Не удалось восстановить текущий подход.</p>
 
     const record = (actual: number | null, skipTouch?: SkipTouch) => {
@@ -303,8 +387,9 @@ function TodayFlow({ repository, ...initial }: TodayData) {
             onConfirm={record} onSkip={set.exerciseId === pullUpId ? undefined : (touch) => record(null, touch)} />
         )}
         <p>{hasExtras ? 'Всего подтягиваний' : 'Всего повторений'}: {total}</p>
-        <button type="button" className="secondary" disabled={busy}
-          onClick={() => { setFinishingEarly(true); setIssue(undefined) }}>Завершить досрочно</button>
+        {finishEarlyButton()}
+        {pauseButton}
+        {painButton()}
       </>
     )
   }
@@ -317,8 +402,12 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       </>
     )
     if (!profile) return <ProfileSetup busy={busy} onSave={setup} />
+    if (draft) return painSelection(draft)
+
     const plan = getProfilePlan(profile, calibration)
     const hasEquipment = supportsPullUps(profile)
+    const mainBlocked = isRestrictedExercise(pullUpId, readiness.blockedExerciseIds)
+    const extrasBlocked = optionalBlock.some(({ exercise }) => isRestrictedExercise(exercise.id, readiness.blockedExerciseIds))
     if (plan?.kind !== 'plan' || !hasEquipment) return (
       <>
         <h2>{plan?.kind === 'goal_complete' ? 'Цель достигнута' : 'Журнал тренировок'}</h2>
@@ -326,10 +415,21 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           <p>Для старта нужен турник с подтверждённой нагрузкой в висе.</p>}
         {!plan && <p>План тренировки пока недоступен.</p>}
         <Link to="/progress">Открыть журнал</Link>
+        {painRestrictions()}
+        {readiness.restrictions.length > 0 && painButton()}
         <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
-    if (template) return (
+    if (mainBlocked) return (
+      <>
+        <h2>План тренировки приостановлен</h2>
+        <p>В плане есть упражнения с активным ограничением из-за боли.</p>
+        {painRestrictions()}
+        {painButton()}
+        <ProfileDetails profile={profile} calibration={calibration} />
+      </>
+    )
+    if (template && !(template === 'withExtras' && extrasBlocked)) return (
       <>
         <h2>Как вы себя чувствуете?</h2>
         {template === 'withExtras' ? (
@@ -338,8 +438,9 @@ function TodayFlow({ repository, ...initial }: TodayData) {
             <p>Подтвердите, что вам подходят эти упражнения и нагрузка.</p>
           </>
         ) : <p>Без дополнительных упражнений</p>}
-        <p>Нажмите «Готов», если чувствуете себя хорошо и у вас ничего не болит.</p>
-        <button type="button" disabled={busy} onClick={confirmReadiness}>Готов</button>
+        <button type="button" disabled={busy} onClick={() => confirmReadiness('ready')}>Готов</button>
+        <button type="button" className="secondary" disabled={busy} onClick={() => confirmReadiness('tired')}>Устал</button>
+        {painButton()}
         <button type="button" className="secondary" disabled={busy}
           onClick={() => { setTemplate(undefined); setIssue(undefined) }}>Назад</button>
       </>
@@ -352,10 +453,16 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         <p>Отдых между подходами: {plan.restSeconds} секунд</p>
         <strong id="main-plan">Без дополнительных упражнений</strong>
         <p>Длительность — {(plan.sets.length - 1) * plan.restSeconds / 60} мин отдыха плюс время на разминку и подходы.</p>
-        <button type="button" aria-describedby="main-plan" onClick={() => setTemplate('main')}>Начать</button>
-        <strong>15–25 минут с дополнениями</strong>
-        <OptionalBlock />
-        <button type="button" className="secondary" onClick={() => setTemplate('withExtras')}>Начать с дополнениями</button>
+        <button type="button" aria-describedby="main-plan" disabled={busy} onClick={() => setTemplate('main')}>Начать</button>
+        {extrasBlocked ? <p>План с дополнениями приостановлен из-за активного ограничения.</p> : (
+          <>
+            <strong>15–25 минут с дополнениями</strong>
+            <OptionalBlock />
+            <button type="button" className="secondary" disabled={busy}
+              onClick={() => setTemplate('withExtras')}>Начать с дополнениями</button>
+          </>
+        )}
+        {painRestrictions()}
         <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
@@ -365,9 +472,9 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     <section className="workout-card">
       {workout ? workoutContent(workout) : todayContent()}
       {issue && <p role="alert">{issue.message}</p>}
-      {issue?.conflict && workout && (
+      {issue?.conflict && (
         <button type="button" className="secondary" disabled={busy}
-          onClick={() => run(() => refreshWorkout(workout.session.id), 'Не удалось обновить состояние тренировки.')}>Обновить состояние</button>
+          onClick={() => run(refreshState, 'Не удалось обновить состояние тренировки.')}>Обновить состояние</button>
       )}
     </section>
   )
