@@ -8,7 +8,7 @@ import {
   type ScheduleSlot, type WorkoutTemplate,
 } from './stageA'
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
-import { RestStep, SetStep, type SkipPoint } from './WorkoutSteps'
+import { RestStep, SetStep, type SkipTouch } from './WorkoutSteps'
 
 const skipRepeatWindowMs = 300
 const skipRepeatRadiusPx = 12
@@ -81,7 +81,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [issue, setIssue] = useState<{ message: string; conflict: boolean }>()
   const [resumeRequest, requestResume] = useState(0)
   const writing = useRef(false)
-  const recentSkip = useRef<(SkipPoint & { until: number }) | undefined>(undefined)
+  const recentSkip = useRef<(SkipTouch & { until: number }) | undefined>(undefined)
   const writeSequence = useRef(0)
   const readResumeRequest = useRef(0)
   const navigate = useNavigate()
@@ -98,9 +98,13 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     function blockRepeatedSkip(event: MouseEvent) {
       const previous = recentSkip.current
       if (!previous || event.detail === 0 || performance.now() >= previous.until) return
-      if (Math.hypot(event.clientX - previous.x, event.clientY - previous.y) > skipRepeatRadiusPx) return
+      const { clientX, clientY } = event
+      const { left, top, right, bottom } = previous.area
+      const insideOldButton = clientX >= left && clientX < right && clientY >= top && clientY < bottom
+      const nearOriginalTouch = Math.hypot(clientX - previous.clientX, clientY - previous.clientY) <= skipRepeatRadiusPx
+      if (!insideOldButton && !nearOriginalTouch) return
 
-      // The next screen can place a different control at the original skip point.
+      // The next screen can place a different control where the skip button was.
       event.preventDefault()
       event.stopPropagation()
     }
@@ -279,13 +283,13 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     const set = planSnapshot.sets.find(({ id }) => id === session.currentSetId)
     if (!set || (phase === 'rest' && !timer)) return <p role="alert">Не удалось восстановить текущий подход.</p>
 
-    const record = (actual: number | null, skipPoint?: SkipPoint) => {
+    const record = (actual: number | null, skipTouch?: SkipTouch) => {
       // A repeated tap can also move within the next skip button.
-      if (skipPoint && performance.now() < (recentSkip.current?.until ?? 0)) return
+      if (skipTouch && performance.now() < (recentSkip.current?.until ?? 0)) return
       return run(async () => {
         await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now())
         await refreshWorkout(id)
-        if (skipPoint) recentSkip.current = { ...skipPoint, until: performance.now() + skipRepeatWindowMs }
+        if (skipTouch) recentSkip.current = { ...skipTouch, until: performance.now() + skipRepeatWindowMs }
       })
     }
 
@@ -298,7 +302,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           <SetStep key={set.id} ordinal={set.ordinal} count={planSnapshot.sets.length} target={set.targetReps} busy={busy}
             exerciseLabelId={hasExtras ? 'current-exercise' : undefined}
             instructions={exerciseInstructions(set.exerciseId)}
-            onConfirm={record} onSkip={set.exerciseId === pullUpId ? undefined : (point) => record(null, point)} />
+            onConfirm={record} onSkip={set.exerciseId === pullUpId ? undefined : (touch) => record(null, touch)} />
         )}
         <p>{hasExtras ? 'Всего подтягиваний' : 'Всего повторений'}: {total}</p>
         <button type="button" className="secondary" disabled={busy}

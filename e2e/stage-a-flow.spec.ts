@@ -437,9 +437,15 @@ test.describe('exercise changes at 360×800', () => {
     }])
   }
 
-  for (const alternateMetrics of [false, true]) {
+  const earlyFinishTouchCases = [
+    ...[false, true].flatMap(alternateMetrics =>
+      [0, 13, 16].map(offset => ({ alternateMetrics, offset, nearEdge: false }))),
+    { alternateMetrics: false, offset: 0, nearEdge: true },
+  ]
+  for (const { alternateMetrics, offset, nearEdge } of earlyFinishTouchCases) {
     const metrics = alternateMetrics ? 'different font metrics' : 'default font metrics'
-    test(`keeps the next set when a second touch hits early finish with ${metrics}`, async ({ page }, testInfo) => {
+    const position = nearEdge ? 'near the original button edge' : `with ${metrics} and offset ${offset}`
+    test(`keeps the next set when a second touch hits early finish ${position}`, async ({ page }, testInfo) => {
       const technique = page.getByText('Техника выполнения', { exact: true })
       const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
       const finish = page.getByRole('button', { name: 'Завершить досрочно', exact: true })
@@ -447,6 +453,9 @@ test.describe('exercise changes at 360×800', () => {
       await expect(extrasStep(page, 6)).toBeVisible()
       if (alternateMetrics) {
         await page.addStyleTag({ content: '.workout-card details p { font: 17px/1.5 Arial, sans-serif; max-inline-size: 16rem }' })
+      }
+      if (nearEdge) {
+        await page.addStyleTag({ content: '.workout-card details p { block-size: 96px; overflow: auto }' })
       }
 
       // Set 7 has the same exercise and starts with its instructions closed.
@@ -457,10 +466,27 @@ test.describe('exercise changes at 360×800', () => {
       const top = Math.max(openSkip.y, closedFinish.y)
       const bottom = Math.min(openSkip.y + openSkip.height, closedFinish.y + closedFinish.height)
       expect(bottom - top, JSON.stringify({ openSkip, closedFinish })).toBeGreaterThan(4)
-      const point = { x: openSkip.x + openSkip.width / 2, y: (top + bottom) / 2 }
-      const hits = (control: Locator) => control.evaluate((element, { x, y }) =>
-        element.contains(document.elementFromPoint(x, y)), point)
-      expect(await hits(skip)).toBe(true)
+      const y = nearEdge ? Math.ceil(openSkip.y) + 1 : (top + bottom) / 2
+      const point = { x: openSkip.x + openSkip.width / 2, y }
+      const repeatPoint = { x: point.x + offset, y: nearEdge ? y - 4 : y }
+      const hits = (control: Locator, touchPoint: typeof point) => control.evaluate((element, { x, y }) =>
+        element.contains(document.elementFromPoint(x, y)), touchPoint)
+      expect(await hits(skip, point)).toBe(true)
+      expect(await hits(skip, repeatPoint)).toBe(!nearEdge)
+
+      type Touch = { x: number; y: number; time: number; target: string }
+      await page.evaluate(() => {
+        const touches: Touch[] = []
+        document.addEventListener('pointerdown', event => {
+          const target = (event.target as Element).closest('button, summary')
+          touches.push({
+            x: event.clientX, y: event.clientY, time: event.timeStamp, target: target?.textContent?.trim() ?? '',
+          })
+          document.documentElement.dataset.earlyFinishTouches = JSON.stringify(touches)
+        }, true)
+      })
+      const readTouches = async (): Promise<Touch[]> =>
+        JSON.parse((await page.locator('html').getAttribute('data-early-finish-touches'))!)
 
       const touchAt = performance.now()
       await page.touchscreen.tap(point.x, point.y)
@@ -473,19 +499,18 @@ test.describe('exercise changes at 360×800', () => {
       expect(committed.setLogs.filter(log => log.ordinal === 6)).toMatchObject([{
         id: session.planSnapshot.sets[5].id, status: 'skipped', attempted: false,
       }])
-      expect(await hits(finish)).toBe(true)
-      await page.evaluate(() => {
-        document.addEventListener('pointerdown', event => {
-          document.documentElement.dataset.repeatTouchTarget = (event.target as Element).closest('button')?.textContent
-        }, { capture: true, once: true })
-      })
+      expect(await hits(finish, repeatPoint)).toBe(true)
 
       const remaining = 105 - (performance.now() - touchAt)
       if (remaining > 0) await page.waitForTimeout(remaining)
-      await page.touchscreen.tap(point.x, point.y)
-      await expect(page.locator('html')).toHaveAttribute('data-repeat-touch-target', 'Завершить досрочно')
+      await page.touchscreen.tap(repeatPoint.x, repeatPoint.y)
+      const touches = await readTouches()
+      expect(touches.map(touch => touch.target)).toEqual(['Пропустить подход', 'Завершить досрочно'])
+      expect(touches[1].x - touches[0].x).toBe(offset)
+      expect(touches[1].y - touches[0].y).toBe(nearEdge ? -4 : 0)
+      expect(touches[1].time - touches[0].time).toBeLessThan(300)
       await testInfo.attach('touch-geometry', {
-        body: JSON.stringify({ openSkip, closedFinish, point, secondTarget: 'Завершить досрочно' }),
+        body: JSON.stringify({ openSkip, closedFinish, point, repeatPoint, touches }),
         contentType: 'application/json',
       })
       expect(await readDatabase(page)).toEqual(committed)
@@ -493,9 +518,32 @@ test.describe('exercise changes at 360×800', () => {
       await expect(page.getByRole('heading', { name: 'Досрочное завершение' })).toHaveCount(0)
 
       await technique.tap()
+      const otherTouch = (await readTouches())[2]
+      expect(otherTouch.target).toBe('Техника выполнения')
+      expect(otherTouch.y).toBeLessThan(openSkip.y)
       await expect(page.locator('details')).toHaveAttribute('open', '')
       await technique.press('Tab')
       await expect(page.getByRole('spinbutton')).toBeFocused()
+
+      if (offset === 16) {
+        await technique.press('Enter')
+        await expect(page.locator('details')).not.toHaveAttribute('open')
+        const untilLateTouch = 500 - (performance.now() - touchAt)
+        if (untilLateTouch > 0) await page.waitForTimeout(untilLateTouch)
+        expect(await hits(finish, repeatPoint)).toBe(true)
+        await page.touchscreen.tap(repeatPoint.x, repeatPoint.y)
+        const lateTouch = (await readTouches())[3]
+        expect(lateTouch.target).toBe('Завершить досрочно')
+        expect(lateTouch.time - touches[0].time).toBeGreaterThan(300)
+        await expect(page.getByRole('heading', { name: 'Досрочное завершение' })).toBeVisible()
+        expect(await readDatabase(page)).toEqual(committed)
+        await page.getByRole('button', { name: 'Продолжить тренировку' }).press('Enter')
+        await expect(extrasStep(page, 7)).toBeVisible()
+      }
+      await testInfo.attach('deliberate-touches', {
+        body: JSON.stringify((await readTouches()).slice(2)),
+        contentType: 'application/json',
+      })
       await page.reload()
       await expect(extrasStep(page, 7)).toBeVisible()
       expect(await readDatabase(page)).toEqual(committed)

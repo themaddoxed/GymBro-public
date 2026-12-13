@@ -30,7 +30,11 @@ export function RestStep({ deadline, ordinal, busy, onStart }: {
   )
 }
 
-export type SkipPoint = { x: number; y: number }
+export type SkipTouch = {
+  clientX: number
+  clientY: number
+  area: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom'>
+}
 
 export function SetStep({ ordinal, count, target, exerciseLabelId, instructions, busy, onConfirm, onSkip }: {
   ordinal: number
@@ -40,7 +44,7 @@ export function SetStep({ ordinal, count, target, exerciseLabelId, instructions,
   instructions?: string
   busy: boolean
   onConfirm: (reps: number) => void
-  onSkip?: (point?: SkipPoint) => void
+  onSkip?: (touch?: SkipTouch) => void
 }) {
   const [value, setValue] = useState('')
   const reps = Number(value)
@@ -70,7 +74,8 @@ export function SetStep({ ordinal, count, target, exerciseLabelId, instructions,
       </form>
       {onSkip && <button type="button" className="secondary" disabled={busy}
         aria-describedby={exerciseLabelId}
-        onClick={(event) => onSkip(event.detail > 0 ? { x: event.clientX, y: event.clientY } : undefined)}>
+        onClick={({ detail, clientX, clientY, currentTarget }) =>
+          onSkip(detail > 0 ? { clientX, clientY, area: currentTarget.getBoundingClientRect() } : undefined)}>
         Пропустить подход
       </button>}
     </>
