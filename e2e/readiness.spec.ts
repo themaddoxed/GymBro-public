@@ -83,7 +83,7 @@ async function serveRepository(page: Page) {
   }))
 }
 
-async function attemptSingleSetStart(page: Page, mode: 'manual' | 'test', exerciseId: string) {
+async function attemptSingleSetStart(page: Page, mode: 'manual' | 'standard' | 'test', exerciseId: string) {
   const { profiles: [profile], calibrations: [calibration] } = (await readDatabase(page)).records
   const plan = getInitialPlan(calibration.maxReps, profile.goalReps)
   if (plan.kind !== 'plan') throw new Error('Expected initial workout plan')
@@ -97,7 +97,7 @@ async function attemptSingleSetStart(page: Page, mode: 'manual' | 'test', exerci
     timezoneAtStart: profile.timezone, localDate: '2027-01-15',
     planSnapshot: {
       ...planSnapshot,
-      mainSets: mode === 'test' ? [plan.sets[0]] : [],
+      mainSets: mode === 'manual' ? [] : [plan.sets[0]],
       prescriptionKey: null,
       restSeconds: 0,
       sets: [{
@@ -264,6 +264,93 @@ test('persists a pre-start draft and keeps an unrelated restriction when startin
   await expect(page.getByRole('heading', { name: 'Подход 2 из 5' })).toBeVisible()
   expect((await readDatabase(page)).records.readinessChecks).toEqual(readinessChecks)
 })
+
+for (const startsFirst of [true, false]) {
+  const order = startsFirst ? 'ready before pain' : 'pain before ready'
+  test(`keeps both readiness pages safe with ${order}`, async ({ page, context }) => {
+    await setup(page)
+    await button(page, 'Начать').click()
+    const other = await context.newPage()
+    // Disable the activation refresh so the old readiness screen stays open after a regular start.
+    await other.addInitScript(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    })
+    await other.clock.setFixedTime(new Date(time))
+    await other.goto('/')
+    await button(other, 'Начать').click()
+    await expect(button(other, 'Готов')).toBeVisible()
+
+    if (startsFirst) {
+      await button(page, 'Готов').click()
+      await expect(button(page, 'Разминка выполнена')).toBeVisible()
+      await expect(button(other, 'Готов')).toBeVisible()
+    }
+    await button(other, 'Есть боль').dblclick()
+    await expect(selection(other)).toBeVisible({ timeout: 3_000 })
+    await expect(selection(page)).toBeVisible()
+
+    const withPain = (await readDatabase(page)).records
+    const drafts = withPain.readinessChecks.filter(({ readiness }) => readiness === 'pain')
+    expect(drafts).toMatchObject([{ painExerciseIds: [], resolvedPainEventIds: [] }])
+    const [draft] = drafts
+    if (startsFirst) {
+      expect(withPain.sessions).toMatchObject([{
+        id: draft.sessionId, status: 'paused', phase: 'warmup', revision: 1,
+        pauseIntervals: [{ startedAt: time, endedAt: null }],
+      }])
+      expect(withPain.readinessChecks).toHaveLength(2)
+      expect(withPain.feedback).toMatchObject([{ sessionId: draft.sessionId, pain: true, painExerciseIds: [] }])
+    } else {
+      expect(withPain.sessions).toEqual([])
+      expect(withPain.readinessChecks).toHaveLength(1)
+      const lateStart = await attemptSingleSetStart(page, 'standard', pullUpId)
+      expect(lateStart.conflict).toBe('Сначала подтвердите затронутые упражнения')
+    }
+
+    // Repeat the same pre-start command after commit, even if a stale tab could still send it.
+    await serveRepository(other)
+    await other.evaluate(async ({ path, profileId }) => {
+      const api: typeof import('../src/storage/workoutRepository') = await import(path)
+      const repository = new api.WorkoutRepository()
+      try {
+        await repository.beginPainDraft(profileId, Date.now())
+      } finally {
+        repository.close()
+      }
+    }, { path: repositoryModulePath, profileId: withPain.profiles[0].id })
+    expect((await readDatabase(other)).records).toEqual(withPain)
+
+    const selectingPage = startsFirst ? page : other
+    const confirmingPage = startsFirst ? other : page
+    await selectExercise(selectingPage, pullups)
+    await expect(exercise(confirmingPage, pullups)).toBeChecked()
+    for (const openPage of [page, other]) {
+      await openPage.reload()
+      await expect(exercise(openPage, pullups)).toBeChecked()
+      for (const name of ['Готов', 'Начать', 'Разминка выполнена', 'Продолжить тренировку', 'Можно начинать']) {
+        await expect(button(openPage, name)).toHaveCount(0)
+      }
+      await expect(openPage.getByRole('spinbutton')).toHaveCount(0)
+    }
+    expect((await readDatabase(page)).records.setLogs).toEqual([])
+    await button(confirmingPage, 'Подтвердить упражнения').click()
+    if (startsFirst) {
+      await expect(button(selectingPage, 'Сохранить итог')).toBeVisible()
+      await button(confirmingPage, 'Сохранить итог').click()
+      await confirmingPage.getByRole('link', { name: 'Вернуться на сегодня' }).click()
+    } else {
+      await expect(marks(selectingPage)).toContainText([pullups])
+    }
+    await confirmingPage.reload()
+    await expect(marks(confirmingPage)).toContainText([pullups])
+    await expect(button(confirmingPage, 'Начать')).toHaveCount(0)
+    const confirmed = (await readDatabase(confirmingPage)).records
+    expect(confirmed.readinessChecks.filter(({ readiness }) => readiness === 'pain')).toEqual([
+      { ...draft, painExerciseIds: [pullUpId] },
+    ])
+    expect(confirmed.setLogs).toEqual([])
+  })
+}
 
 test('records tired and restores a voluntary pause with the original rest deadline', async ({ page }) => {
   await setup(page)

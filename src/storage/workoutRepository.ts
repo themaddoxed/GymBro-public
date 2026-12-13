@@ -292,9 +292,9 @@ export class WorkoutRepository {
     const { profiles, readinessChecks, sessions, feedback } = this.db
     await this.db.transaction('rw', profiles, readinessChecks, sessions, feedback, async () => {
       if (!await profiles.get(profileId)) throw new WorkoutConflictError('Локальный профиль не найден')
-      // A pain report pauses the latest state of the workout shown when it was requested.
+      // A pre-start report also applies if another tab opened a workout for this profile.
       const open = await this.findOpenSession(profileId)
-      if (open?.id !== sourceSessionId) {
+      if (sourceSessionId !== undefined && open?.id !== sourceSessionId) {
         throw new WorkoutConflictError('Проверьте текущее состояние тренировки')
       }
       if ((await readReadinessState(readinessChecks)).draft) return
