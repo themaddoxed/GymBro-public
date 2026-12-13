@@ -1,7 +1,10 @@
 import { expect, test, type Page } from '@playwright/test'
+import { fileURLToPath } from 'node:url'
+import { build } from 'vite'
 import type {
-  Calibration, Feedback, Profile, ReadinessCheck, Session, SetLog, TimerState,
+  Calibration, Feedback, Profile, ReadinessCheck, Session, SessionStart, SetLog, TimerState,
 } from '../src/storage/workoutRepository'
+import { exercises } from '../src/catalog'
 import { buildInitialSnapshot, getInitialPlan, pullUpId } from '../src/workout/stageA'
 
 const time = Date.UTC(2027, 0, 15, 12)
@@ -10,6 +13,28 @@ const pushups = 'Отжимания от пола'
 const pullups = 'Подтягивания'
 const dipsId = 'parallel_bar_dip'
 const pushupsId = 'pushup_floor'
+const repositoryModulePath = '/__playwright__/readiness-storage.js'
+let repositoryModule: string
+
+test.beforeAll(async () => {
+  // Stage A has no start controls for test or manual mode. Use the same repository
+  // API in Chromium against the application's IndexedDB.
+  const result = await build({
+    configFile: false,
+    build: {
+      write: false,
+      lib: {
+        entry: fileURLToPath(new URL('../src/storage/workoutRepository.ts', import.meta.url)),
+        formats: ['es'],
+      },
+    },
+  })
+  const output = Array.isArray(result) ? result[0] : result
+  if (!('output' in output)) throw new Error('Expected a browser bundle')
+  const entry = output.output.find((item) => item.type === 'chunk' && item.isEntry)
+  if (!entry || entry.type !== 'chunk') throw new Error('Browser entry is missing')
+  repositoryModule = entry.code
+})
 
 type Records = {
   profiles: Profile[]
@@ -50,6 +75,47 @@ async function readDatabase(page: Page) {
       db.close()
     }
   })
+}
+
+async function attemptSingleSetStart(page: Page, mode: 'manual' | 'test', exerciseId: string) {
+  const { profiles: [profile], calibrations: [calibration] } = (await readDatabase(page)).records
+  const plan = getInitialPlan(calibration.maxReps, profile.goalReps)
+  if (plan.kind !== 'plan') throw new Error('Expected initial workout plan')
+  const id = crypto.randomUUID()
+  const planSnapshot = buildInitialSnapshot(calibration, plan, id, 'main')
+  const catalogId = exerciseId === pullUpId ? 'pullup_strict_pronated' : exerciseId
+  const movement = exercises.find(({ id }) => id === catalogId)
+  if (!movement) throw new Error('Expected an exercise in the catalog')
+  const input: SessionStart = {
+    id, profileId: profile.id, mode, slotId: null, readinessCheckId: null, startedAt: await page.evaluate(() => Date.now()),
+    timezoneAtStart: profile.timezone, localDate: '2027-01-15',
+    planSnapshot: {
+      ...planSnapshot,
+      mainSets: mode === 'test' ? [plan.sets[0]] : [],
+      prescriptionKey: null,
+      restSeconds: 0,
+      sets: [{
+        ...planSnapshot.sets[0], exerciseId, movementStandardId: movement.movementStandardId, restAfter: false,
+      }],
+    },
+  }
+
+  await page.route(`**${repositoryModulePath}`, (route) => route.fulfill({
+    contentType: 'text/javascript', body: repositoryModule,
+  }))
+  return page.evaluate(async ({ path, input }) => {
+    const api: typeof import('../src/storage/workoutRepository') = await import(path)
+    const repository = new api.WorkoutRepository()
+    try {
+      const session = await repository.startSession(input)
+      return { session }
+    } catch (error) {
+      if (!(error instanceof api.WorkoutConflictError)) throw error
+      return { conflict: error.message }
+    } finally {
+      repository.close()
+    }
+  }, { path: repositoryModulePath, input })
 }
 
 async function setup(page: Page) {
@@ -139,6 +205,71 @@ test('records tired and restores a voluntary pause with the original rest deadli
   expect((await readDatabase(page)).records.setLogs).toEqual(saved.setLogs)
 })
 
+test('synchronizes a pain draft and confirmed restrictions across open workout pages', async ({ page, context }) => {
+  await setup(page)
+  await recordFirstSet(page)
+  const saved = (await readDatabase(page)).records
+  const other = await context.newPage()
+  // Keep the focus/visibility recovery path inactive while checking synchronization.
+  await other.addInitScript(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+  })
+  await other.clock.setFixedTime(new Date(time + 119_000))
+  await other.goto('/')
+  await expect(other.getByRole('timer')).toHaveText('0:01')
+  await other.clock.setFixedTime(new Date(time + 120_000))
+  await expect(button(other, 'Можно начинать')).toBeVisible()
+
+  await button(page, 'Есть боль').click()
+  await expect(selection(other)).toBeVisible({ timeout: 3_000 })
+  await expect(button(other, 'Можно начинать')).toHaveCount(0)
+  await expect(other.getByRole('timer')).toHaveCount(0)
+  await expect(other.getByRole('spinbutton')).toHaveCount(0)
+  await selectExercise(page, pullups)
+  await expect(exercise(other, pullups)).toBeChecked()
+  await selectExercise(other, dips)
+  await expect(exercise(page, dips)).toBeChecked()
+  const draft = (await readDatabase(other)).records
+  expect(draft.readinessChecks).toHaveLength(2)
+  expect(draft.readinessChecks.find(({ readiness }) => readiness === 'pain')).toMatchObject({
+    painExerciseIds: [], draftPainExerciseIds: [pullUpId, dipsId],
+  })
+  expect(draft.timers).toEqual(saved.timers)
+  expect(draft.setLogs).toEqual(saved.setLogs)
+
+  await button(page, 'Подтвердить упражнения').click()
+  await expect(button(other, 'Сохранить итог')).toBeVisible()
+  await expect(selection(other)).toHaveCount(0)
+  await expect(button(other, 'Можно начинать')).toHaveCount(0)
+  await expect(other.getByRole('spinbutton')).toHaveCount(0)
+  const confirmed = (await readDatabase(other)).records
+  expect(confirmed.readinessChecks.find(({ readiness }) => readiness === 'pain')).toMatchObject({
+    painExerciseIds: [pullUpId, dipsId],
+  })
+  expect(confirmed.setLogs).toEqual(saved.setLogs)
+  expect(confirmed.timers).toEqual([])
+})
+
+test('blocks a pull-up control test while a dip restriction is active', async ({ page }) => {
+  await setup(page)
+  await button(page, 'Начать').click()
+  await button(page, 'Есть боль').click()
+  await selectExercise(page, dips)
+  await button(page, 'Подтвердить упражнения').click()
+  await expect(marks(page)).toContainText([dips])
+  const restricted = (await readDatabase(page)).records
+
+  const result = await attemptSingleSetStart(page, 'test', pullUpId)
+  expect(result.conflict).toBe('Контрольный тест недоступен при активной отметке боли')
+  expect((await readDatabase(page)).records).toEqual(restricted)
+
+  await marks(page).getByRole('button', { name: 'Снять отметку' }).click()
+  await marks(page).getByRole('button', { name: 'Подтвердить отсутствие боли' }).click()
+  await expect(marks(page)).toHaveCount(0)
+  const allowed = await attemptSingleSetStart(page, 'test', pullUpId)
+  expect(allowed.session).toMatchObject({ mode: 'test', phase: 'warmup' })
+})
+
 test('stops a painful block, keeps the zero attempt and releases overlapping marks separately', async ({ page }) => {
   await setup(page)
   await recordFirstSet(page)
@@ -185,6 +316,7 @@ test('stops a painful block, keeps the zero attempt and releases overlapping mar
   await expect(marks(page)).toHaveCount(2)
   await page.reload()
   const combined = marks(page).filter({ hasText: dips })
+  expect(await attemptSingleSetStart(page, 'manual', dipsId)).toHaveProperty('conflict')
   await combined.getByRole('button', { name: 'Снять отметку' }).click()
   expect((await readDatabase(page)).records.readinessChecks.every(({ resolvedPainEventIds }) => !resolvedPainEventIds.length)).toBe(true)
   await combined.getByRole('button', { name: 'Подтвердить отсутствие боли' }).click()
@@ -198,6 +330,19 @@ test('stops a painful block, keeps the zero attempt and releases overlapping mar
   ])
   expect(afterRelease.setLogs).toEqual(original.setLogs)
   expect(afterRelease.feedback).toMatchObject([{ pain: true, painExerciseIds: [pullUpId, dipsId], earlyFinishReason: 'pain' }])
+  expect(await attemptSingleSetStart(page, 'manual', pullUpId)).toHaveProperty('conflict')
+  const allowed = await attemptSingleSetStart(page, 'manual', dipsId)
+  expect(allowed.session).toMatchObject({ mode: 'manual', phase: 'set' })
+  await page.reload()
+  await expect(page.getByRole('heading', { name: 'Подход 1 из 1' })).toBeVisible()
+  await expect(page.locator('#current-exercise')).toHaveText(dips)
+  await page.getByRole('spinbutton').fill('1')
+  await button(page, 'Подтвердить подход').click()
+  await button(page, 'Сохранить итог').click()
+  await expect(page.getByRole('list', { name: 'Результаты подходов' })).toContainText(dips)
+  const dipLogs = (await readDatabase(page)).records.setLogs.filter(({ sessionId }) => sessionId === allowed.session?.id)
+  expect(dipLogs).toMatchObject([{ exerciseId: dipsId, actualReps: 1, attempted: true }])
+  await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
 
   await page.reload()
   await expect(marks(page)).toHaveCount(1)
@@ -207,7 +352,9 @@ test('stops a painful block, keeps the zero attempt and releases overlapping mar
   await expect(button(page, 'Начать')).toBeVisible()
   await page.goto(resultUrl)
   await expect(page.getByText('Подтверждённые подходы: 1 из 5')).toBeVisible()
-  expect((await readDatabase(page)).records.setLogs).toEqual(original.setLogs)
+  const finalLogs = (await readDatabase(page)).records.setLogs
+  expect(finalLogs.filter(({ sessionId }) => sessionId === original.sessions[0].id)).toEqual(original.setLogs)
+  expect(finalLogs).toHaveLength(2)
 })
 
 test('keeps the unfinished pain choice when the user saves a partial workout', async ({ page }) => {

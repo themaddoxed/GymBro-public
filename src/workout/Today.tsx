@@ -125,16 +125,31 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   }, [])
 
   useEffect(() => {
+    const requestSnapshot = () => requestResume((previous) => previous + 1)
     const requestVisibleSnapshot = () => {
-      if (document.visibilityState === 'visible') requestResume((previous) => previous + 1)
+      if (document.visibilityState === 'visible') requestSnapshot()
     }
+    // A regular readiness check can invalidate the query without changing pain state.
+    let previousReadiness = JSON.stringify(initial.readiness)
+    const subscription = repository.observeReadiness().subscribe({
+      next: (state) => {
+        const updatedReadiness = JSON.stringify(state)
+        if (previousReadiness === updatedReadiness) return
+        previousReadiness = updatedReadiness
+        requestSnapshot()
+      },
+      error: () => {
+        // Focus and visibility changes can still refresh the snapshot.
+      },
+    })
     document.addEventListener('visibilitychange', requestVisibleSnapshot)
     window.addEventListener('focus', requestVisibleSnapshot)
     return () => {
+      subscription.unsubscribe()
       document.removeEventListener('visibilitychange', requestVisibleSnapshot)
       window.removeEventListener('focus', requestVisibleSnapshot)
     }
-  }, [])
+  }, [repository, initial.readiness])
 
   useEffect(() => {
     if (busy || writing.current || resumeRequest === readResumeRequest.current) return

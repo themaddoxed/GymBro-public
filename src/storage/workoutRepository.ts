@@ -1,4 +1,4 @@
-import Dexie, { type EntityTable } from 'dexie'
+import Dexie, { liveQuery, type EntityTable } from 'dexie'
 import {
   isRestrictedExercise, painExerciseOptions, readinessExerciseId, summarizeReadiness, type ReadinessState,
 } from '../workout/readiness'
@@ -281,6 +281,10 @@ export class WorkoutRepository {
     return this.db.transaction('r', readinessChecks, () => readReadinessState(readinessChecks))
   }
 
+  observeReadiness() {
+    return liveQuery(() => this.readReadiness())
+  }
+
   async beginPainDraft(profileId: string, now: number, source?: { sessionId: string; expectedRevision: number }): Promise<void> {
     const { profiles, readinessChecks, sessions, feedback } = this.db
     await this.db.transaction('rw', profiles, readinessChecks, sessions, feedback, async () => {
@@ -400,7 +404,11 @@ export class WorkoutRepository {
       if (existingLogs.some((log) => log !== undefined)) {
         throw new WorkoutConflictError('План содержит подход, уже сохранённый в другой тренировке')
       }
-      requireAvailableLoad(await readReadinessState(readinessChecks), sets)
+      const currentReadiness = await readReadinessState(readinessChecks)
+      requireAvailableLoad(currentReadiness, sets)
+      if (input.mode === 'test' && currentReadiness.restrictions.length > 0) {
+        throw new WorkoutConflictError('Контрольный тест недоступен при активной отметке боли')
+      }
       if (readiness) {
         if (readiness.id !== input.readinessCheckId || readiness.readiness === 'pain' ||
             readiness.painExerciseIds.length > 0 || readiness.resolvedPainEventIds.length > 0 ||
