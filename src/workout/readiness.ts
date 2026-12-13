@@ -1,5 +1,5 @@
 import { exercises } from '../catalog'
-import type { ReadinessCheck } from '../storage/workoutRepository'
+import type { ReadinessCheck, Session } from '../storage/workoutRepository'
 import { exerciseName, pullUpId } from './stageA'
 
 export function readinessExerciseId(id: string) {
@@ -31,3 +31,9 @@ export function summarizeReadiness(painEvents: ReadinessCheck[], resolutions: Re
 }
 
 export type ReadinessState = ReturnType<typeof summarizeReadiness>
+
+export function controlTestRestrictionMessage(mode: Session['mode'], state: ReadinessState) {
+  if (mode === 'test' && state.restrictions.length > 0) {
+    return 'Контрольный тест недоступен при активной отметке боли'
+  }
+}

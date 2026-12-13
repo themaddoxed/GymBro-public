@@ -1,6 +1,7 @@
 import Dexie, { liveQuery, type EntityTable } from 'dexie'
 import {
-  isRestrictedExercise, painExerciseOptions, readinessExerciseId, summarizeReadiness, type ReadinessState,
+  controlTestRestrictionMessage, isRestrictedExercise, painExerciseOptions,
+  readinessExerciseId, summarizeReadiness, type ReadinessState,
 } from '../workout/readiness'
 
 export const workoutDatabaseVersion = 2
@@ -166,8 +167,10 @@ async function readReadinessState(table: ReadinessTable): Promise<ReadinessState
   return summarizeReadiness(painEvents, resolutions)
 }
 
-function requireAvailableLoad(state: ReadinessState, sets: readonly PlannedSet[]) {
+function requireAvailableLoad(state: ReadinessState, mode: Session['mode'], sets: readonly PlannedSet[]) {
   if (state.draft) throw new WorkoutConflictError('Сначала подтвердите затронутые упражнения')
+  const controlTestRestriction = controlTestRestrictionMessage(mode, state)
+  if (controlTestRestriction) throw new WorkoutConflictError(controlTestRestriction)
   if (sets.some(({ exerciseId }) => isRestrictedExercise(exerciseId, state.blockedExerciseIds))) {
     throw new WorkoutConflictError('План содержит упражнения с активным ограничением из-за боли')
   }
@@ -404,11 +407,7 @@ export class WorkoutRepository {
       if (existingLogs.some((log) => log !== undefined)) {
         throw new WorkoutConflictError('План содержит подход, уже сохранённый в другой тренировке')
       }
-      const currentReadiness = await readReadinessState(readinessChecks)
-      requireAvailableLoad(currentReadiness, sets)
-      if (input.mode === 'test' && currentReadiness.restrictions.length > 0) {
-        throw new WorkoutConflictError('Контрольный тест недоступен при активной отметке боли')
-      }
+      requireAvailableLoad(await readReadinessState(readinessChecks), input.mode, sets)
       if (readiness) {
         if (readiness.id !== input.readinessCheckId || readiness.readiness === 'pain' ||
             readiness.painExerciseIds.length > 0 || readiness.resolvedPainEventIds.length > 0 ||
@@ -479,7 +478,7 @@ export class WorkoutRepository {
       if (session.status !== 'active' || !set || (session.phase !== 'warmup' && session.phase !== 'rest')) {
         throw new WorkoutConflictError('Переход к подходу недоступен')
       }
-      requireAvailableLoad(await readReadinessState(readinessChecks), [set])
+      requireAvailableLoad(await readReadinessState(readinessChecks), session.mode, [set])
       if (session.phase === 'rest') {
         const timer = await timers.get(sessionId)
         if (!timer || now < timer.restEndsAt) {
@@ -515,7 +514,7 @@ export class WorkoutRepository {
         throw new WorkoutConflictError('Тренировка ожидает другой подход')
       }
       const readiness = await readReadinessState(readinessChecks)
-      requireAvailableLoad(readiness, [plannedSets[index]])
+      requireAvailableLoad(readiness, session.mode, [plannedSets[index]])
       const { actual, formConfirmed } = command
       if (actual !== null && (!Number.isSafeInteger(actual) || actual < 0)) {
         throw new RangeError('Введите целое неотрицательное значение')
@@ -569,7 +568,7 @@ export class WorkoutRepository {
       }
       if (!paused) {
         const set = session.planSnapshot.sets.find(({ id }) => id === session.currentSetId)
-        requireAvailableLoad(await readReadinessState(readinessChecks), set ? [set] : [])
+        requireAvailableLoad(await readReadinessState(readinessChecks), session.mode, set ? [set] : [])
       }
       const updated = changePause(session, paused, now)
       await sessions.put(updated)

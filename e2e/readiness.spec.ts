@@ -77,6 +77,12 @@ async function readDatabase(page: Page) {
   })
 }
 
+async function serveRepository(page: Page) {
+  await page.route(`**${repositoryModulePath}`, (route) => route.fulfill({
+    contentType: 'text/javascript', body: repositoryModule,
+  }))
+}
+
 async function attemptSingleSetStart(page: Page, mode: 'manual' | 'test', exerciseId: string) {
   const { profiles: [profile], calibrations: [calibration] } = (await readDatabase(page)).records
   const plan = getInitialPlan(calibration.maxReps, profile.goalReps)
@@ -100,9 +106,7 @@ async function attemptSingleSetStart(page: Page, mode: 'manual' | 'test', exerci
     },
   }
 
-  await page.route(`**${repositoryModulePath}`, (route) => route.fulfill({
-    contentType: 'text/javascript', body: repositoryModule,
-  }))
+  await serveRepository(page)
   return page.evaluate(async ({ path, input }) => {
     const api: typeof import('../src/storage/workoutRepository') = await import(path)
     const repository = new api.WorkoutRepository()
@@ -116,6 +120,75 @@ async function attemptSingleSetStart(page: Page, mode: 'manual' | 'test', exerci
       repository.close()
     }
   }, { path: repositoryModulePath, input })
+}
+
+async function attemptTestContinuation(page: Page, session: Session, action: 'resume' | 'continue') {
+  await serveRepository(page)
+  return page.evaluate(async ({ path, session, action }) => {
+    const api: typeof import('../src/storage/workoutRepository') = await import(path)
+    const repository = new api.WorkoutRepository()
+    try {
+      const now = Date.now()
+      if (action === 'resume') {
+        await repository.setPaused(session.id, session.revision, false, now)
+      } else if (session.phase === 'set' && session.currentSetId) {
+        await repository.recordSet({
+          sessionId: session.id, expectedRevision: session.revision, setId: session.currentSetId,
+          actual: 2, formConfirmed: true,
+        }, now)
+      } else {
+        await repository.enterSet(session.id, session.revision, now)
+      }
+      return null
+    } catch (error) {
+      if (!(error instanceof api.WorkoutConflictError)) throw error
+      return error.message
+    } finally {
+      repository.close()
+    }
+  }, { path: repositoryModulePath, session, action })
+}
+
+async function seedExistingTestState(page: Page, records: Partial<Records>) {
+  await page.evaluate(async (records) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('gymbro')
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(Object.keys(records), 'readwrite')
+        tx.oncomplete = () => resolve()
+        tx.onabort = () => reject(tx.error)
+        for (const [store, rows] of Object.entries(records)) {
+          for (const row of rows) tx.objectStore(store).put(row)
+        }
+      })
+    } finally {
+      db.close()
+    }
+  }, records)
+}
+
+async function openControlTest(page: Page, phase: 'warmup' | 'rest' | 'set') {
+  await setup(page)
+  const { session } = await attemptSingleSetStart(page, 'test', pullUpId)
+  expect(session).toMatchObject({ mode: 'test', phase: 'warmup' })
+  if (phase === 'rest') {
+    // A one-set control test normally has no rest. Exercise reopening an existing rest snapshot.
+    const { sessions: [stored] } = (await readDatabase(page)).records
+    await seedExistingTestState(page, {
+      sessions: [{ ...stored, phase: 'rest' }],
+      timers: [{ sessionId: stored.id, restStartedAt: time, restEndsAt: time + 120_000, extensionSeconds: 0 }],
+    })
+    await page.clock.setFixedTime(new Date(time + 120_000))
+  }
+  await page.reload()
+  if (phase === 'set') await button(page, 'Разминка выполнена').click()
+  if (phase === 'warmup') await expect(button(page, 'Разминка выполнена')).toBeVisible()
+  if (phase === 'set') await expect(button(page, 'Подтвердить подход')).toBeVisible()
+  if (phase === 'rest') await expect(button(page, 'Можно начинать')).toBeVisible()
 }
 
 async function setup(page: Page) {
@@ -177,6 +250,14 @@ test('persists a pre-start draft and keeps an unrelated restriction when startin
   await page.reload()
   await button(page, 'Пауза тренировки').click()
   await expect(marks(page)).toContainText([pushups])
+  await button(page, 'Продолжить тренировку').click()
+  await button(page, 'Разминка выполнена').click()
+  await page.getByRole('spinbutton').fill('1')
+  await button(page, 'Подтвердить подход').click()
+  await page.clock.setFixedTime(new Date(time + 120_000))
+  await button(page, 'Можно начинать').click()
+  await expect(page.getByRole('heading', { name: 'Подход 2 из 5' })).toBeVisible()
+  expect((await readDatabase(page)).records.readinessChecks).toEqual(readinessChecks)
 })
 
 test('records tired and restores a voluntary pause with the original rest deadline', async ({ page }) => {
@@ -269,6 +350,75 @@ test('blocks a pull-up control test while a dip restriction is active', async ({
   const allowed = await attemptSingleSetStart(page, 'test', pullUpId)
   expect(allowed.session).toMatchObject({ mode: 'test', phase: 'warmup' })
 })
+
+for (const phase of ['warmup', 'rest', 'set'] as const) {
+  test(`keeps an open control test blocked in ${phase} until pain is explicitly resolved`, async ({ page, context }) => {
+    await openControlTest(page, phase)
+    const before = (await readDatabase(page)).records
+    const other = await context.newPage()
+    await other.addInitScript(() => {
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+    })
+    await other.clock.setFixedTime(new Date(time + 120_000))
+    await other.goto('/')
+    const nextAction = phase === 'warmup' ? 'Разминка выполнена' : phase === 'rest' ? 'Можно начинать' : 'Подтвердить подход'
+    await expect(button(other, nextAction)).toBeVisible()
+
+    await button(page, 'Есть боль').click()
+    await expect(selection(other)).toBeVisible()
+    await selectExercise(page, dips)
+    await button(page, 'Подтвердить упражнения').click()
+    await expect(marks(other)).toContainText([dips])
+    await expect(button(other, 'Продолжить тренировку')).toHaveCount(0)
+
+    await page.reload()
+    await expect(marks(page)).toContainText([dips])
+    for (const openPage of [page, other]) {
+      await expect(button(openPage, 'Продолжить тренировку')).toHaveCount(0)
+      await expect(button(openPage, nextAction)).toHaveCount(0)
+      await expect(openPage.getByRole('timer')).toHaveCount(0)
+      await expect(openPage.getByRole('spinbutton')).toHaveCount(0)
+    }
+    const blocked = (await readDatabase(page)).records
+    expect(blocked.sessions).toMatchObject([{ status: 'paused', phase, currentSetId: before.sessions[0].currentSetId }])
+    expect(blocked.timers).toEqual(before.timers)
+    expect(blocked.setLogs).toEqual(before.setLogs)
+    expect(await attemptTestContinuation(other, blocked.sessions[0], 'resume'))
+      .toBe('Контрольный тест недоступен при активной отметке боли')
+    expect((await readDatabase(other)).records).toEqual(blocked)
+
+    await button(page, 'Завершить досрочно').click()
+    await expect(button(page, 'Сохранить итог')).toBeEnabled()
+    await expect(button(page, 'Продолжить тренировку')).toHaveCount(0)
+    await button(page, 'Вернуться к ограничениям').click()
+    await marks(page).getByRole('button', { name: 'Снять отметку' }).click()
+    await expect(button(other, 'Продолжить тренировку')).toHaveCount(0)
+    await marks(page).getByRole('button', { name: 'Подтвердить отсутствие боли' }).click()
+    await expect(button(other, 'Продолжить тренировку')).toBeVisible()
+    await button(other, 'Продолжить тренировку').click()
+    if (phase !== 'set') await button(other, nextAction).click()
+    await other.getByRole('spinbutton').fill('2')
+    await button(other, 'Подтвердить подход').click()
+    await button(other, 'Сохранить итог').click()
+    const result = (await readDatabase(other)).records
+    expect(result.setLogs).toMatchObject([{ sessionId: before.sessions[0].id, exerciseId: pullUpId, actualReps: 2 }])
+    expect(result.sessions).toMatchObject([{ status: 'completed', phase: 'summary' }])
+    expect(result.timers).toEqual([])
+  })
+
+  test(`rejects direct continuation of an already active control test in ${phase} with pain`, async ({ page }) => {
+    await openControlTest(page, phase)
+    // An older writer could have resumed while this restriction was active.
+    await seedExistingTestState(page, { readinessChecks: [{
+      id: crypto.randomUUID(), checkedAt: time, readiness: 'pain', painExerciseIds: [dipsId], resolvedPainEventIds: [],
+    }] })
+    const before = (await readDatabase(page)).records
+    expect(before.sessions).toMatchObject([{ status: 'active', phase }])
+    expect(await attemptTestContinuation(page, before.sessions[0], 'continue'))
+      .toBe('Контрольный тест недоступен при активной отметке боли')
+    expect((await readDatabase(page)).records).toEqual(before)
+  })
+}
 
 test('stops a painful block, keeps the zero attempt and releases overlapping marks separately', async ({ page }) => {
   await setup(page)

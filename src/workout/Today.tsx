@@ -3,7 +3,7 @@ import { Link, useNavigate } from 'react-router'
 import { WorkoutConflictError, WorkoutRepository, type Calibration, type Profile, type ReadinessCheck } from '../storage/workoutRepository'
 import { resolveWarmup } from '../catalog'
 import { PainRestrictions, PainSelection } from './ReadinessControls'
-import { isRestrictedExercise, type ReadinessState } from './readiness'
+import { controlTestRestrictionMessage, isRestrictedExercise, type ReadinessState } from './readiness'
 import {
   buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, exerciseInstructions, exerciseName,
   getProfilePlan, optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate,
@@ -307,12 +307,14 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     const { session, timer } = current
     const { id, revision, phase, planSnapshot } = session
     const { confirmed, allTargetsMet, hasExtras, total } = getResult(current)
+    const controlTestRestriction = controlTestRestrictionMessage(session.mode, readiness)
 
     if (phase === 'summary') return <button type="button" onClick={() => showSummary(id)}>Открыть сохранённый результат</button>
 
     if (finishingEarly || (phase === 'feedback' && !draft && (session.status !== 'paused' || current.feedback?.pain))) {
       const status = confirmed === 0 ? 'abandoned' : allTargetsMet ? 'completed' : 'partial'
       const heading = confirmed === planSnapshot.sets.length ? 'Все подходы подтверждены' : 'Подходы завершены'
+      const backLabel = controlTestRestriction ? 'Вернуться к ограничениям' : 'Продолжить тренировку'
       return (
         <>
           <h2>{phase === 'feedback' ? heading : 'Досрочное завершение'}</h2>
@@ -331,7 +333,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           })}>Сохранить итог</button>
           {finishingEarly && <button type="button" className="secondary" disabled={busy}
             onClick={() => { setFinishingEarly(false); setIssue(undefined) }}>
-            {draft ? 'Вернуться к выбору упражнений' : 'Продолжить тренировку'}
+            {draft ? 'Вернуться к выбору упражнений' : backLabel}
           </button>}
           {phase === 'feedback' && !finishingEarly && painButton()}
         </>
@@ -342,10 +344,12 @@ function TodayFlow({ repository, ...initial }: TodayData) {
 
     const set = planSnapshot.sets.find(({ id }) => id === session.currentSetId)
     const blocked = set && isRestrictedExercise(set.exerciseId, readiness.blockedExerciseIds)
-    if (session.status === 'paused' || blocked) return (
+    const restrictionMessage = controlTestRestriction ??
+      (blocked ? 'Текущий подход заблокирован из-за активной отметки боли' : undefined)
+    if (session.status === 'paused' || restrictionMessage) return (
       <>
         <h2>Тренировка на паузе</h2>
-        {blocked ? <p>Текущий подход заблокирован из-за активной отметки боли.</p> : (
+        {restrictionMessage ? <p>{restrictionMessage}.</p> : (
           <button type="button" disabled={busy} onClick={() => run(async () => {
             await repository.setPaused(id, revision, false, Date.now())
             await refreshWorkout(id)
