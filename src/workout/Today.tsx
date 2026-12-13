@@ -266,8 +266,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   function markPain() {
     if (!profileId) return
     return run(async () => {
-      const source = workout && { sessionId: workout.session.id, expectedRevision: workout.session.revision }
-      await repository.beginPainDraft(profileId, Date.now(), source)
+      await repository.beginPainDraft(profileId, Date.now(), sessionId)
       await refreshState()
       setTemplate(undefined)
     })

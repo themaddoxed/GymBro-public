@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import type {
@@ -197,10 +197,15 @@ async function setup(page: Page) {
   await button(page, 'Сохранить профиль').click()
 }
 
-async function recordFirstSet(page: Page, extras = false) {
+async function openFirstSet(page: Page, extras = false) {
   await button(page, extras ? 'Начать с дополнениями' : 'Начать').click()
   await button(page, 'Готов').click()
   await button(page, 'Разминка выполнена').click()
+  await expect(page.getByRole('heading', { name: extras ? 'Подход 1 из 9' : 'Подход 1 из 5' })).toBeVisible()
+}
+
+async function recordFirstSet(page: Page, extras = false) {
+  await openFirstSet(page, extras)
   await page.getByRole('spinbutton').fill('0')
   await button(page, 'Подтвердить подход').click()
   await expect(page.getByRole('timer')).toHaveText('2:00')
@@ -329,6 +334,104 @@ test('synchronizes a pain draft and confirmed restrictions across open workout p
   })
   expect(confirmed.setLogs).toEqual(saved.setLogs)
   expect(confirmed.timers).toEqual([])
+})
+
+async function openOtherSetPage(context: BrowserContext) {
+  const other = await context.newPage()
+  // Keep the old set on screen even when Playwright switches between tabs.
+  await other.addInitScript(() => {
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
+  })
+  await other.clock.setFixedTime(new Date(time + 120_000))
+  await other.goto('/')
+  await expect(other.getByRole('heading', { name: 'Подход 1 из 5' })).toBeVisible()
+  return other
+}
+
+for (const updatedPhase of ['rest', 'set'] as const) {
+  test(`saves pain from an outdated set screen after the same workout is updated to ${updatedPhase}`, async ({ page, context }) => {
+    await setup(page)
+    await openFirstSet(page)
+    const other = await openOtherSetPage(context)
+
+    if (updatedPhase === 'rest') {
+      await page.getByRole('spinbutton').fill('2')
+      await button(page, 'Подтвердить подход').click()
+      await expect(page.getByRole('timer')).toHaveText('2:00')
+    } else {
+      await button(page, 'Пауза тренировки').click()
+      await expect(button(page, 'Продолжить тренировку')).toBeVisible()
+    }
+    const beforePain = (await readDatabase(page)).records
+    const [latest] = beforePain.sessions
+    expect(latest).toMatchObject({ status: updatedPhase === 'rest' ? 'active' : 'paused', phase: updatedPhase })
+    await expect(other.getByRole('heading', { name: 'Подход 1 из 5' })).toBeVisible()
+
+    await button(other, 'Есть боль').click()
+    await expect(selection(other)).toBeVisible({ timeout: 3_000 })
+    await expect(selection(page)).toBeVisible()
+    const withPain = (await readDatabase(other)).records
+    const pauseIntervals = updatedPhase === 'rest'
+      ? [{ startedAt: time + 120_000, endedAt: null }]
+      : latest.pauseIntervals
+    expect(withPain.sessions).toEqual([{ ...latest, status: 'paused', revision: latest.revision + 1, pauseIntervals }])
+    expect(withPain.readinessChecks).toHaveLength(beforePain.readinessChecks.length + 1)
+    expect(withPain.readinessChecks).toContainEqual(expect.objectContaining({
+      readiness: 'pain', sessionId: latest.id, painExerciseIds: [], resolvedPainEventIds: [],
+    }))
+    expect(withPain.feedback).toMatchObject([{ sessionId: latest.id, pain: true, painExerciseIds: [] }])
+    expect(withPain.setLogs).toEqual(beforePain.setLogs)
+    if (updatedPhase === 'rest') {
+      expect(withPain.setLogs).toMatchObject([{ sessionId: latest.id, ordinal: 1, actualReps: 2 }])
+    }
+    expect(withPain.timers).toEqual(beforePain.timers)
+
+    await other.reload()
+    await expect(selection(other)).toBeVisible()
+    await expect(button(other, 'Продолжить тренировку')).toHaveCount(0)
+    await expect(button(other, 'Можно начинать')).toHaveCount(0)
+    await expect(button(other, 'Подтвердить подход')).toHaveCount(0)
+    await expect(other.getByRole('timer')).toHaveCount(0)
+    await expect(other.getByRole('spinbutton')).toHaveCount(0)
+    expect((await readDatabase(other)).records).toEqual(withPain)
+  })
+}
+
+test('rejects pain from a previous workout after another workout has started', async ({ page, context }) => {
+  await setup(page)
+  await openFirstSet(page)
+  const other = await openOtherSetPage(context)
+  const [original] = (await readDatabase(page)).records.sessions
+  await page.getByRole('spinbutton').fill('2')
+  await button(page, 'Подтвердить подход').click()
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+
+  // Repetitions still need their own revision/idempotency checks.
+  await other.getByRole('spinbutton').fill('3')
+  await button(other, 'Подтвердить подход').click()
+  await expect(other.getByRole('alert')).toContainText('Подход уже сохранён с другими данными')
+  expect((await readDatabase(page)).records.setLogs).toMatchObject([{ sessionId: original.id, actualReps: 2 }])
+
+  await button(page, 'Завершить досрочно').click()
+  await button(page, 'Сохранить итог').click()
+  await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
+  await openFirstSet(page)
+  const current = (await readDatabase(page)).records
+  const replacement = current.sessions.find(({ id }) => id !== original.id)
+  expect(replacement).toMatchObject({ status: 'active', phase: 'set' })
+  await expect(other.getByRole('heading', { name: 'Подход 1 из 5' })).toBeVisible()
+
+  await button(other, 'Есть боль').click()
+  await expect(other.getByRole('alert')).toContainText('Проверьте текущее состояние тренировки')
+  await expect(selection(other)).toHaveCount(0)
+  expect((await readDatabase(other)).records).toEqual(current)
+  await page.getByRole('spinbutton').fill('1')
+  await button(page, 'Подтвердить подход').click()
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+  expect((await readDatabase(page)).records.setLogs).toEqual(expect.arrayContaining([
+    expect.objectContaining({ sessionId: original.id, actualReps: 2 }),
+    expect.objectContaining({ sessionId: replacement?.id, actualReps: 1 }),
+  ]))
 })
 
 test('blocks a pull-up control test while a dip restriction is active', async ({ page }) => {

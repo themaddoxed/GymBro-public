@@ -288,16 +288,16 @@ export class WorkoutRepository {
     return liveQuery(() => this.readReadiness())
   }
 
-  async beginPainDraft(profileId: string, now: number, source?: { sessionId: string; expectedRevision: number }): Promise<void> {
+  async beginPainDraft(profileId: string, now: number, sourceSessionId?: string): Promise<void> {
     const { profiles, readinessChecks, sessions, feedback } = this.db
     await this.db.transaction('rw', profiles, readinessChecks, sessions, feedback, async () => {
       if (!await profiles.get(profileId)) throw new WorkoutConflictError('Локальный профиль не найден')
-      if ((await readReadinessState(readinessChecks)).draft) return
+      // A pain report pauses the latest state of the workout shown when it was requested.
       const open = await this.findOpenSession(profileId)
-      if (open?.id !== source?.sessionId) {
+      if (open?.id !== sourceSessionId) {
         throw new WorkoutConflictError('Проверьте текущее состояние тренировки')
       }
-      if (open && source) requireRevision(open, source.expectedRevision)
+      if ((await readReadinessState(readinessChecks)).draft) return
       await readinessChecks.add({
         id: crypto.randomUUID(), checkedAt: now, readiness: 'pain', painExerciseIds: [], resolvedPainEventIds: [],
         ...(open && { sessionId: open.id }),
