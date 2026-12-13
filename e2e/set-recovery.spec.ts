@@ -74,45 +74,97 @@ function expectThirdSaved(before: WorkoutSnapshot, saved: WorkoutSnapshot, saved
   }])
 }
 
-async function interceptRestWrite(page: Page, outcome: 'abort' | 'close' | 'lose-response') {
-  await page.evaluate((outcome) => {
-    const put = IDBObjectStore.prototype.put
-    const marker = document.documentElement.dataset
-    IDBObjectStore.prototype.put = function (...args: Parameters<IDBObjectStore['put']>) {
-      const request = put.apply(this, args)
-      if (this.name !== 'timers') return request
-      IDBObjectStore.prototype.put = put
-      const tx = this.transaction
-      const key = (args[0] as TimerState).sessionId
+async function interceptRestWrite(page: Page, outcome: 'abort' | 'close' | 'lose-response', before: WorkoutSnapshot) {
+  const [session] = before.sessions
+  const [, , third, fourth] = session.planSnapshot.sets
+  const writes: Record<string, { key: string; fields: Record<string, unknown> }> = {
+    setLogs: {
+      key: third.id,
+      fields: { id: third.id, ordinal: 3, sessionId: session.id, actualReps: 2, attempted: true,
+        status: 'done', savedAt: thirdSaveAt },
+    },
+    sessions: {
+      key: session.id,
+      fields: { id: session.id, phase: 'rest', currentSetId: fourth.id, revision: session.revision + 1 },
+    },
+    timers: {
+      key: session.id,
+      fields: { sessionId: session.id, restStartedAt: thirdSaveAt,
+        restEndsAt: thirdSaveAt + session.planSnapshot.restSeconds * 1000, extensionSeconds: 0 },
+    },
+  }
 
-      // A pending native request keeps its transaction alive across browser tasks.
-      function keepActive(store: IDBObjectStore, waiting: () => boolean) {
-        store.get(key).onsuccess = () => {
-          if (waiting()) keepActive(store, waiting)
-        }
+  await page.evaluate(({ outcome, writes, sessionId }) => {
+    const { add, put } = IDBObjectStore.prototype
+    const marker = document.documentElement.dataset
+    const applied = new Map<string, IDBTransaction>()
+
+    function restoreWriteMethods() {
+      IDBObjectStore.prototype.add = add
+      IDBObjectStore.prototype.put = put
+    }
+
+    // A pending native request keeps its transaction alive across browser tasks.
+    function keepActive(store: IDBObjectStore, waiting: () => boolean) {
+      store.get(sessionId).onsuccess = () => {
+        if (waiting()) keepActive(store, waiting)
+      }
+    }
+
+    function observe(store: IDBObjectStore, request: IDBRequest<IDBValidKey>, value: Record<string, unknown>) {
+      const expected = writes[store.name]
+      const tx = request.transaction
+      if (!expected || !tx || tx.mode !== 'readwrite' || tx.db.name !== 'gymbro' ||
+          !Object.entries(expected.fields).every(([field, expectedValue]) => value[field] === expectedValue)) return
+
+      if (outcome === 'lose-response') {
+        if (store.name !== 'timers') return
+        restoreWriteMethods()
+        marker.setSaveSession = sessionId
+        tx.addEventListener('complete', () => { marker.setSave = 'committed' }, { once: true })
+        return
       }
 
-      if (outcome === 'abort') {
-        request.addEventListener('success', () => {
+      request.addEventListener('success', () => {
+        if (request.result !== expected.key) return
+        applied.set(store.name, tx)
+        if (applied.size !== Object.keys(writes).length) return
+
+        restoreWriteMethods()
+        if ([...applied.values()].some((writeTx) => writeTx !== tx)) {
+          marker.atomicSetSave = 'split'
+          return
+        }
+        marker.atomicSetSave = 'succeeded'
+
+        if (outcome === 'abort') {
+          tx.addEventListener('abort', () => { marker.setSave = 'aborted' }, { once: true })
           marker.setSave = 'pending'
-          keepActive(this, () => {
+          keepActive(tx.objectStore('timers'), () => {
             if (marker.setSave !== 'abort') return true
             tx.abort()
             return false
           })
-        }, { once: true })
-      } else if (outcome === 'close') {
-        // Queue a lock behind the save so the app's snapshot read waits until the page closes.
-        const barrier = tx.db.transaction('timers', 'readwrite')
-        keepActive(barrier.objectStore('timers'), () => true)
-        tx.addEventListener('complete', () => { marker.setSave = 'committed' }, { once: true })
-      } else {
-        marker.setSaveSession = key
-        tx.addEventListener('complete', () => { marker.setSave = 'committed' }, { once: true })
-      }
+        } else {
+          // Queue a lock behind the save so the app's snapshot read waits until the page closes.
+          const barrier = tx.db.transaction('timers', 'readwrite')
+          keepActive(barrier.objectStore('timers'), () => true)
+          tx.addEventListener('complete', () => { marker.setSave = 'committed' }, { once: true })
+        }
+      }, { once: true })
+    }
+
+    IDBObjectStore.prototype.add = function (...args: Parameters<IDBObjectStore['add']>) {
+      const request = add.apply(this, args)
+      observe(this, request, args[0])
       return request
     }
-  }, outcome)
+    IDBObjectStore.prototype.put = function (...args: Parameters<IDBObjectStore['put']>) {
+      const request = put.apply(this, args)
+      observe(this, request, args[0])
+      return request
+    }
+  }, { outcome, writes, sessionId: session.id })
 }
 
 async function installLostSnapshotResponse(page: Page) {
@@ -145,6 +197,7 @@ async function expectNoRest(page: Page) {
 }
 
 async function expectPendingForm(page: Page, marker: 'pending' | 'committed') {
+  await expect(page.locator('html')).toHaveAttribute('data-atomic-set-save', 'succeeded')
   await expect(page.locator('html')).toHaveAttribute('data-set-save', marker)
   // Give React a rendering opportunity while the native transaction boundary is held.
   await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))))
@@ -156,11 +209,12 @@ async function expectPendingForm(page: Page, marker: 'pending' | 'committed') {
 
 test('rolls back the third set, restores the input phase, and saves once on retry', async ({ page, context }) => {
   const before = await openThirdSet(page)
-  await interceptRestWrite(page, 'abort')
+  await interceptRestWrite(page, 'abort', before)
   await input(page).fill('2')
   await confirm(page).click()
   await expectPendingForm(page, 'pending')
   await page.evaluate(() => { document.documentElement.dataset.setSave = 'abort' })
+  await expect(page.locator('html')).toHaveAttribute('data-set-save', 'aborted')
 
   await expect(page.getByRole('alert')).toContainText('Не удалось сохранить.')
   await expectNoRest(page)
@@ -183,7 +237,7 @@ test('rolls back the third set, restores the input phase, and saves once on retr
 
 test('reopens the committed third set after closing before the rest screen renders', async ({ page, context }) => {
   const before = await openThirdSet(page)
-  await interceptRestWrite(page, 'close')
+  await interceptRestWrite(page, 'close', before)
   await input(page).fill('2')
   await confirm(page).click()
   await expectPendingForm(page, 'committed')
@@ -215,7 +269,7 @@ test('reopens the committed third set after closing before the rest screen rende
 test('recovers the original save after a lost response and rejects different repetitions', async ({ page }) => {
   await installLostSnapshotResponse(page)
   const before = await openThirdSet(page)
-  await interceptRestWrite(page, 'lose-response')
+  await interceptRestWrite(page, 'lose-response', before)
   await input(page).fill('2')
   await confirm(page).click()
   const alert = page.getByRole('alert')
