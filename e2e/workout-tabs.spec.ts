@@ -278,3 +278,55 @@ test('races a stale set submit against its new owner without replacing the old r
   await expect(button(reader, 'Пауза')).toBeEnabled()
   expect(await readWorkout(reader)).toEqual(saved)
 })
+
+for (const firstReload of ['former owner', 'current owner']) {
+  test(`restores only the current writer when the ${firstReload} reloads first`, async ({ page, context }) => {
+    await setup(page)
+    await firstSet(page)
+    const owner = await newToday(context)
+    await expect(takeOver(owner)).toBeDisabled()
+    // Preserve both documents' reload tokens after transferring the session.
+    await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    await takeOver(owner).click({ timeout: recoveryTimeout })
+    await expect(input(owner)).toBeEnabled()
+    const before = await readWorkout(owner)
+    await owner.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    const writerHeld = () => page.evaluate(async () =>
+      (await navigator.locks.query()).held?.some(({ name }) => name?.startsWith('gymbro:workout-writer:')))
+    await expect.poll(writerHeld).toBe(false)
+
+    const [first, second] = firstReload === 'former owner' ? [page, owner] : [owner, page]
+    // Pause inside the real lock, before the repository can validate or rotate the token.
+    await first.addInitScript(() => {
+      const request = navigator.locks.request.bind(navigator.locks)
+      const resume = new Promise<void>((resolve) =>
+        window.addEventListener('continue-restore', () => resolve(), { once: true }))
+      navigator.locks.request = new Proxy(request, {
+        apply(target, receiver, args) {
+          if (args[0].startsWith('gymbro:workout-writer:')) {
+            const callback = args.at(-1)
+            args[args.length - 1] = async (lock: Lock | null) => {
+              if (lock) await resume
+              return callback(lock)
+            }
+          }
+          return Reflect.apply(target, receiver, args)
+        },
+      })
+    })
+    await first.reload()
+    // A superseded token may be rejected before requesting the lock.
+    await expect.poll(async () => await writerHeld() || await takeOver(first).isVisible()).toBe(true)
+    await second.reload()
+    await expect(input(second)).toBeVisible()
+    await first.evaluate(() => window.dispatchEvent(new Event('continue-restore')))
+    await expect(input(owner)).toBeEnabled()
+    await expect(input(page)).toBeDisabled()
+    await expect(takeOver(page)).toBeDisabled()
+    expect(await readWorkout(owner)).toEqual(before)
+    await input(owner).fill('1')
+    await confirm(owner).click()
+    await expect(page.getByRole('timer')).toHaveText('2:00')
+    expect((await readWorkout(page)).sets).toMatchObject([{ ordinal: 1, actualReps: 1 }])
+  })
+}
