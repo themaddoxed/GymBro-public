@@ -11,7 +11,10 @@ import {
 import { isPull, recoveryDeadline, type Decision } from '../workout/progression'
 import { recommendToday, type PlanChange, type Program } from '../workout/recommendation'
 
-export const workoutDatabaseVersion = 3
+import { attachSlot, editSchedule, finishSlot, materialize, type ScheduleEdit } from './scheduleStore'
+import type { ScheduleRevision, ScheduleSlot } from '../workout/schedule'
+
+export const workoutDatabaseVersion = 4
 
 export type Profile = {
   id: string
@@ -135,7 +138,9 @@ export type SetConfirmation = {
 type StoredSession = Session & { openProfileId?: string }
 type WorkoutOwner = { profileId: string; token: string }
 
-class WorkoutDatabase extends Dexie {
+export class WorkoutDatabase extends Dexie {
+  scheduleRevisions!: EntityTable<ScheduleRevision, 'id'>
+  scheduleSlots!: EntityTable<ScheduleSlot, 'id'>
   profiles!: EntityTable<Profile, 'id'>
   calibrations!: EntityTable<Calibration, 'id'>
   readinessChecks!: EntityTable<ReadinessCheck, 'id'>
@@ -158,7 +163,11 @@ class WorkoutDatabase extends Dexie {
       feedback: 'sessionId',
     })
     this.version(2).stores({ workoutOwners: 'profileId' })
-    this.version(workoutDatabaseVersion).stores({ recommendations: 'id, profileId' })
+    this.version(3).stores({ recommendations: 'id, profileId' })
+    this.version(workoutDatabaseVersion).stores({
+      scheduleRevisions: 'id, scheduleId, &[scheduleId+revision]',
+      scheduleSlots: 'id, scheduleId, &linkedSessionId',
+    })
   }
 }
 
@@ -330,9 +339,41 @@ export class WorkoutRepository {
     return this.db.calibrations.get(id)
   }
 
+  private get calendarTables() {
+    const { profiles, scheduleRevisions, scheduleSlots, sessions } = this.db
+    return [profiles, scheduleRevisions, scheduleSlots, sessions, this.db.setLogs]
+  }
+
+  async refreshSchedule(profileId: string, now: number) {
+    await this.db.transaction('rw', this.calendarTables, async () => {
+      const profile = await this.db.profiles.get(profileId)
+      if (profile) await materialize(this.db, profile, now, await this.readDeadline(profileId))
+    })
+  }
+
+  observeSchedule(profileId: string) {
+    const { profiles, scheduleRevisions, scheduleSlots } = this.db
+    return liveQuery(() => this.db.transaction('r', this.calendarTables, async () => ({
+      eligibleAfter: await this.readDeadline(profileId),
+      profile: await profiles.get(profileId),
+      current: (await scheduleRevisions.where('scheduleId').equals(profileId).sortBy('revision')).at(-1),
+      slots: await scheduleSlots.where('scheduleId').equals(profileId).toArray(),
+    })))
+  }
+
+  async updateSchedule(profileId: string, expectedId: string | null, edit: ScheduleEdit, now: number) {
+    await this.db.transaction('rw', this.calendarTables, async () => {
+      const profile = await this.db.profiles.get(profileId)
+      if (!profile || await this.findOpenSession(profileId)) {
+        throw new WorkoutConflictError('Сначала завершите тренировку')
+      }
+      await editSchedule(this.db, profile, expectedId, edit, now, await this.readDeadline(profileId))
+    })
+  }
+
   async saveProfile(profile: Profile, initialCalibration?: Calibration): Promise<void> {
     const { profiles, calibrations } = this.db
-    await this.db.transaction('rw', profiles, calibrations, async () => {
+    await this.db.transaction('rw', [...this.calendarTables, calibrations], async () => {
       const current = await profiles.toCollection().first()
       if (current && current.id !== profile.id) {
         throw new WorkoutConflictError('Локальный профиль уже существует')
@@ -348,7 +389,13 @@ export class WorkoutRepository {
       if (!await calibrations.get(profile.currentCalibrationId)) {
         throw new WorkoutConflictError('Калибровка профиля не найдена')
       }
+      if (current && (profile.timezone !== current.timezone ||
+          profile.preferences.currentSchedule !== current.preferences.currentSchedule ||
+          profile.preferences.initialSchedule !== current.preferences.initialSchedule)) {
+        throw new WorkoutConflictError('Сохраните изменения через расписание')
+      }
       await profiles.put(profile)
+      if (initialCalibration) await materialize(this.db, profile, initialCalibration.recordedAt, null)
     })
   }
 
@@ -359,18 +406,28 @@ export class WorkoutRepository {
     return summarizeReadiness(checks)
   }
 
-  private async readProgram(profileId: string): Promise<Program> {
-    const { sessions, setLogs, feedback, recommendations } = this.db
+  private async readWorkouts(profileId: string) {
+    const { sessions, setLogs } = this.db
     const closed = await sessions.where('profileId').equals(profileId)
       .filter(session => session.phase === 'summary').toArray()
-    const reports = await feedback.bulkGet(closed.map(session => session.id))
     const logs = new Map<string, SetLog[]>()
     for (const log of await setLogs.toArray()) {
       if (!logs.has(log.sessionId)) logs.set(log.sessionId, [])
       logs.get(log.sessionId)!.push(log)
     }
+    return closed.map(session => ({ session, sets: logs.get(session.id) ?? [] }))
+  }
+
+  private async readDeadline(profileId: string) {
+    return recoveryDeadline(await this.readWorkouts(profileId))
+  }
+
+  private async readProgram(profileId: string): Promise<Program> {
+    const { feedback, recommendations } = this.db
+    const workouts = await this.readWorkouts(profileId)
+    const reports = await feedback.bulkGet(workouts.map(({ session }) => session.id))
     return {
-      history: closed.map((session, i) => ({ session, sets: logs.get(session.id) ?? [], feedback: reports[i] })),
+      history: workouts.map((workout, i) => ({ ...workout, feedback: reports[i] })),
       changes: await recommendations.where('profileId').equals(profileId).toArray(),
     }
   }
@@ -547,7 +604,7 @@ export class WorkoutRepository {
 
   private insertSession(input: SessionStart, readiness: ReadinessCheck | undefined, token: string, claiming: boolean, expectedCount?: number) {
     const { profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners, feedback, recommendations } = this.db
-    return this.db.transaction('rw', [profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners, feedback, recommendations], async () => {
+    return this.db.transaction('rw', [...this.calendarTables, calibrations, readinessChecks, workoutOwners, feedback, recommendations], async () => {
       if (claiming) {
         if (await this.findOpenSession(input.profileId)) throw new WorkoutOwnershipError()
         await workoutOwners.put({ profileId: input.profileId, token })
@@ -577,9 +634,9 @@ export class WorkoutRepository {
       const state = await this.readReadiness(input.profileId)
       requireAvailableLoad(state, input.mode, sets)
       requireCurrentAnswer(state, expectedCount)
+      const program = await this.readProgram(profile.id)
+      const deadline = recoveryDeadline(program.history)
       if (sets.some(set => isPull(set.exerciseId))) {
-        const program = await this.readProgram(profile.id)
-        const deadline = recoveryDeadline(program.history)
         if (deadline !== null && input.startedAt < deadline) {
           throw new WorkoutConflictError('После последней попытки тяги нужно выдержать 48 часов')
         }
@@ -623,6 +680,7 @@ export class WorkoutRepository {
         mainRestOverridden: false,
         extraMainWork: false,
       }
+      await attachSlot(this.db, profile, session, deadline)
       await sessions.add(session)
       return toSession(session)
     })
@@ -824,15 +882,15 @@ export class WorkoutRepository {
     const token = await this.resolveWriteToken(input.sessionId, writeToken)
     const { sessions, setLogs, timers, feedback, workoutOwners } = this.db
     let finalized = false
-    const result = await this.db.transaction('rw', [sessions, setLogs, timers, feedback, workoutOwners], async () => {
+    const result = await this.db.transaction('rw', [sessions, setLogs, timers, feedback, workoutOwners, this.db.scheduleSlots], async () => {
       const session = requireSession(await sessions.get(input.sessionId))
       if (session.status !== 'active' && session.status !== 'paused') return toSession(session)
       await this.requireWriteAccess(session.profileId, token)
       requireRevision(session, input.expectedRevision)
       // A caller cannot turn a missed target into a completed workout or discard a zero attempt.
+      const sets = await setLogs.where('sessionId').equals(session.id).toArray()
       let status = input.status
       if (session.mode === 'standard' || session.mode === 'quick') {
-        const sets = await setLogs.where('sessionId').equals(session.id).toArray()
         status = getResult({ session, sets }).status
       }
       if (!status) throw new WorkoutConflictError('Не указан результат тренировки')
@@ -857,6 +915,9 @@ export class WorkoutRepository {
           earlyFinishReason: submitted.earlyFinishReason ?? previous.earlyFinishReason,
         }, submitted.painExerciseIds) : submitted)
       }
+      const attempted = sets.some(set => set.status === 'done' && set.attempted)
+      await finishSlot(this.db, updated, attempted,
+        updated.slotId && !attempted ? await this.readDeadline(updated.profileId) : null)
       await timers.delete(session.id)
       await sessions.put(updated)
       await workoutOwners.delete(session.profileId)

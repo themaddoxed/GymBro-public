@@ -7,12 +7,14 @@ import { PainRestrictions, PainSelection } from './ReadinessControls'
 import { controlTestRestrictionMessage, isRestrictedExercise, summarizeReadiness, type ReadinessState } from './readiness'
 import { resolveWarmup } from '../catalog'
 import {
-  buildInitialSnapshot, checkSchedule, createInitialProfile, equipmentOptions, exerciseInstructions, exerciseName,
-  getProfilePlan, nextTrainingSlot, optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate,
+  buildInitialSnapshot, createInitialProfile, equipmentOptions, exerciseInstructions, exerciseName,
+  getProfilePlan, optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate,
   type ScheduleSlot, type WorkoutTemplate,
 } from './stageA'
 import { recommendToday, type Program } from './recommendation'
-import { recoveryDeadline } from './progression'
+import {
+  ScheduleFields, TrainingCalendar, hasScheduleConflict, scheduleSelectStyle, scheduleWarning, suggestedSchedule,
+} from './Calendar'
 import { getResult } from './result'
 import { type Workout, WorkoutResult } from './WorkoutResult'
 import { isTouchClick, RestStep, SetStep, useRestClock, type SkipTouch } from './WorkoutSteps'
@@ -579,18 +581,14 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     }
     if (!recommendation || !program) return <p role="status">Проверяем историю тренировок…</p>
     const { current: plan, decision } = recommendation
-    const slot = nextTrainingSlot(profile, now, recoveryDeadline(program.history))
     const format = (at: number) => new Date(Math.ceil(at / 60_000) * 60_000).toLocaleString('ru-RU', {
       timeZone: profile.timezone, dateStyle: 'short', timeStyle: 'short',
     })
-    const schedule = slot && <p>Ближайшее занятие по расписанию — {format(slot.plannedAt)} ({profile.timezone}).
-      {slot.suggestedAt > slot.plannedAt && ` С учётом отдыха начните не раньше ${format(slot.suggestedAt)}.`}</p>
     if (decision.action === 'rest' && decision.eligibleAfter) return (
       <>
         <h2>Подтягивания</h2>
         <strong>Время для восстановления</strong>
         <p>{decision.reason} Можно начать с {format(Date.parse(decision.eligibleAfter))} ({profile.timezone}).</p>
-        {schedule}
         <p>Сегодня можно отдохнуть или прогуляться.</p>
       </>
     )
@@ -613,7 +611,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
             onClick={() => choosePlan(true, 'quick')}>Принять и начать короткую</button>
           <button type="button" className="secondary" disabled={busy}
             onClick={() => choosePlan(false, 'main')}>Оставить прежний план</button>
-          {schedule}
         </>
       )
     }
@@ -671,7 +668,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         {quick}
         <button type="button" className="secondary" onClick={() => askReadiness('quick')}>Короткая тренировка</button>
         <p>{decision.reason}</p>
-        {schedule}
         <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
@@ -699,6 +695,10 @@ function TodayFlow({ repository, ...initial }: TodayData) {
             onResolve={(eventId) => changePain((id) =>
               repository.resolvePainEvent(id, eventId, Date.now(), commandToken))} />
         </>
+      )}
+      {profile && !workout && (
+        <TrainingCalendar repository={repository} profile={profile} onProfile={setProfile} now={now}
+          showRestHint={!draft && supportsPullUps(profile) && recommendation?.decision.action === 'rest'} />
       )}
       {issue && <p role="alert">{issue.message}</p>}
       {issue?.conflict && workout && (
@@ -728,18 +728,6 @@ function OptionalBlock() {
   )
 }
 
-const suggestedSchedule: ScheduleSlot[] = [1, 3, 5].map((weekday) => ({ weekday, time: '19:00' }))
-const scheduleWarning = 'В ближайшем цикле расписания между занятиями меньше 48 часов. Можно сохранить расписание или изменить дни и время.'
-
-function hasScheduleConflict(schedule: readonly ScheduleSlot[], timezone: string) {
-  try {
-    return checkSchedule(schedule, timezone, Date.now())
-  } catch {
-    // Report unfinished or invalid slots when the user confirms the form.
-    return false
-  }
-}
-
 function ProfileSetup({ busy, onSave }: {
   busy: boolean
   onSave: (records: ReturnType<typeof createInitialProfile>) => void
@@ -751,7 +739,6 @@ function ProfileSetup({ busy, onSave }: {
   const [capabilities, setCapabilities] = useState<string[]>([equipmentOptions[0].capability])
   const [validationMessage, setValidationMessage] = useState('')
   const visibleSchedule = schedule.slice(0, scheduleCount)
-  const scheduleConflict = hasScheduleConflict(visibleSchedule, timezone)
 
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -777,10 +764,6 @@ function ProfileSetup({ busy, onSave }: {
     }
     setValidationMessage('')
     onSave(records)
-  }
-
-  function updateSlot(index: number, patch: Partial<ScheduleSlot>) {
-    setSchedule((previous) => previous.map((slot, position) => position === index ? { ...slot, ...patch } : slot))
   }
 
   return (
@@ -811,36 +794,14 @@ function ProfileSetup({ busy, onSave }: {
             </div>
           ))}
         </fieldset>
-        <fieldset className="workout-form" style={{ minInlineSize: 0 }}>
-          <legend>Расписание</legend>
-          <label htmlFor="profile-schedule-count">Занятий в неделю</label>
-          <select id="profile-schedule-count" value={scheduleCount} onChange={(event) => setScheduleCount(Number(event.target.value))}
-            style={scheduleSelectStyle}>
-            {[2, 3].map((count) => <option key={count} value={count}>{count}</option>)}
-          </select>
-          <p id="profile-time-format">Формат времени ЧЧ:ММ.</p>
-          {visibleSchedule.map(({ weekday, time }, index) => (
-            <div className="workout-form" key={index}>
-              <label htmlFor={`profile-day-${index}`}>День занятия {index + 1}</label>
-              <select id={`profile-day-${index}`} value={weekday} style={scheduleSelectStyle}
-                onChange={(event) => updateSlot(index, { weekday: Number(event.target.value) })}>
-                {weekdayOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
-              </select>
-              <label htmlFor={`profile-time-${index}`}>Время занятия {index + 1}</label>
-              <input id={`profile-time-${index}`} value={time} aria-describedby="profile-time-format" required
-                onChange={(event) => updateSlot(index, { time: event.target.value })} />
-            </div>
-          ))}
-          {scheduleConflict && <p role="status">{scheduleWarning}</p>}
-        </fieldset>
+        <ScheduleFields schedule={schedule} setSchedule={setSchedule} timezone={timezone}
+          scheduleCount={scheduleCount} setScheduleCount={setScheduleCount} />
         {validationMessage && <p role="alert">{validationMessage}</p>}
         <button type="submit" disabled={busy}>Сохранить профиль</button>
       </form>
     </>
   )
 }
-
-const scheduleSelectStyle = { font: 'inherit', minHeight: 44, minInlineSize: 0 }
 
 function SetupCheckbox({ checked, onChange, disabled, children }: {
   checked: boolean

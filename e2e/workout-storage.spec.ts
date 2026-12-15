@@ -336,3 +336,49 @@ test('a stale start cannot bypass recovery for any pull mode after a late save',
   expect(result.errors).toEqual(Array(4).fill('После последней попытки тяги нужно выдержать 48 часов'))
   expect(result.next).toBe('quick')
 })
+
+test('a second workout stays unscheduled even with two slots on the same day', async ({ page }) => {
+  await openHarness(page)
+  const result = await page.evaluate(async (path) => {
+    const api: typeof import('../src/storage/workoutRepository') = await import(path)
+    const repository = new api.WorkoutRepository('same-day')
+    const id = () => crypto.randomUUID()
+    const time = Date.parse('2026-12-07T14:00Z')
+    const calibration = {
+      id: id(), source: 'initial' as const, maxReps: 4, movementStandardId: 'sample-standard',
+      recordedAt: time, sourceSessionId: null,
+    }
+    const profile = {
+      id: id(), name: 'Test', timezone: 'Europe/Moscow', equipment: [], capabilities: [],
+      goalReps: 8, initialBaseline: 4, currentCalibrationId: calibration.id,
+      preferences: { initialSchedule: JSON.stringify([{ weekday: 1, time: '18:00' }, { weekday: 1, time: '19:00' }]) },
+    }
+    await repository.saveProfile(profile, calibration)
+    async function record(startedAt: number) {
+      const set = {
+        id: id(), ordinal: 1, exerciseId: 'sample-exercise', movementStandardId: 'sample-standard',
+        trackingUnit: 'reps' as const, targetReps: 2, targetSeconds: null, restAfter: false,
+      }
+      const session = await repository.startSession({
+        id: id(), profileId: profile.id, startedAt, localDate: '2026-12-07', timezoneAtStart: profile.timezone,
+        mode: 'manual', slotId: null, readinessCheckId: null,
+        planSnapshot: {
+          catalogVersion: 'test', algorithmVersion: 'test', prescriptionKey: null, calibration,
+          mainSets: [], restSeconds: 0, sets: [set],
+        },
+      })
+      await repository.recordSet({
+        sessionId: session.id, setId: set.id, expectedRevision: 0, actual: 2, formConfirmed: true,
+      }, startedAt)
+      const command = { sessionId: session.id, expectedRevision: 1, status: 'completed' as const, endedAt: startedAt }
+      await repository.finalizeSession(command)
+      return (await repository.finalizeSession(command)).slotId
+    }
+    const first = await record(time + 3600_000)
+    const second = await record(time + 7200_000)
+    repository.close()
+    return { first, second }
+  }, modulePath)
+  expect(result.first).toEqual(expect.any(String))
+  expect(result.second).toBeNull()
+})
