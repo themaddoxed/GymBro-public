@@ -51,7 +51,8 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
   }
   const through = horizon(now, current.timezone)
   if (!current.through || current.through < through) {
-    const filledDates = new Set(slots.filter(slot => slot.linkedSessionId).map(slotDate))
+    // A retained start (including one delayed by recovery) still occupies its date.
+    const filledDates = new Set(slots.filter(slot => slot.linkedSessionId || slot.status === 'planned').map(slotDate))
     for (const occurrence of occurrences(current, through)) {
       if (filledDates.has(occurrence.originalLocalDate)) continue
       const slot: ScheduleSlot = {

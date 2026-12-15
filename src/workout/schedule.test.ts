@@ -52,6 +52,17 @@ test('revision boundaries and the generation cursor exclude earlier dates, even 
   expect(() => localInstant('2027-02-29', '12:00', timezone)).toThrow(RangeError)
 })
 
+test('a retained occurrence is available through its local day, even for a late start', () => {
+  const wednesday = slots[1]
+  const revised = { ...schedule, id: 'next', revision: 2, effectiveFrom: wednesday.plannedAt + 300_000 }
+  const eligible = wednesday.plannedAt + 600_000
+  expect(availableSlot([wednesday], revised, revised.effectiveFrom, eligible))
+    .toEqual({ slot: wednesday, suggestedAt: eligible })
+  const late = { ...wednesday, status: 'missed' as const }
+  expect(availableSlot([late], revised, eligible + 1, null)?.slot).toEqual(late)
+  expect(availableSlot([late], revised, Date.parse('2026-12-09T21:00Z'), null)).toBeUndefined()
+})
+
 test('a same-day revision cannot offer the retired time or claim a second session', () => {
   const retired = { ...slots[0], scheduleRevisionId: 'old', status: 'missed' as const, id: 'old-slot' }
   const current = { ...slots[0], plannedAt: slots[0].plannedAt + 3600_000 }

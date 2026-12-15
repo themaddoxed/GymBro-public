@@ -76,9 +76,13 @@ export function availableSlot(
 ) {
   const earliest = workoutLocalDate(Math.max(now, eligibleAfter ?? now), revision.timezone)
   const taken = new Set(slots.filter(slot => slot.linkedSessionId).map(slotDate))
+  const today = workoutLocalDate(now, revision.timezone)
+  const replacedToday = slots.some(item => item.scheduleRevisionId === revision.id && slotDate(item) === today)
   const slot = slots.filter(item => {
-    if (item.scheduleRevisionId !== revision.id || (item.status !== 'planned' && item.status !== 'missed')) return false
+    if (item.status !== 'planned' && item.status !== 'missed') return false
     const date = slotDate(item)
+    // An edit after today's planned time leaves that occurrence in its original revision.
+    if (item.scheduleRevisionId !== revision.id && (date !== today || replacedToday)) return false
     return date >= earliest && !taken.has(date)
   }).sort((a, b) => a.plannedAt - b.plannedAt)[0]
   if (slot) return { slot, suggestedAt: slotStart(slot, eligibleAfter) }
