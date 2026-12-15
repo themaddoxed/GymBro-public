@@ -105,6 +105,40 @@ test('counts the first attempt once while active, paused and finished, excluding
   await count(1)
 })
 
+for (const linked of [true, false]) {
+  test(`an open ${linked ? 'scheduled' : 'unscheduled'} pull delays Wednesday through the recovery boundary`, async ({ page }) => {
+    await setup(page)
+    if (!linked) await page.getByLabel('День занятия 1').selectOption('2')
+    await save(page)
+    await begin(page)
+    const { slots: [first, wednesday], sessions: [session] } = await read(page)
+    expect(session.slotId).toBe(linked ? first.id : null)
+    await at(page, '2026-12-07T16:10Z')
+    await page.getByRole('spinbutton').fill('0')
+    await button(page, 'Подтвердить подход').click()
+    await expect(page.getByRole('timer')).toBeVisible()
+    await button(page, 'Пауза').click()
+    await expect(button(page, 'Продолжить тренировку')).toBeEnabled()
+
+    const progress = await page.context().newPage()
+    async function check(time: string, passed: number, missed = false) {
+      await at(progress, '2026-12-09T' + time + 'Z')
+      await progress.goto('/progress')
+      await expect(progress.getByText(`Начато по расписанию — ${linked ? 1 : 0} из ${passed}`)).toBeVisible()
+      await expect(progress.getByText(missed ? /09.12.*Пропущено/ : /09.12.*По плану/)).toBeVisible()
+      expect((await read(progress)).slots[1]).toEqual({ ...wednesday, status: missed ? 'missed' : 'planned' })
+    }
+    await check('16:05', 1)
+    await check('16:09:59.999', 1)
+    await check('16:10', 2)
+    await at(page, '2026-12-09T16:10Z')
+    await button(page, 'Продолжить тренировку').click()
+    await finish(page)
+    await check('16:10', 2)
+    await check('16:10:00.001', 2, true)
+  })
+}
+
 async function delayWednesday(page: Page) {
   await setup(page)
   await save(page)

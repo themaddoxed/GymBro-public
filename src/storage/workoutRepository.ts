@@ -122,14 +122,15 @@ export class WorkoutRepository {
   }
 
   observeSchedule(profileId: string) {
-    const { scheduleRevisions, scheduleSlots, setLogs } = this.db
+    const { scheduleRevisions, scheduleSlots } = this.db
     return liveQuery(() => this.db.transaction('r', this.calendarTables, async () => {
-      const open = await this.findOpenSession(profileId)
+      const workouts = await this.readWorkouts(profileId)
+      const open = workouts.find(({ session }) => session.openProfileId === profileId)
       return {
-        eligibleAfter: await this.readDeadline(profileId),
+        eligibleAfter: recoveryDeadline(workouts),
         current: (await scheduleRevisions.where('scheduleId').equals(profileId).sortBy('revision')).at(-1),
         slots: await scheduleSlots.where('scheduleId').equals(profileId).toArray(),
-        openSets: open?.slotId ? await setLogs.where('sessionId').equals(open.id).toArray() : [],
+        openSets: open?.session.slotId ? open.sets : [],
       }
     }))
   }
@@ -181,14 +182,14 @@ export class WorkoutRepository {
 
   private async readWorkouts(profileId: string) {
     const { sessions, setLogs } = this.db
-    const closed = await sessions.where('profileId').equals(profileId)
-      .filter(session => session.phase === 'summary').toArray()
+    // Recovery starts at the attempt, even in an unfinished, unscheduled workout.
+    const workouts = await sessions.where('profileId').equals(profileId).toArray()
     const logs = new Map<string, SetLog[]>()
     for (const log of await setLogs.toArray()) {
       if (!logs.has(log.sessionId)) logs.set(log.sessionId, [])
       logs.get(log.sessionId)!.push(log)
     }
-    return closed.map(session => ({ session, sets: logs.get(session.id) ?? [] }))
+    return workouts.map(session => ({ session, sets: logs.get(session.id) ?? [] }))
   }
 
   private async readDeadline(profileId: string) {
@@ -197,7 +198,7 @@ export class WorkoutRepository {
 
   private async readProgram(profileId: string) {
     const { feedback, recommendations } = this.db
-    const workouts = await this.readWorkouts(profileId)
+    const workouts = (await this.readWorkouts(profileId)).filter(({ session }) => session.phase === 'summary')
     const reports = await feedback.bulkGet(workouts.map(({ session }) => session.id))
     return {
       history: workouts.map((workout, i) => ({ ...workout, feedback: reports[i] })),
@@ -543,7 +544,7 @@ export class WorkoutRepository {
       }
 
       const program = await this.readProgram(profile.id)
-      await materialize(this.db, profile, now, recoveryDeadline(program.history))
+      await materialize(this.db, profile, now, await this.readDeadline(profile.id))
       if (previous?.mode === 'test' && previous.status === 'completed') {
         const next = recalibrate(profile, program.history, await calibrations.toArray())
         await calibrations.add(next)
