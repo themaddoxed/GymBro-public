@@ -201,6 +201,27 @@ test('a break takes priority over two hard sessions and distributes the floored 
   }
 })
 
+test.each(['accepted', 'dismissed'])('a %s return plan is not offered again for the same break', choice => {
+  const sets = [3, 3, 3, 3, 3]
+  const baseline = { ...calibration, maxReps: 6 }
+  const history = [workout(day, 'normal', sets, false, baseline)]
+  const resetAt = 15 * day
+  const offer = recommendNextPlan({ ...input(history, sets, baseline), resetAt: resetAt - 1 }, resetAt)
+  expect(offer).toMatchObject({ reasonCode: 'break', nextSets: [3, 3, 2, 2, 2] })
+  const current = choice === 'accepted' ? offer.nextSets! : sets
+  const value = { ...input(history, current, baseline), resetAt }
+  for (const now of [resetAt + 1, resetAt + 14 * day]) {
+    expect(recommendNextPlan(value, now)).toMatchObject({ action: 'keep', nextSets: current })
+  }
+})
+
+test('a fresh attempt starts recovery and can lead to another break', () => {
+  const value = { ...input([workout(day, 'normal'), workout(16 * day, 'normal')]), resetAt: 15 * day }
+  expect(recommendNextPlan(value, 18 * day - 1).action).toBe('rest')
+  expect(recommendNextPlan(value, 30 * day - 1).action).toBe('keep')
+  expect(recommendNextPlan(value, 30 * day).reasonCode).toBe('break')
+})
+
 test('goal and manual modes never issue working sets', () => {
   for (const maxReps of [0, 1, 10, 11]) {
     const value = { ...input([]), plan: null, calibration: { ...calibration, maxReps }, goalReps: 11 }

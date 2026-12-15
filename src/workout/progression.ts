@@ -112,7 +112,8 @@ export function recommendNextPlan(input: ProgressionInput, now: number): Decisio
   }
   const sets = [...plan.mainSets]
   const minimum = sets.every(n => n === 1)
-  if (last && now - last.at >= windowMs) {
+  // A decision before the break began cannot have handled this return.
+  if (last && now - last.at >= windowMs && resetAt < last.at + windowMs) {
     return minimum
       ? decision('keep', 'break_minimum', 'После перерыва повторите минимальный план.', sets, [last.session.id])
       : decision('decrease', 'break', 'После перерыва в 14 дней или дольше начните с меньшего объёма.',
