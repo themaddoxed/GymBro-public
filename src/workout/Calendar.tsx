@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Profile, SetLog, WorkoutRepository } from '../storage/workoutRepository'
 import type { ScheduleEdit } from '../storage/scheduleStore'
-import { availableSlot, slotDate, slotStart, weekSummary, type ScheduleRevision, type ScheduleSlot as Occurrence } from './schedule'
+import { availableSlot, hasSlotAttempt, slotDate, slotStart, weekSummary, type ScheduleRevision, type ScheduleSlot as Occurrence } from './schedule'
 import { checkSchedule, readInitialSchedule, weekdayOptions, workoutLocalDate, type ScheduleSlot } from './stageA'
 
 export const suggestedSchedule: ScheduleSlot[] = [1, 3, 5].map((weekday) => ({ weekday, time: '19:00' }))
@@ -83,8 +83,8 @@ function useCalendar(repository: WorkoutRepository, profileId: string, now: numb
   }, [repository, profileId])
 
   const date = calendar && workoutLocalDate(now, calendar.current.timezone)
-  const expired = calendar?.slots.some(slot => !slot.linkedSessionId && slot.status === 'planned' &&
-    slotStart(slot, calendar.eligibleAfter) < now)
+  const expired = calendar?.slots.some(slot => slot.status === 'planned' &&
+    slotStart(slot, calendar.eligibleAfter) < now && !hasSlotAttempt(slot, calendar.openSets))
   useEffect(() => {
     void repository.refreshSchedule(profileId, Date.now()).catch(() => setFailed(true))
   }, [repository, profileId, date, expired])

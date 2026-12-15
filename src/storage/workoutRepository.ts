@@ -667,8 +667,8 @@ export class WorkoutRepository {
 
   async recordSet(command: SetConfirmation, savedAt: number, writeToken?: string | null): Promise<SetLog> {
     const token = await this.resolveWriteToken(command.sessionId, writeToken)
-    const { sessions, setLogs, timers, workoutOwners, readinessChecks, feedback } = this.db
-    return this.db.transaction('rw', [sessions, setLogs, timers, workoutOwners, readinessChecks, feedback], async () => {
+    const { sessions, setLogs, timers, workoutOwners, readinessChecks, feedback, scheduleSlots } = this.db
+    return this.db.transaction('rw', [sessions, setLogs, timers, workoutOwners, readinessChecks, feedback, scheduleSlots], async () => {
       const previous = await setLogs.get(command.setId)
       if (previous && previous.status !== 'pending') {
         const previousActual = previous.actualReps ?? previous.actualSeconds
@@ -718,6 +718,12 @@ export class WorkoutRepository {
       }
       if (previous) await setLogs.put(log)
       else await setLogs.add(log)
+      if (log.attempted && session.slotId) {
+        const slot = await scheduleSlots.get(session.slotId)
+        if (slot?.linkedSessionId === session.id && slot.status === 'missed') {
+          await scheduleSlots.update(slot.id, { status: 'planned' })
+        }
+      }
       await sessions.put({
         ...session,
         currentSetId: next?.id ?? null,

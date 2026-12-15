@@ -1,7 +1,7 @@
 import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
 import { checkSchedule, readInitialSchedule, workoutLocalDate, type ScheduleSlot as WeeklyTime } from '../workout/stageA'
 import {
-  availableSlot, horizon, localInstant, occurrences, slotDate, slotStart, type ScheduleRevision, type ScheduleSlot,
+  availableSlot, hasSlotAttempt, horizon, localInstant, occurrences, slotDate, slotStart, type ScheduleRevision, type ScheduleSlot,
 } from '../workout/schedule'
 
 export type ScheduleEdit =
@@ -38,15 +38,21 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
   const slots = await db.scheduleSlots.where('scheduleId').equals(profile.id).toArray()
   const changed: ScheduleSlot[] = []
   const linked = slots.flatMap(slot => slot.linkedSessionId ? [slot.linkedSessionId] : [])
-  const existing = new Set((await db.sessions.bulkGet(linked)).map(session => session?.id))
+  const existing = new Map((await db.sessions.bulkGet(linked)).map(session => [session?.id, session]))
   for (const slot of slots) {
     if (slot.status === 'cancelled') continue
-    if (slot.linkedSessionId) {
-      // A removed session releases its original slot, never a replacement.
-      if (existing.has(slot.linkedSessionId)) continue
-      slot.linkedSessionId = null
-    } else if (slot.status === expired(slot, now, eligibleAfter)) continue
-    slot.status = expired(slot, now, eligibleAfter)
+    const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
+    if (session && !session.openProfileId) continue
+    let status: ScheduleSlot['status'] = expired(slot, now, eligibleAfter)
+    if (session) {
+      // An empty start can expire without losing the link needed to resume it.
+      const sets = await db.setLogs.where('sessionId').equals(session.id).toArray()
+      if (hasSlotAttempt(slot, sets)) status = 'planned'
+    }
+    const linkedSessionId = session ? session.id : null
+    if (slot.status === status && slot.linkedSessionId === linkedSessionId) continue
+    slot.linkedSessionId = linkedSessionId
+    slot.status = status
     changed.push(slot)
   }
   const through = horizon(now, current.timezone)
@@ -138,7 +144,7 @@ export async function attachSlot(db: WorkoutDatabase, profile: Profile, session:
     availableSlot(sameDay, state.current, session.startedAt, null)?.slot
   if (session.slotId !== null && session.slotId !== candidate?.id) throw new RangeError('Занятие уже изменилось')
   session.slotId = candidate?.id ?? null
-  if (candidate) await db.scheduleSlots.put({ ...candidate, linkedSessionId: session.id, status: 'planned' })
+  if (candidate) await db.scheduleSlots.put({ ...candidate, linkedSessionId: session.id })
 }
 
 export async function finishSlot(db: WorkoutDatabase, session: Session, attempted: boolean, eligibleAfter: number | null) {

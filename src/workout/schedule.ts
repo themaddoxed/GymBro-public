@@ -89,6 +89,10 @@ export function availableSlot(
   if (slot) return { slot, suggestedAt: slotStart(slot, eligibleAfter) }
 }
 
+export function hasSlotAttempt(slot: ScheduleSlot, sets: readonly Pick<SetLog, 'sessionId' | 'status' | 'attempted'>[]) {
+  return sets.some(set => set.sessionId === slot.linkedSessionId && set.status === 'done' && set.attempted)
+}
+
 export function weekSummary(
   slots: ScheduleSlot[], today: string, now: number, offset: number, eligibleAfter: number | null = null,
   openSets: readonly Pick<SetLog, 'sessionId' | 'status' | 'attempted'>[] = [],
@@ -104,7 +108,7 @@ export function weekSummary(
   const passed = week.filter(slot => slotStart(slot, eligibleAfter) <= now)
   const started = passed.filter(slot => slot.linkedSessionId && (
     slot.status === 'completed' || slot.status === 'partial' ||
-    openSets.some(set => set.sessionId === slot.linkedSessionId && set.status === 'done' && set.attempted)
+    hasSlotAttempt(slot, openSets)
   ))
   return { from, week, hasLaterMove, passed: passed.length, started: started.length }
 }
