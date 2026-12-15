@@ -712,6 +712,11 @@ async function retainMonday(page: Page, timezone: string, tuesday = false) {
 
 async function releaseMonday(page: Page, timezone: string, tuesday = false) {
   const { original, url } = await retainMonday(page, timezone, tuesday)
+  await removeResult(page, url)
+  return original
+}
+
+async function removeResult(page: Page, url: string) {
   await page.goto(url)
   await button(page, 'Удалить тренировку').click()
   await button(page, 'Подтвердить удаление').click()
@@ -719,7 +724,6 @@ async function releaseMonday(page: Page, timezone: string, tuesday = false) {
   await page.goto('/')
   await page.reload()
   await expect(button(page, 'Изменить расписание')).toBeVisible()
-  return original
 }
 
 async function startReleased(page: Page, original: ScheduleSlot, timezone: string, start: string, date: string) {
@@ -835,3 +839,48 @@ for (const [timezone, time, start] of [
     await startReleased(page, original, timezone, start, '2026-12-08')
   })
 }
+
+for (const [timezone, release, start, date] of [
+  ['Europe/Moscow', '2026-12-07T16:01Z', '2026-12-07T16:02Z', '2026-12-07'],
+  ['Asia/Tokyo', '2026-12-07T16:00Z', '2026-12-07T16:02Z', '2026-12-08'],
+  ['Asia/Tokyo', '2026-12-07T16:00:00.001Z', '2026-12-07T16:02Z', '2026-12-08'],
+  ['Asia/Tokyo', '2026-12-07T16:01Z', '2026-12-07T16:02Z', '2026-12-08'],
+  ['Asia/Tokyo', '2026-12-08T14:59Z', '2026-12-08T14:59:59.999Z', '2026-12-08'],
+]) {
+  test(`late release at ${release} keeps the original slot in ${timezone}`, async ({ page }) => {
+    const { original, url } = await retainMonday(page, timezone)
+    await at(page, release)
+    await removeResult(page, url)
+    await startReleased(page, original, timezone, start, date)
+  })
+}
+
+test('late release still uses the calendar in effect at the scheduled instant after another edit', async ({ page }) => {
+  const { original, url } = await retainMonday(page, 'Asia/Tokyo')
+  const before = await read(page)
+  await at(page, '2026-12-07T16:01Z')
+  await button(page, 'Изменить расписание').click()
+  await page.getByLabel('День занятия 2').selectOption('2')
+  await button(page, 'Сохранить расписание').click()
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  const after = await read(page)
+  expect(after.sessions).toEqual(before.sessions)
+  expect(after.slots.find(slot => slot.id === original.id)).toEqual(before.slots[0])
+  await removeResult(page, url)
+  const { slots } = await read(page)
+  expect.soft(slots.filter(slot => slot.status !== 'cancelled' && slot.plannedAt < Date.parse('2026-12-08T15:00Z')))
+    .toMatchObject([{ id: original.id, plannedAt: original.plannedAt, timezone: 'Asia/Tokyo' }])
+  await startReleased(page, original, 'Asia/Tokyo', '2026-12-07T16:02Z', '2026-12-08')
+})
+
+test('late release does not carry the slot across local midnight', async ({ page }) => {
+  const { original, url } = await retainMonday(page, 'Asia/Tokyo')
+  await at(page, '2026-12-07T16:01Z')
+  await removeResult(page, url)
+  await at(page, '2026-12-08T15:00Z')
+  await page.reload()
+  await begin(page)
+  const { slots, sessions } = await read(page)
+  expect(sessions[0].slotId).not.toBe(original.id)
+  expect(slots.find(slot => slot.id === original.id)).toMatchObject({ status: 'missed', linkedSessionId: null })
+})

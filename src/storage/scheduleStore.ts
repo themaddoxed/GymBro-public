@@ -24,13 +24,25 @@ function expired(slot: ScheduleSlot, now: number, eligibleAfter: number | null) 
   return slotStart(slot, eligibleAfter) < now ? 'missed' : 'planned'
 }
 
-// A linked result retains its recorded day. If released, a future occurrence
-// will also need its day in the current calendar. Reserve both until then.
-function reservedDates(slot: ScheduleSlot, current: ScheduleRevision) {
-  const dates = [slotDate(slot)]
-  if (slot.timezone !== current.timezone && slot.plannedAt > current.effectiveFrom) {
-    dates.push(workoutLocalDate(slot.plannedAt, current.timezone))
+// Only revisions made while the occurrence was still in the future apply.
+// A later edit must not erase the calendar that allowed a same-day late start.
+function releaseRevision(slot: ScheduleSlot, versions: ScheduleRevision[], now: number) {
+  for (let i = versions.length - 1; i >= 0; i--) {
+    const version = versions[i]
+    if (version.id === slot.scheduleRevisionId) break
+    if (version.effectiveFrom >= slot.plannedAt) continue
+    if (slot.plannedAt >= now ||
+      workoutLocalDate(slot.plannedAt, version.timezone) === workoutLocalDate(now, version.timezone)) return version
+    break
   }
+}
+
+// A linked result retains its recorded day. Reserve the day it would
+// occupy if released as well, so another edit cannot create a duplicate.
+function reservedDates(slot: ScheduleSlot, versions: ScheduleRevision[], now: number) {
+  const dates = [slotDate(slot)]
+  const target = releaseRevision(slot, versions, now)
+  if (target && slot.timezone !== target.timezone) dates.push(workoutLocalDate(slot.plannedAt, target.timezone))
   return dates
 }
 
@@ -53,14 +65,11 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
     if (slot.status === 'cancelled') continue
     const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
     if (session && !session.openProfileId) continue
-    // A future occurrence retained by an earlier result is free again.
-    // Keep its instant and identity, but display and match it in the new calendar.
-    const released = !session && slot.scheduleRevisionId !== current.id &&
-      slot.plannedAt > current.effectiveFrom && slot.plannedAt >= now
+    const released = !session && releaseRevision(slot, versions, now)
     if (released) {
-      if (slot.timezone !== current.timezone) slot.movedFromTimezone ??= slot.timezone
-      slot.timezone = current.timezone
-      slot.scheduleRevisionId = current.id
+      if (slot.timezone !== released.timezone) slot.movedFromTimezone ??= slot.timezone
+      slot.timezone = released.timezone
+      slot.scheduleRevisionId = released.id
     }
     let status: ScheduleSlot['status'] = expired(slot, now, eligibleAfter)
     if (session) {
@@ -78,7 +87,7 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
   if (!current.through || current.through < through) {
     // A retained start (including one delayed by recovery) still occupies its date.
     const filledDates = new Set(slots.filter(slot => slot.linkedSessionId || slot.status === 'planned')
-      .flatMap(slot => reservedDates(slot, current)))
+      .flatMap(slot => reservedDates(slot, versions, now)))
     for (const occurrence of occurrences(current, through)) {
       if (filledDates.has(occurrence.originalLocalDate)) continue
       const slot: ScheduleSlot = {
@@ -93,7 +102,7 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
     await db.scheduleRevisions.put({ ...current, through })
   }
   if (changed.length) await db.scheduleSlots.bulkPut(changed)
-  return { current, slots }
+  return { current, slots, versions }
 }
 
 export async function editSchedule(
@@ -135,7 +144,7 @@ export async function editSchedule(
   const alreadyTrained = await db.sessions.where('profileId').equals(profile.id)
     .filter(session => session.localDate === edit.date && session.status !== 'abandoned').first()
   const occupied = slots.some(item => item.id !== slot.id && item.status !== 'cancelled' &&
-    reservedDates(item, current).includes(edit.date))
+    reservedDates(item, state.versions, now).includes(edit.date))
   // Beyond the materialized window a regular weekday is already reserved.
   const weekday = new Date(edit.date).getUTCDay() || 7
   if (alreadyTrained || occupied || (edit.date > horizon(now, current.timezone) && current.weekdays.includes(weekday))) {
