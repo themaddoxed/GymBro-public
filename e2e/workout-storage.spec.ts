@@ -87,7 +87,7 @@ test('commits profile, workout and zero-rep attempt and reopens a consistent sna
     await repository.open()
     const result = { profile: await repository.getProfile(), workout: await repository.readSession(sessionId) }
     const finalized = await repository.finalizeSession({
-      sessionId, expectedRevision: result.workout!.session.revision, status: 'partial', endedAt: 1_800_000_180_000,
+      sessionId, expectedRevision: result.workout!.session.revision, status: 'completed', endedAt: 1_800_000_180_000,
     })
     const repeated = await repository.finalizeSession({
       sessionId, expectedRevision: 0, status: 'abandoned', endedAt: 1_800_000_240_000,

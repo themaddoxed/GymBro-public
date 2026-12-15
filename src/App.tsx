@@ -1,11 +1,12 @@
 import { NavLink, Navigate, Route, Routes } from 'react-router'
 import { ExerciseCatalog } from './ExerciseCatalog'
 import { SavedWorkout } from './workout/SavedWorkout'
+import { WorkoutHistory } from './workout/WorkoutHistory'
 import { Today } from './workout/Today'
 
 const sections = [
   { path: '/', title: 'Сегодня', content: <Today /> },
-  { path: '/progress', title: 'Прогресс', content: <p className="empty-message">История тренировок пока пуста.</p> },
+  { path: '/progress', title: 'Прогресс', content: <WorkoutHistory /> },
   { path: '/exercises', title: 'Упражнения', content: <ExerciseCatalog /> },
 ]
 

@@ -11,7 +11,8 @@ import {
   getProfilePlan, optionalBlock, pullUpId, readInitialSchedule, supportsPullUps, weekdayOptions, workoutLocalDate,
   type ScheduleSlot, type WorkoutTemplate,
 } from './stageA'
-import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
+import { getResult } from './result'
+import { type Workout, WorkoutResult } from './WorkoutResult'
 import { isTouchClick, RestStep, SetStep, useRestClock, type SkipTouch } from './WorkoutSteps'
 
 const repeatWindowMs = 300
@@ -99,6 +100,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [choice, setChoice] = useState<{ template: WorkoutTemplate; checkCount: number; tired: boolean }>()
   const template = choice?.checkCount === readiness.checkCount ? choice.template : undefined
   const [restSaved, setRestSaved] = useState(false)
+  const [reason, setReason] = useState('')
   const [finishingEarly, setFinishingEarly] = useState(false)
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState<{ message: string; conflict: boolean }>()
@@ -412,7 +414,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       await refreshWorkout(id)
     })
 
-    const { confirmed, allTargetsMet, hasExtras, total } = getResult(current)
+    const { confirmed, hasExtras, total } = getResult(current)
     if (!ending && phase === 'warmup') return (
       <>
         <h2>{warmup.nameRu}</h2>
@@ -425,17 +427,25 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     if (phase === 'summary') return <button type="button" onClick={() => showSummary(id)}>Открыть сохранённый результат</button>
 
     if (phase === 'feedback' || ending) {
-      const status = confirmed === 0 ? 'abandoned' : allTargetsMet ? 'completed' : 'partial'
       const heading = confirmed === planSnapshot.sets.length ? 'Все подходы подтверждены' : 'Подходы завершены'
       return (
         <>
           <h2>{phase === 'feedback' ? heading : 'Досрочное завершение'}</h2>
           <p>Итог ещё не сохранён.</p>
           <WorkoutResult workout={current} />
+          {ending && !draft && !current.feedback?.earlyFinishReason && (
+            <label className="workout-form">Причина досрочного завершения (необязательно)
+              <input value={reason} maxLength={120} onChange={event => setReason(event.target.value)} />
+            </label>
+          )}
           <button type="button" disabled={blocked} onClick={() => run(async () => {
             const result = await repository.finalizeSession({
-              sessionId: id, expectedRevision: revision, status, endedAt: Date.now(),
-              ...(draft && current.feedback && { feedback: { ...current.feedback, earlyFinishReason: 'pain' } }),
+              sessionId: id, expectedRevision: revision, endedAt: Date.now(),
+              feedback: draft || (ending && reason.trim()) ? {
+                mainBlockEffort: 'unknown', pain: false, painExerciseIds: [], userNote: '',
+                ...current.feedback,
+                earlyFinishReason: draft ? 'pain' : reason.trim(),
+              } : undefined,
             }, commandToken)
             showSummary(result.id)
           })}>Сохранить итог</button>
@@ -482,7 +492,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
 
   function finishEarlyButton() {
     return <button type="button" className="secondary" disabled={blocked}
-      onClick={() => { setFinishingEarly(true); setIssue(undefined) }}>Завершить досрочно</button>
+      onClick={() => { setReason(''); setFinishingEarly(true); setIssue(undefined) }}>Завершить досрочно</button>
   }
 
   function painSelection() {

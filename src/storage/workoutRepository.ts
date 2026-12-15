@@ -1,3 +1,4 @@
+import { getResult } from '../workout/result'
 import Dexie, { liveQuery, type EntityTable } from 'dexie'
 import {
   acquireWorkoutLock, currentWorkoutToken, releaseWorkoutLock, takeReloadToken, workoutLockAvailable, workoutLockName,
@@ -564,6 +565,16 @@ export class WorkoutRepository {
     return session && toSession(session)
   }
 
+  observeHistory() {
+    return liveQuery(async () => {
+      const profile = await this.getProfile()
+      if (!profile) return []
+      const closed = await this.db.sessions.where('profileId').equals(profile.id)
+        .filter(session => session.phase === 'summary').toArray()
+      return closed.map(toSession).sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id))
+    })
+  }
+
   readSession(sessionId: string) {
     return this.readSessionSnapshot(() => this.db.sessions.get(sessionId))
   }
@@ -735,25 +746,31 @@ export class WorkoutRepository {
     })
   }
 
-  // The application calculates the outcome from readSession; the revision ties it to that snapshot.
   async finalizeSession(input: {
     sessionId: string
     expectedRevision: number
-    status: TerminalStatus
+    status?: TerminalStatus
     endedAt: number
     feedback?: Omit<Feedback, 'sessionId'>
   }, writeToken?: string | null): Promise<Session> {
     const token = await this.resolveWriteToken(input.sessionId, writeToken)
-    const { sessions, timers, feedback, workoutOwners } = this.db
+    const { sessions, setLogs, timers, feedback, workoutOwners } = this.db
     let finalized = false
-    const result = await this.db.transaction('rw', sessions, timers, feedback, workoutOwners, async () => {
+    const result = await this.db.transaction('rw', [sessions, setLogs, timers, feedback, workoutOwners], async () => {
       const session = requireSession(await sessions.get(input.sessionId))
       if (session.status !== 'active' && session.status !== 'paused') return toSession(session)
       await this.requireWriteAccess(session.profileId, token)
       requireRevision(session, input.expectedRevision)
+      // A caller cannot turn a missed target into a completed workout or discard a zero attempt.
+      let status = input.status
+      if (session.mode === 'standard' || session.mode === 'quick') {
+        const sets = await setLogs.where('sessionId').equals(session.id).toArray()
+        status = getResult({ session, sets }).status
+      }
+      if (!status) throw new WorkoutConflictError('Не указан результат тренировки')
       const updated: Session = {
         ...toSession(session),
-        status: input.status,
+        status,
         phase: 'summary',
         currentSetId: null,
         endedAt: input.endedAt,
