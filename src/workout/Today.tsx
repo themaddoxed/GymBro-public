@@ -12,7 +12,7 @@ import {
   type ScheduleSlot, type WorkoutTemplate,
 } from './stageA'
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
-import { isTouchClick, RestStep, SetStep, type SkipTouch } from './WorkoutSteps'
+import { isTouchClick, RestStep, SetStep, useRestClock, type SkipTouch } from './WorkoutSteps'
 
 const repeatWindowMs = 300
 const repeatRadiusPx = 12
@@ -90,6 +90,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [profile, setProfile] = useState(initial.profile)
   const [calibration, setCalibration] = useState(initial.calibration)
   const [workout, setWorkout] = useState(initial.workout)
+  const restClock = useRestClock(workout?.timer)
   const [readiness, setReadiness] = useState(initial.readiness)
   const { draft, restrictions, blockedExerciseIds } = readiness
   const [writeToken, setWriteToken] = useState(initial.writeToken)
@@ -394,7 +395,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           {controlRestriction ? <p>{controlRestriction}</p> : (
             <>
               {phase === 'rest' && timer && next && (
-                <RestStep deadline={timer.restEndsAt} ordinal={next.ordinal} busy onStart={() => {}} />
+                <RestStep clock={restClock} ordinal={next.ordinal} busy onStart={() => {}} />
               )}
               <button type="button" disabled={blocked} onClick={() => changePause(current, false)}>
                 Продолжить тренировку
@@ -461,7 +462,12 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       <>
         {hasExtras && <ExerciseLabel exerciseId={set.exerciseId} />}
         {phase === 'rest' && timer ? (
-          <RestStep key={set.id} deadline={timer.restEndsAt} ordinal={set.ordinal} busy={blocked} onStart={enterSet} />
+          <RestStep key={set.id} clock={restClock} ordinal={set.ordinal} busy={blocked} onStart={enterSet}
+            onChange={(change) => run(async () => {
+              await repository.changeRest(id, revision, change, Date.now(), commandToken)
+              await refreshWorkout(id)
+              restClock.acknowledge()
+            })} />
         ) : (
           <SetStep key={set.id} ordinal={set.ordinal} count={planSnapshot.sets.length} target={set.targetReps} busy={blocked}
             exerciseLabelId={hasExtras ? 'current-exercise' : undefined}

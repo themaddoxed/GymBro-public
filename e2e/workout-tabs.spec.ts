@@ -214,7 +214,7 @@ test('recovers the committed rest after abrupt renderer loss', async ({ context,
   await expect(reader.getByRole('timer')).toHaveText('1:35')
   expect(await readWorkout(reader)).toEqual(committed)
 })
-for (const action of ['Пауза', 'Продолжить тренировку', 'Можно начинать', 'Сохранить итог']) {
+for (const action of ['Пауза', 'Продолжить тренировку', 'Можно начинать', 'Продлить на 30 с', 'Пропустить отдых', 'Сохранить итог']) {
   test(`rejects a stale “${action}” at the original revision after a takeover`, async ({ page, context }) => {
     await setup(page)
     await firstSet(page)
@@ -247,6 +247,35 @@ for (const action of ['Пауза', 'Продолжить тренировку',
     expect(await readWorkout(page)).toEqual(committed)
   })
 }
+
+test('reserves clock-change restart for the current writer even after a takeover', async ({ page, context }) => {
+  await setup(page)
+  await firstSet(page)
+  await input(page).fill('1')
+  await confirm(page).click()
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+  const reader = await newToday(context)
+  await expect(reader.getByRole('timer')).toHaveText('2:00')
+  const before = await readWorkout(reader)
+  const restart = (tab: Page) => button(tab, 'Перезапустить таймер')
+  await page.clock.setFixedTime(new Date(startedAt + 90_000))
+  await expect(restart(page)).toBeEnabled()
+  await expect(restart(reader)).toBeDisabled()
+  await visibility(page, 'hidden')
+  await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+  await takeOver(reader).click({ timeout: recoveryTimeout })
+  await expect(restart(reader)).toBeEnabled()
+  await expect(restart(page)).toBeEnabled()
+  await restart(page).evaluate((element: HTMLButtonElement) => element.click())
+  await expect(page.getByRole('alert')).toContainText('Право записи изменилось')
+  expect(await readWorkout(reader)).toEqual(before)
+  await restart(reader).click()
+  await expect(reader.getByRole('timer')).toHaveText('2:00')
+  const after = await readWorkout(reader)
+  expect(after.sets).toEqual(before.sets)
+  expect(after.sessions).toEqual([{ ...before.sessions[0], revision: before.sessions[0].revision + 1, mainRestOverridden: true }])
+  expect(after.timers).toEqual([{ ...before.timers[0], restStartedAt: startedAt + 90_000, restEndsAt: startedAt + 90_000 + restMs }])
+})
 
 test('races a stale set submit against its new owner without replacing the old result', async ({ page, context }) => {
   await setup(page)

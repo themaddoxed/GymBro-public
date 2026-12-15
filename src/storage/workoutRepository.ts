@@ -99,6 +99,9 @@ export type SetLog = Omit<PlannedSet, 'restAfter'> & {
   formConfirmed: boolean
 }
 
+export type RestChange = 'extend' | 'skip' | 'restart'
+export const restExtensionSeconds = 30
+
 export type TimerState = {
   sessionId: string
   restStartedAt: number
@@ -611,6 +614,36 @@ export class WorkoutRepository {
       const updated: StoredSession = { ...session, phase: 'set', revision: session.revision + 1 }
       await sessions.put(updated)
       return toSession(updated)
+    })
+  }
+
+  async changeRest(sessionId: string, expectedRevision: number, change: RestChange, now: number, writeToken: string | null) {
+    const { sessions, timers, workoutOwners, readinessChecks } = this.db
+    await this.db.transaction('rw', sessions, timers, workoutOwners, readinessChecks, async () => {
+      const session = requireSession(await sessions.get(sessionId))
+      await this.requireWriteAccess(session.profileId, writeToken ?? undefined)
+      requireRevision(session, expectedRevision)
+      const timer = await timers.get(sessionId)
+      const set = session.planSnapshot.sets.find(({ id }) => id === session.currentSetId)
+      if (!timer || !set || session.status !== 'active' || session.phase !== 'rest') {
+        throw new WorkoutConflictError('Таймер отдыха недоступен')
+      }
+      requireAvailableLoad(await this.readReadiness(session.profileId), session.mode, [set])
+      if (change !== 'restart' && now >= timer.restEndsAt) {
+        throw new WorkoutConflictError('Отдых уже завершён')
+      }
+      if (change === 'restart') {
+        timer.restStartedAt = now
+        timer.restEndsAt = now + session.planSnapshot.restSeconds * 1000
+        timer.extensionSeconds = 0
+      } else if (change === 'extend') {
+        timer.restEndsAt += restExtensionSeconds * 1000
+        timer.extensionSeconds += restExtensionSeconds
+      } else {
+        timer.restEndsAt = now
+      }
+      await timers.put(timer)
+      await sessions.put({ ...session, mainRestOverridden: true, revision: session.revision + 1 })
     })
   }
 

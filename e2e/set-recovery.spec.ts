@@ -34,8 +34,8 @@ async function readWorkout(page: Page) {
 
 type WorkoutSnapshot = Awaited<ReturnType<typeof readWorkout>>
 
-async function openThirdSet(page: Page) {
-  await page.clock.setFixedTime(new Date(startedAt))
+async function openThirdSet(page: Page, start = startedAt) {
+  await page.clock.setFixedTime(new Date(start))
   await page.goto('/')
   for (const name of ['Настроить профиль', 'Сохранить профиль', 'Начать', 'Готов', 'Разминка выполнена']) {
     await page.getByRole('button', { name, exact: true }).click()
@@ -45,7 +45,7 @@ async function openThirdSet(page: Page) {
     await input(page).fill('1')
     await confirm(page).click()
     await expect(page.getByRole('timer')).toHaveText('2:00')
-    await page.clock.setFixedTime(new Date(startedAt + ordinal * restMs))
+    await page.clock.setFixedTime(new Date(start + ordinal * restMs))
     await ready(page).click()
   }
   await expect(thirdSet(page)).toBeVisible()
@@ -339,4 +339,140 @@ test('rejects a stale revision even when the same set is still expected', async 
   await confirm(page).click()
   await expect(page.getByRole('timer')).toHaveText('2:00')
   expectThirdSaved(latest, await readWorkout(page), thirdSaveAt)
+})
+
+const action = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
+const restart = (page: Page) => action(page, 'Перезапустить таймер')
+
+async function saveThird(page: Page, start = startedAt) {
+  const before = await openThirdSet(page, start)
+  // Freeze both clocks independently, leaving the browser's real task queue running.
+  await page.evaluate(() => { performance.now = () => 0 })
+  await input(page).fill('2')
+  await confirm(page).click()
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+  const saved = await readWorkout(page)
+  expectThirdSaved(before, saved, start + 2 * restMs)
+  return saved
+}
+
+async function sample(page: Page, elapsedSeconds: number, jumpSeconds = 0, visible = true) {
+  await page.evaluate(({ elapsed, wall, visible }) => {
+    performance.now = () => elapsed
+    Date.now = () => wall
+    Object.defineProperty(document, 'visibilityState', { configurable: true, value: visible ? 'visible' : 'hidden' })
+    document.dispatchEvent(new Event('visibilitychange'))
+  }, { elapsed: elapsedSeconds * 1000, wall: thirdSaveAt + (elapsedSeconds + jumpSeconds) * 1000, visible })
+}
+
+for (const jump of [-61, -60, -59, 59, 60, 61]) {
+  test(`checks a system clock jump of ${jump} seconds without rewriting the third set`, async ({ page }) => {
+    const saved = await saveThird(page)
+    await sample(page, 30)
+    await expect(page.getByRole('timer')).toHaveText('1:30')
+    await sample(page, 30, jump)
+    const seconds = 90 - jump
+    await expect(page.getByRole('timer')).toHaveText(`${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`)
+    expect(await readWorkout(page)).toEqual(saved)
+    if (Math.abs(jump) < 60) {
+      await expect(restart(page)).toHaveCount(0)
+      await expect(page.getByRole('status')).toHaveCount(0)
+      return
+    }
+    await expect(page.getByRole('status')).toContainText('Системное время изменилось')
+    await restart(page).click()
+    await expect(page.getByRole('timer')).toHaveText('2:00')
+    await expect(restart(page)).toHaveCount(0)
+    const now = thirdSaveAt + (30 + jump) * 1000
+    const [session] = saved.sessions
+    const restarted = await readWorkout(page)
+    expect(restarted).toEqual({
+      sessions: [{ ...session, revision: session.revision + 1, mainRestOverridden: true }],
+      sets: saved.sets,
+      timers: [{ ...saved.timers[0], restStartedAt: now, restEndsAt: now + restMs }],
+    })
+    await page.clock.setFixedTime(new Date(now + 10_000))
+    await page.reload()
+    await expect(page.getByRole('timer')).toHaveText('1:50')
+    expect(await readWorkout(page)).toEqual(restarted)
+  })
+}
+
+test('recalculates the third rest on ordinary returns before, at and after its deadline', async ({ page }) => {
+  const saved = await saveThird(page)
+  for (const [from, to, display] of [[0, 30, '1:30'], [30, 120, '0:00'], [120, 310, '0:00']] as const) {
+    await sample(page, from, 0, false)
+    await sample(page, to)
+    await expect(page.getByRole('timer')).toHaveText(display)
+    await expect(restart(page)).toHaveCount(0)
+    await expect(ready(page)).toHaveCount(to >= 120 ? 1 : 0)
+    expect(await readWorkout(page)).toEqual(saved)
+  }
+})
+
+test('keeps a checked deadline across pause and resume without marking an override', async ({ page }) => {
+  const saved = await saveThird(page)
+  await action(page, 'Пауза').click()
+  await expect(action(page, 'Продолжить тренировку')).toBeEnabled()
+  await sample(page, 70, 60)
+  await expect(page.getByRole('timer')).toHaveText('0:00')
+  await expect(ready(page)).toBeDisabled()
+  await action(page, 'Продолжить тренировку').click()
+  await action(page, 'Оставить текущий отсчёт').click()
+  await expect(restart(page)).toHaveCount(0)
+  await expect(ready(page)).toBeEnabled()
+  const resumed = await readWorkout(page)
+  expect(resumed.sessions).toMatchObject([{ phase: 'rest', mainRestOverridden: false }])
+  expect(resumed.sets).toEqual(saved.sets)
+  expect(resumed.timers).toEqual(saved.timers)
+})
+
+test('extends and skips only the current rest and keeps the override after the next set', async ({ page }) => {
+  const saved = await saveThird(page)
+  await sample(page, 30)
+  await action(page, 'Продлить на 30 с').click()
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+  const extended = await readWorkout(page)
+  expect(extended.sessions).toMatchObject([{ phase: 'rest', mainRestOverridden: true }])
+  expect(extended.timers).toEqual([{ ...saved.timers[0], restEndsAt: thirdSaveAt + 150_000, extensionSeconds: 30 }])
+  expect(extended.sets).toEqual(saved.sets)
+  await page.clock.setFixedTime(new Date(thirdSaveAt + 40_000))
+  await page.reload()
+  await expect(page.getByRole('timer')).toHaveText('1:50')
+  expect(await readWorkout(page)).toEqual(extended)
+  await action(page, 'Пропустить отдых').click()
+  await expect(page.getByRole('timer')).toHaveText('0:00')
+  await expect(ready(page)).toBeEnabled()
+  const skipped = await readWorkout(page)
+  expect(skipped.sessions).toMatchObject([{ phase: 'rest', mainRestOverridden: true }])
+  expect(skipped.sets).toEqual(saved.sets)
+  expect(skipped.timers).toMatchObject([{ restEndsAt: thirdSaveAt + 40_000 }])
+  await ready(page).click()
+  await input(page).fill('1')
+  await confirm(page).click()
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+  const fourth = await readWorkout(page)
+  expect(fourth.sessions).toMatchObject([{ phase: 'rest', mainRestOverridden: true }])
+  expect(fourth.sets).toHaveLength(4)
+  expect(fourth.sets.slice(0, 3)).toEqual(saved.sets)
+  expect(fourth.timers).toMatchObject([{ extensionSeconds: 0 }])
+})
+
+test('keeps the Moscow Sunday start date and a single workout through midnight and reload', async ({ page }) => {
+  const sunday = Date.parse('2027-01-17T23:58:00+03:00')
+  const saved = await saveThird(page, sunday)
+  await page.reload()
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+  await expect(page.getByText('Следующий подход: 4', { exact: true })).toBeVisible()
+  expect(await readWorkout(page)).toEqual(saved)
+  await action(page, 'Завершить досрочно').click()
+  await action(page, 'Сохранить итог').click()
+  await expect(page.getByText('Результат сохранён на этом устройстве.')).toBeVisible()
+  const final = await readWorkout(page)
+  expect(final.sessions).toMatchObject([{
+    id: saved.sessions[0].id, localDate: '2027-01-17', timezoneAtStart: 'Europe/Moscow',
+    startedAt: sunday, endedAt: sunday + 2 * restMs, status: 'partial', phase: 'summary',
+  }])
+  expect(final.sets).toEqual(saved.sets)
+  expect(final.timers).toEqual([])
 })
