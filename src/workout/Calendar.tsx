@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import type { Profile, WorkoutRepository } from '../storage/workoutRepository'
+import type { Profile, SetLog, WorkoutRepository } from '../storage/workoutRepository'
 import type { ScheduleEdit } from '../storage/scheduleStore'
 import { availableSlot, slotDate, slotStart, weekSummary, type ScheduleRevision, type ScheduleSlot as Occurrence } from './schedule'
 import { checkSchedule, readInitialSchedule, weekdayOptions, workoutLocalDate, type ScheduleSlot } from './stageA'
@@ -67,15 +67,15 @@ function format(at: number, timezone: string) {
   })
 }
 
-type Calendar = { current: ScheduleRevision; slots: Occurrence[]; eligibleAfter: number | null }
+type Calendar = { current: ScheduleRevision; slots: Occurrence[]; openSets: SetLog[]; eligibleAfter: number | null }
 
 function useCalendar(repository: WorkoutRepository, profileId: string, now: number) {
   const [calendar, setCalendar] = useState<Calendar>()
   const [failed, setFailed] = useState(false)
   useEffect(() => {
     const subscription = repository.observeSchedule(profileId).subscribe({
-      next({ current, slots, eligibleAfter }) {
-        if (current) setCalendar({ current, slots, eligibleAfter })
+      next({ current, slots, openSets, eligibleAfter }) {
+        if (current) setCalendar({ current, slots, openSets, eligibleAfter })
       },
       error: () => setFailed(true),
     })
@@ -98,7 +98,9 @@ function Week({ calendar, now, onSelect }: {
 }) {
   const [offset, setOffset] = useState(0)
   const today = workoutLocalDate(now, calendar.current.timezone)
-  const { from, week, hasLaterMove, passed, started } = weekSummary(calendar.slots, today, now, offset, calendar.eligibleAfter)
+  const { from, week, hasLaterMove, passed, started } = weekSummary(
+    calendar.slots, today, now, offset, calendar.eligibleAfter, calendar.openSets,
+  )
   return <>
     <h3 style={{ margin: 0 }}>Неделя с {from}</h3>
     <p>{passed ? `Начато по расписанию — ${started} из ${passed}` : 'Пока нет прошедших тренировок'}</p>

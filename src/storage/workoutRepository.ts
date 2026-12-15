@@ -122,12 +122,16 @@ export class WorkoutRepository {
   }
 
   observeSchedule(profileId: string) {
-    const { scheduleRevisions, scheduleSlots } = this.db
-    return liveQuery(() => this.db.transaction('r', this.calendarTables, async () => ({
-      eligibleAfter: await this.readDeadline(profileId),
-      current: (await scheduleRevisions.where('scheduleId').equals(profileId).sortBy('revision')).at(-1),
-      slots: await scheduleSlots.where('scheduleId').equals(profileId).toArray(),
-    })))
+    const { scheduleRevisions, scheduleSlots, setLogs } = this.db
+    return liveQuery(() => this.db.transaction('r', this.calendarTables, async () => {
+      const open = await this.findOpenSession(profileId)
+      return {
+        eligibleAfter: await this.readDeadline(profileId),
+        current: (await scheduleRevisions.where('scheduleId').equals(profileId).sortBy('revision')).at(-1),
+        slots: await scheduleSlots.where('scheduleId').equals(profileId).toArray(),
+        openSets: open?.slotId ? await setLogs.where('sessionId').equals(open.id).toArray() : [],
+      }
+    }))
   }
 
   async updateSchedule(profileId: string, expectedId: string | null, edit: ScheduleEdit, now: number) {

@@ -79,6 +79,32 @@ test('moves the same occurrence twice across a week, rejects collisions and keep
   expect(sessions).toEqual([])
 })
 
+test('counts the first attempt once while active, paused and finished, excluding empty starts', async ({ page }) => {
+  await setup(page)
+  await save(page)
+  const start = '2026-12-07T16:01Z'
+  await at(page, start)
+  await begin(page)
+  const progress = await page.context().newPage()
+  await at(progress, start)
+  await progress.goto('/progress')
+  const count = (value: number) => expect(progress.getByText(`Начато по расписанию — ${value} из 1`)).toBeVisible()
+  await count(0)
+
+  await page.getByRole('spinbutton').fill('0')
+  await button(page, 'Подтвердить подход').click()
+  await expect(page.getByRole('timer')).toBeVisible()
+  await count(1)
+  await button(page, 'Пауза').click()
+  await expect(button(page, 'Продолжить тренировку')).toBeEnabled()
+  await progress.reload()
+  await count(1)
+  await button(page, 'Продолжить тренировку').click()
+  await finish(page)
+  await progress.reload()
+  await count(1)
+})
+
 async function delayWednesday(page: Page) {
   await setup(page)
   await save(page)

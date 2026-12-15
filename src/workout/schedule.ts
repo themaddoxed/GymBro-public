@@ -1,3 +1,4 @@
+import type { SetLog } from '../storage/workoutDatabase'
 import { scheduleFormatter, toInstant, workoutLocalDate } from './stageA'
 
 export type ScheduleRevision = {
@@ -88,7 +89,10 @@ export function availableSlot(
   if (slot) return { slot, suggestedAt: slotStart(slot, eligibleAfter) }
 }
 
-export function weekSummary(slots: ScheduleSlot[], today: string, now: number, offset: number, eligibleAfter: number | null = null) {
+export function weekSummary(
+  slots: ScheduleSlot[], today: string, now: number, offset: number, eligibleAfter: number | null = null,
+  openSets: readonly Pick<SetLog, 'sessionId' | 'status' | 'attempted'>[] = [],
+) {
   const start = monday(Date.parse(today)) + offset * 7 * day
   const from = dateKey(start)
   const until = dateKey(start + 7 * day)
@@ -98,6 +102,9 @@ export function weekSummary(slots: ScheduleSlot[], today: string, now: number, o
     .filter(slot => slot.status !== 'cancelled' && slotDate(slot) >= from && slotDate(slot) < until)
     .sort((a, b) => a.plannedAt - b.plannedAt)
   const passed = week.filter(slot => slotStart(slot, eligibleAfter) <= now)
-  const started = passed.filter(slot => slot.linkedSessionId && (slot.status === 'completed' || slot.status === 'partial'))
+  const started = passed.filter(slot => slot.linkedSessionId && (
+    slot.status === 'completed' || slot.status === 'partial' ||
+    openSets.some(set => set.sessionId === slot.linkedSessionId && set.status === 'done' && set.attempted)
+  ))
   return { from, week, hasLaterMove, passed: passed.length, started: started.length }
 }

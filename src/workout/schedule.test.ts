@@ -42,6 +42,17 @@ test('count each elapsed slot once, using its new date and excluding cancelled o
   expect(weekSummary(input, '2026-12-14', moved.plannedAt, 0)).toMatchObject({ passed: 2, started: 1 })
 })
 
+test('only actual attempts of the linked session count once the slot has passed', () => {
+  const slot = { ...slots[0], linkedSessionId: 'active' }
+  const attempt = { sessionId: 'active', status: 'done' as const, attempted: true }
+  const summary = (sets: Parameters<typeof weekSummary>[5], at = slot.plannedAt) =>
+    weekSummary([slot, slot], slot.originalLocalDate, at, 0, null, sets)
+  expect(summary([{ ...attempt, status: 'skipped', attempted: false }]).started).toBe(0)
+  expect(summary([{ ...attempt, sessionId: 'unlinked' }]).started).toBe(0)
+  expect(summary([attempt], slot.plannedAt - 1)).toMatchObject({ passed: 0, started: 0 })
+  expect(summary([attempt, attempt])).toMatchObject({ passed: 1, started: 1 })
+})
+
 test('revision boundaries and the generation cursor exclude earlier dates, even across daylight saving', () => {
   const revision = { ...schedule, revision: 2, effectiveFrom: slots[0].plannedAt }
   expect(occurrences(revision, '2026-12-07')).toEqual([])
