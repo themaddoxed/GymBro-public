@@ -738,7 +738,8 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       )}
       {profile && !workout && (
         <TrainingCalendar repository={repository} profile={profile} now={now}
-          showRestHint={!draft && supportsPullUps(profile) && recommendation?.decision.action === 'rest'} />
+          showRestHint={!draft && supportsPullUps(profile) &&
+            (recommendation?.decision.action === 'rest' || Boolean(recommendation?.decision.nextSets))} />
       )}
       {issue && <p role="alert">{issue.message}</p>}
       {issue?.conflict && workout && (

@@ -221,8 +221,13 @@ test('a zero attempt delays Wednesday without a premature miss or an extra slot'
   await expect(page.getByText(/09.12.*По плану/)).toBeVisible()
   await page.goto('/')
   await expect(page.getByText('Время для восстановления')).toBeVisible()
+  const shifted = page.getByText(/Ближайшее занятие.*09.12.*19:00.*19:10/)
+  await expect(shifted).toBeVisible()
+  await expect(button(page, 'Начать')).toHaveCount(0)
   await at(page, '2026-12-09T16:10Z')
   await expect(button(page, 'Начать')).toBeVisible()
+  await expect(shifted).toBeVisible()
+  expect((await read(page)).slots[1]).toEqual(wednesday)
   await begin(page)
   const { slots, sessions } = await read(page)
   const linked = sessions.filter(session => session.slotId === wednesday.id)
@@ -455,12 +460,12 @@ test('calendar during pain moves the same slot without clearing the restriction'
   expect(sessions).toEqual([])
 })
 
-test('calendar during minimum pause allows cancellation and keeps the pause', async ({ page }) => {
+async function reachMinimumPause(page: Page, time: string) {
   await setup(page)
   await page.getByLabel(/Текущий максимум/).fill('3')
   await save(page)
   for (const date of ['2026-12-07', '2026-12-09']) {
-    await at(page, date + 'T15:00Z')
+    await at(page, date + 'T' + time + 'Z')
     await begin(page)
     await page.getByRole('spinbutton').fill('0')
     await button(page, 'Подтвердить подход').click()
@@ -471,8 +476,19 @@ test('calendar during minimum pause allows cancellation and keeps the pause', as
     await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
     await expect(page.getByText('Время для восстановления')).toBeVisible()
   }
-  await at(page, '2026-12-11T15:00Z')
+  await at(page, '2026-12-11T' + time + 'Z')
   await page.reload()
+}
+
+test('minimum pause suppresses start advice at a shifted slot', async ({ page }) => {
+  await reachMinimumPause(page, '16:10')
+  await expect(page.getByText(/переоцените исходный уровень/)).toBeVisible()
+  await expect(page.getByText(/Ближайшее занятие.*11.12.*19:00/)).toBeVisible()
+  await expectNoStart(page)
+})
+
+test('calendar during minimum pause allows cancellation and keeps the pause', async ({ page }) => {
+  await reachMinimumPause(page, '15:00')
   const warning = page.getByText(/переоцените исходный уровень/)
   await expect(warning).toBeVisible()
   await expectNoStart(page)
@@ -487,6 +503,17 @@ test('calendar during minimum pause allows cancellation and keeps the pause', as
   const after = await read(page)
   expect(after.slots[2]).toEqual({ ...friday, status: 'cancelled' })
   expect(after.sessions).toEqual(sessions)
+})
+
+test('pain suppresses start advice at a shifted slot', async ({ page }) => {
+  await delayWednesday(page)
+  await at(page, '2026-12-09T16:10Z')
+  await button(page, 'Есть боль').click()
+  await page.getByRole('checkbox', { name: 'Подтягивания', exact: true }).click()
+  await button(page, 'Подтвердить упражнения').click()
+  await expect(page.getByText(/недоступны из-за отметки боли/)).toBeVisible()
+  await expect(page.getByText(/Ближайшее занятие.*09.12.*19:00/)).toBeVisible()
+  await expectNoStart(page)
 })
 
 test('pain during recovery preserves the draft and removes start advice while editing', async ({ page }) => {
