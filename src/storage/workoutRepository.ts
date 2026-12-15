@@ -361,7 +361,7 @@ export class WorkoutRepository {
     })))
   }
 
-  async updateSchedule(profileId: string, expectedId: string, edit: ScheduleEdit, now: number) {
+  async updateSchedule(profileId: string, expectedId: string | null, edit: ScheduleEdit, now: number) {
     await this.db.transaction('rw', this.calendarTables, async () => {
       const profile = await this.db.profiles.get(profileId)
       if (!profile || await this.findOpenSession(profileId)) {

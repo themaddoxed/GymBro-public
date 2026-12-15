@@ -140,16 +140,15 @@ export function TrainingCalendar({ repository, profile, onProfile, now }: {
   now: number
 }) {
   const { calendar, failed } = useCalendar(repository, profile.id, now, onProfile)
-  const [selection, setSelection] = useState<{ target: Occurrence | 'schedule'; revisionId: string }>()
+  const [selection, setSelection] = useState<{ target: Occurrence | 'schedule'; revisionId: string | null }>()
   const edit = selection?.target
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   if (failed) return <p role="alert">Не удалось загрузить расписание.</p>
-  if (!calendar) return null
-  const { current, slots, eligibleAfter } = calendar
-  const next = availableSlot(slots, current, now, eligibleAfter)
+  if (!calendar && readInitialSchedule(profile).length) return null
+  const next = calendar && availableSlot(calendar.slots, calendar.current, now, calendar.eligibleAfter)
   function select(target?: Occurrence | 'schedule') {
-    setSelection(target ? { target, revisionId: current.id } : undefined)
+    setSelection(target ? { target, revisionId: calendar?.current.id ?? null } : undefined)
     setMessage('')
   }
   async function save(change: ScheduleEdit) {
@@ -165,9 +164,9 @@ export function TrainingCalendar({ repository, profile, onProfile, now }: {
     }
   }
   return <>
-    {next && <p>Ближайшее занятие по расписанию — {format(next.slot.plannedAt, current.timezone)} ({current.timezone}).
+    {calendar && next && <p>Ближайшее занятие по расписанию — {format(next.slot.plannedAt, calendar.current.timezone)} ({calendar.current.timezone}).
       {next.suggestedAt > next.slot.plannedAt &&
-        ` С учётом отдыха начните не раньше ${format(next.suggestedAt, current.timezone)}.`}</p>}
+        ` С учётом отдыха начните не раньше ${format(next.suggestedAt, calendar.current.timezone)}.`}</p>}
     {edit ? <>
       {edit === 'schedule' ? <EditSchedule profile={profile} busy={busy} save={save} /> :
         <EditSlot slot={edit} busy={busy} save={save} />}
@@ -176,11 +175,13 @@ export function TrainingCalendar({ repository, profile, onProfile, now }: {
     </> : <>
       {next && next.slot.plannedAt > now &&
         <button type="button" className="secondary" onClick={() => select(next.slot)}>Перенести занятие</button>}
-      <details>
+      {calendar && <details>
         <summary style={{ minHeight: 44 }}>Расписание по неделям</summary>
         <div className="workout-form"><Week calendar={calendar} now={now} onSelect={select} /></div>
-      </details>
-      <button type="button" className="secondary" onClick={() => select('schedule')}>Изменить расписание</button>
+      </details>}
+      <button type="button" className="secondary" onClick={() => select('schedule')}>
+        {calendar ? 'Изменить расписание' : 'Настроить расписание'}
+      </button>
     </>}
   </>
 }
@@ -207,10 +208,11 @@ function EditSlot({ slot, busy, save }: Editor & { slot: Occurrence }) {
 function EditSchedule({ profile, busy, save }: Editor & { profile: Profile }) {
   const times = readInitialSchedule(profile)
   const [schedule, setSchedule] = useState([...times, ...suggestedSchedule.slice(times.length)])
-  const [scheduleCount, setScheduleCount] = useState(times.length)
+  const [scheduleCount, setScheduleCount] = useState(times.length || suggestedSchedule.length)
   const [timezone, setTimezone] = useState(profile.timezone)
   return <>
-    <p>Новое расписание заменит будущие занятия, включая переносы. Прошедшие занятия сохранятся.</p>
+    <p>{times.length ? 'Новое расписание заменит будущие занятия, включая переносы. Прошедшие занятия сохранятся.'
+      : 'Выберите дни и время занятий. Можно продолжать тренировки без расписания.'}</p>
     <label htmlFor="new-timezone">Часовой пояс</label>
     <input id="new-timezone" value={timezone} onChange={event => setTimezone(event.target.value)} />
     <ScheduleFields schedule={schedule} setSchedule={setSchedule} timezone={timezone}

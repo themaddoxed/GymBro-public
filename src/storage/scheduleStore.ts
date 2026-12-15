@@ -71,21 +71,20 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
 }
 
 export async function editSchedule(
-  db: WorkoutDatabase, profile: Profile, expectedId: string, edit: ScheduleEdit, now: number, eligibleAfter: number | null,
+  db: WorkoutDatabase, profile: Profile, expectedId: string | null, edit: ScheduleEdit, now: number, eligibleAfter: number | null,
 ) {
   const state = await materialize(db, profile, now, eligibleAfter)
-  if (!state || state.current.id !== expectedId || now < state.current.effectiveFrom) {
+  if ((state?.current.id ?? null) !== expectedId || (state && now < state.current.effectiveFrom)) {
     throw new RangeError('Расписание изменилось. Проверьте текущую неделю')
   }
-  const { current, slots } = state
   const editable = (slot: ScheduleSlot) => slot.status === 'planned' && !slot.linkedSessionId && slot.plannedAt > now
   if (edit.kind === 'revise') {
     const updated = {
       ...profile, timezone: edit.timezone.trim(),
       preferences: { ...profile.preferences, currentSchedule: JSON.stringify(edit.times) },
     }
-    const next = revision(updated, edit.times, now, current.revision + 1)
-    const future = slots.filter(editable)
+    const next = revision(updated, edit.times, now, (state?.current.revision ?? 0) + 1)
+    const future = state?.slots.filter(editable) ?? []
     for (const slot of future) slot.status = 'cancelled'
     if (future.length) await db.scheduleSlots.bulkPut(future)
     await db.profiles.put(updated)
@@ -93,6 +92,8 @@ export async function editSchedule(
     await materialize(db, updated, now, eligibleAfter)
     return
   }
+  if (!state) throw new RangeError('Занятие не найдено')
+  const { current, slots } = state
   const slot = slots.find(item => item.id === edit.slot.id)
   if (!slot || !editable(slot) || slot.plannedAt !== edit.slot.plannedAt) {
     throw new RangeError('Перенос и отмена доступны только для будущего свободного занятия')

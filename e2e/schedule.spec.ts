@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import type { Session, SetLog } from '../src/storage/workoutRepository'
+import type { Calibration, Profile, Session, SetLog } from '../src/storage/workoutRepository'
 import type { ScheduleRevision, ScheduleSlot } from '../src/workout/schedule'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
@@ -250,4 +250,70 @@ test('a stale tab cannot overwrite another revision or revive its future slots',
   expect(revisions).toHaveLength(2)
   expect(slots.filter(slot => slot.status === 'planned' && slot.originalLocalDate === '2026-12-07'))
     .toMatchObject([{ plannedAt: Date.parse('2026-12-07T15:30Z') }])
+})
+
+test('legacy profile can train before opting into its first schedule and keep history after reload', async ({ page }) => {
+  await at(page, '2026-12-07T15:00Z')
+  await page.goto('/')
+  await expect(page.getByRole('button', { name: 'Настроить профиль' })).toBeVisible()
+  await page.evaluate(async () => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open('gymbro')
+      request.onsuccess = () => resolve(request.result)
+      request.onerror = () => reject(request.error)
+    })
+    try {
+      const tx = db.transaction(['profiles', 'calibrations'], 'readwrite')
+      const done = new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve()
+        tx.onabort = () => reject(tx.error)
+      })
+      const id = crypto.randomUUID()
+      tx.objectStore('calibrations').add({
+        id, source: 'initial', maxReps: 3, movementStandardId: 'pull-up-standard', recordedAt: Date.now(), sourceSessionId: null,
+      } satisfies Calibration)
+      tx.objectStore('profiles').add({
+        id: crypto.randomUUID(), name: 'Локальный профиль', timezone: 'UTC', equipment: ['pull-up-bar'], capabilities: [],
+        goalReps: 10, initialBaseline: 3, currentCalibrationId: id, preferences: {},
+      } satisfies Profile)
+      await done
+    } finally {
+      db.close()
+    }
+  })
+  await page.reload()
+  await begin(page)
+  await page.getByRole('spinbutton').fill('0')
+  await button(page, 'Подтвердить подход').click()
+  await expect(page.getByRole('timer')).toBeVisible()
+  for (const name of ['Завершить досрочно', 'Сохранить итог']) await button(page, name).click()
+  await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
+  const history = await read(page)
+  expect(history.sessions).toMatchObject([{ slotId: null, status: 'partial' }])
+  expect(history.sets).toHaveLength(1)
+  expect(history.revisions).toEqual([])
+  await expect(button(page, 'Настроить расписание')).toBeVisible()
+  await button(page, 'Настроить расписание').click()
+  await button(page, 'Без изменений').click()
+  expect(await read(page)).toEqual(history)
+  await at(page, '2026-12-09T15:30Z')
+  await page.reload()
+  await button(page, 'Настроить расписание').click()
+  await page.getByLabel('Занятий в неделю').selectOption('2')
+  await page.getByLabel('Время занятия 2').fill('16:00')
+  await button(page, 'Сохранить расписание').click()
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await page.reload()
+  await expect(page.getByText(/Ближайшее занятие.*09.12.*16:00.*UTC/)).toBeVisible()
+  const saved = await read(page)
+  expect(saved.revisions).toMatchObject([{ revision: 1, weekdays: [1, 3], localTime: ['19:00', '16:00'], timezone: 'UTC' }])
+  expect(saved.sessions).toEqual(history.sessions)
+  expect(saved.sets).toEqual(history.sets)
+  expect(saved.slots[0].originalLocalDate).toBe('2026-12-09')
+  await begin(page)
+  const started = await read(page)
+  const next = started.sessions.find(session => session.id !== history.sessions[0].id)
+  expect(next?.slotId).toBe(saved.slots[0].id)
+  expect(started.slots[0].linkedSessionId).toBe(next?.id)
+  expect(started.sessions).toContainEqual(history.sessions[0])
 })
