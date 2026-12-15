@@ -91,13 +91,14 @@ export type SkipTouch = {
   area: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom'>
 }
 
-export function SetStep({ ordinal, count, target, exerciseLabelId, instructions, busy, checkForm, onConfirm, onSkip }: {
+export function SetStep({ ordinal, count, target, exerciseLabelId, instructions, busy, checkForm, controlTest, onConfirm, onSkip }: {
   ordinal: number
   count: number
   target: number | null
   exerciseLabelId?: string
   instructions?: string
   busy: boolean
+  controlTest?: boolean
   checkForm: boolean
   onConfirm: (reps: number, formConfirmed: boolean) => void
   onSkip?: (touch?: SkipTouch) => void
@@ -105,12 +106,14 @@ export function SetStep({ ordinal, count, target, exerciseLabelId, instructions,
   const [formConfirmed, setFormConfirmed] = useState(false)
   const [value, setValue] = useState('')
   const reps = Number(value)
-  const valid = value.trim() !== '' && Number.isSafeInteger(reps) && reps >= 0
+  const valid = value.trim() !== '' && Number.isSafeInteger(reps) && reps >= 0 && (!controlTest || reps === 0 || formConfirmed)
 
   return (
     <>
       <h2>Подход {ordinal} из {count}</h2>
-      <p id="set-target">Повторений по плану: {target}</p>
+      <p id="set-target">{controlTest
+        ? 'Контрольный тест. Запишите только чистые подтягивания. Если ни одно не получилось, укажите 0.'
+        : <>Повторений по плану: {target}</>}</p>
       {instructions && (
         <details>
           <summary style={{ minHeight: 44, paddingBlock: '0.25em', boxSizing: 'border-box', cursor: 'pointer' }}>

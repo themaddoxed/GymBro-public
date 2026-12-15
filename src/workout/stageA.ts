@@ -3,7 +3,7 @@ import type { Calibration, PlanSnapshot, Profile } from '../storage/workoutRepos
 
 const pullUpBar = 'pull-up-bar'
 export const pullUpId = 'pull-up'
-const movementStandardId = 'pull-up-standard'
+export const movementStandardId = 'pull-up-standard'
 export const algorithmVersion = 'stage-a-1'
 const minuteMs = 60_000
 const dayMs = 24 * 60 * minuteMs
@@ -168,7 +168,8 @@ export function supportsPullUps(profile: Profile): boolean {
 
 export function getProfilePlan(profile: Profile, calibration: Calibration | undefined) {
   if (calibration?.movementStandardId !== movementStandardId) return undefined
-  return getInitialPlan(calibration.maxReps, profile.goalReps)
+  const base = getInitialPlan(calibration.maxReps, profile.goalReps)
+  return base.kind === 'plan' && calibration.startingSets ? { ...base, sets: calibration.startingSets } : base
 }
 
 type InitialPlan = Extract<ReturnType<typeof getInitialPlan>, { kind: 'plan' }>
