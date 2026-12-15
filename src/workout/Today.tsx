@@ -565,8 +565,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     if (!profile) return <ProfileSetup busy={busy} onSave={setup} />
     const initialPlan = getProfilePlan(profile, calibration)
     if (draft) return painSelection()
-    const schedule = <TrainingCalendar repository={repository} profile={profile} onProfile={setProfile}
-      now={now} />
     const hasEquipment = supportsPullUps(profile)
     if (initialPlan?.kind !== 'plan' || !hasEquipment) return (
       <>
@@ -575,7 +573,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           <p>Для старта нужен турник с подтверждённой нагрузкой в висе.</p>}
         {!initialPlan && <p>План тренировки пока недоступен.</p>}
         <Link to="/progress">Открыть журнал</Link>
-        {schedule}
         <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
@@ -592,7 +589,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         <h2>Подтягивания</h2>
         <strong>Время для восстановления</strong>
         <p>{decision.reason} Можно начать с {format(Date.parse(decision.eligibleAfter))} ({profile.timezone}).</p>
-        {schedule}
         <p>Сегодня можно отдохнуть или прогуляться.</p>
       </>
     )
@@ -615,7 +611,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
             onClick={() => choosePlan(true, 'quick')}>Принять и начать короткую</button>
           <button type="button" className="secondary" disabled={busy}
             onClick={() => choosePlan(false, 'main')}>Оставить прежний план</button>
-          {schedule}
         </>
       )
     }
@@ -673,7 +668,6 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         {quick}
         <button type="button" className="secondary" onClick={() => askReadiness('quick')}>Короткая тренировка</button>
         <p>{decision.reason}</p>
-        {schedule}
         <ProfileDetails profile={profile} calibration={calibration} />
       </>
     )
@@ -701,6 +695,10 @@ function TodayFlow({ repository, ...initial }: TodayData) {
             onResolve={(eventId) => changePain((id) =>
               repository.resolvePainEvent(id, eventId, Date.now(), commandToken))} />
         </>
+      )}
+      {profile && !workout && (
+        <TrainingCalendar repository={repository} profile={profile} onProfile={setProfile} now={now}
+          showRestHint={!draft && supportsPullUps(profile) && recommendation?.decision.action === 'rest'} />
       )}
       {issue && <p role="alert">{issue.message}</p>}
       {issue?.conflict && workout && (

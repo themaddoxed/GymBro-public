@@ -133,10 +133,11 @@ export function WeeklyProgress({ repository, profileId }: { repository: WorkoutR
   return calendar && <section className="workout-card"><Week calendar={calendar} now={now} /></section>
 }
 
-export function TrainingCalendar({ repository, profile, onProfile, now }: {
+export function TrainingCalendar({ repository, profile, onProfile, now, showRestHint }: {
   repository: WorkoutRepository
   profile: Profile
   onProfile: (p: Profile) => void
+  showRestHint: boolean
   now: number
 }) {
   const { calendar, failed } = useCalendar(repository, profile.id, now, onProfile)
@@ -165,7 +166,7 @@ export function TrainingCalendar({ repository, profile, onProfile, now }: {
   }
   return <>
     {calendar && next && <p>Ближайшее занятие по расписанию — {format(next.slot.plannedAt, calendar.current.timezone)} ({calendar.current.timezone}).
-      {next.suggestedAt > next.slot.plannedAt &&
+      {showRestHint && next.suggestedAt > next.slot.plannedAt &&
         ` С учётом отдыха начните не раньше ${format(next.suggestedAt, calendar.current.timezone)}.`}</p>}
     {edit ? <>
       {edit === 'schedule' ? <EditSchedule profile={profile} busy={busy} save={save} /> :
