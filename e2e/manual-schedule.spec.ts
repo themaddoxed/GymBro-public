@@ -57,13 +57,13 @@ function calendar(page: Page) {
     return original
   }
 
-  async function revise(time: string, zone = 'Europe/Moscow') {
+  async function revise(time: string, zone = 'Europe/Moscow', planned = '21:00') {
     await at(time)
     await page.goto('/')
     const edit = page.getByRole('button', { name: 'Изменить расписание' })
     await edit.click()
     await page.getByLabel('Часовой пояс').fill(zone)
-    await page.getByLabel('Время занятия 1').fill('21:00')
+    await page.getByLabel('Время занятия 1').fill(planned)
     await click('Сохранить расписание')
     await expect(edit).toBeVisible()
   }
@@ -156,3 +156,97 @@ for (const zone of ['Europe/Moscow', 'Asia/Tokyo']) {
     expect(after.slots).toMatchObject([{ id: original.id, linkedSessionId: null, status: 'missed', timezone: zone }])
   })
 }
+
+async function verifyResult(page: Page, expected: ScheduleSlot, time: string, count: number) {
+  await page.goto('/progress')
+  await page.reload()
+  await expect(page.getByText(/Начато по расписанию/)).toBeVisible()
+  const { sessions, slots } = await history(page)
+  expect.soft(sessions).toMatchObject([{ slotId: expected.id, startedAt: instant(time) }])
+  expect.soft(slots.filter(slot => slot.linkedSessionId)).toMatchObject([{
+    id: expected.id, plannedAt: expected.plannedAt, scheduleRevisionId: expected.scheduleRevisionId,
+    linkedSessionId: sessions[0].id, status: 'completed',
+  }])
+  expect.soft(slots.filter(slot => slot.status !== 'cancelled')).toHaveLength(count)
+  expect.soft(await page.getByText(/Начато по расписанию/).textContent()).toBe('Начато по расписанию — 1 из ' + count)
+}
+
+for (const early of [true, false]) {
+  test(`early result entered ${early ? 'before' : 'after'} replacing a future time`, async ({ page }) => {
+    const { at, click, record, setup, revise } = calendar(page)
+    const original = await setup('09:00')
+    await at('10:05')
+    const entry = early ? await record('10:00') : undefined
+    await revise('11:00')
+    await at('11:05')
+    const url = entry ?? await record('10:00')
+    await at('22:01')
+    await verifyResult(page, original, '10:00', 1)
+    if (!early) {
+      const replacement = (await history(page)).slots.find(slot => slot.plannedAt === instant('21:00'))!
+      await record('11:00', url)
+      await verifyResult(page, replacement, '11:00', 1)
+      await record('10:59', url)
+      await verifyResult(page, original, '10:59', 1)
+      await page.goto(url)
+      await click('Удалить тренировку')
+      await click('Подтвердить удаление')
+      await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+      await page.reload()
+      await expect(page.getByText('Начато по расписанию — 0 из 1')).toBeVisible()
+      const { slots, sessions } = await history(page)
+      expect(sessions).toEqual([])
+      expect(slots.find(slot => slot.id === original.id)).toMatchObject({ status: 'cancelled', linkedSessionId: null })
+      expect(slots.filter(slot => slot.status !== 'cancelled')).toMatchObject([
+        { id: replacement.id, status: 'missed', linkedSessionId: null },
+      ])
+    }
+  })
+
+  test(`correction ${early ? 'before' : 'after'} replacing the intermediate time`, async ({ page }) => {
+    const { at, click, record, setup, revise } = calendar(page)
+    const original = await setup('18:00')
+    await revise('20:00')
+    const middle = (await history(page)).slots.find(slot => slot.plannedAt === instant('21:00'))!
+    await at('20:05')
+    const url = await record('19:00')
+    await at('20:10')
+    if (early) await record('20:05', url)
+    await revise('20:30', 'Europe/Moscow', '22:00')
+    await at('20:35')
+    if (!early) await record('20:05', url)
+    await at('22:01')
+    await verifyResult(page, middle, '20:05', 2)
+    await record('19:00', url)
+    await verifyResult(page, original, '19:00', 1)
+    await record('20:05', url)
+    await verifyResult(page, middle, '20:05', 2)
+    await page.goto(url)
+    await click('Удалить тренировку')
+    await click('Подтвердить удаление')
+    await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+    await page.reload()
+    await expect(page.getByText('Начато по расписанию — 0 из 2')).toBeVisible()
+    const { sessions, slots } = await history(page)
+    expect(sessions).toEqual([])
+    expect(slots.filter(slot => slot.status !== 'cancelled')).toHaveLength(2)
+    expect(slots.every(slot => !slot.linkedSessionId)).toBe(true)
+  })
+}
+
+test('explicit cancellation stays cancelled across a schedule replacement', async ({ page }) => {
+  const { at, click, record, setup, revise } = calendar(page)
+  const original = await setup('09:00')
+  await click('Перенести занятие')
+  await click('Отменить это занятие')
+  await expect(page.getByText(/Ближайшее занятие.*09.12/)).toBeVisible()
+  await revise('11:00')
+  await at('22:01')
+  await record('10:00')
+  await page.goto('/progress')
+  await page.reload()
+  await expect(page.getByText('Начато по расписанию — 0 из 1')).toBeVisible()
+  const { sessions, slots } = await history(page)
+  expect(sessions).toMatchObject([{ slotId: null }])
+  expect(slots.find(slot => slot.id === original.id)).toMatchObject({ status: 'cancelled', linkedSessionId: null })
+})

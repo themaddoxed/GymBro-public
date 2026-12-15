@@ -62,6 +62,14 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
     if (slot.status === 'cancelled') continue
     const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
     if (session && !session.openProfileId) continue
+    // A retrospective link temporarily reopens an automatic cancellation.
+    // Once detached, its replacement is the only scheduled time again.
+    if (!session && slot.supersededAt !== undefined) {
+      slot.linkedSessionId = null
+      slot.status = 'cancelled'
+      changed.add(slot)
+      continue
+    }
     const released = !session && releaseRevision(slot, versions)
     if (released) {
       if (slot.timezone !== released.timezone) slot.movedFromTimezone ??= slot.timezone
@@ -146,6 +154,7 @@ export async function editSchedule(
     const future = state?.slots.filter(slot => editable(slot) || (slot.covered && slot.plannedAt > now)) ?? []
     for (const slot of future) {
       slot.status = 'cancelled'
+      slot.supersededAt = next.effectiveFrom
       if (slot.covered) slot.covered = false
     }
     if (future.length) await db.scheduleSlots.bulkPut(future)
@@ -234,7 +243,12 @@ export async function attachManual(
   // Releasing a retained occurrence updates its calendar for new starts.
   // A correction back to an earlier instant still uses its original calendar.
   const effective = state.versions.filter(version => version.effectiveFrom <= session.startedAt)
-  const slots = state.slots.filter(slot => slot.status !== 'cancelled' || slot.covered).map(slot => {
+  const slots = state.slots.filter(slot => {
+    // Explicit cancellations never participate. An automatic replacement
+    // closes the old occurrence's interval precisely at effectiveFrom.
+    if (slot.supersededAt !== undefined) return session.startedAt < slot.supersededAt
+    return slot.status !== 'cancelled' || slot.covered
+  }).map(slot => {
     if (!slot.retainedRevisionId) return slot
     const origin = state.versions.find(version => version.id === slot.retainedRevisionId)!
     if (origin.effectiveFrom > session.startedAt) return slot

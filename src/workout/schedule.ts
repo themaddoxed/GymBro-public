@@ -18,6 +18,7 @@ export type ScheduleSlot = {
   scheduleRevisionId: string
   retainedRevisionId?: string
   covered?: boolean
+  supersededAt?: number
   timezone: string
   plannedAt: number
   originalLocalDate: string
