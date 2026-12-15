@@ -17,15 +17,22 @@ export type Program = {
   changes: PlanChange[]
 }
 
-export function recommendToday(
-  profile: Profile, calibration: Calibration, readiness: ReadinessState, program: Program, now: number,
-) {
+export function currentPlan(profile: Profile, calibration: Calibration, program: Program) {
   const initial = getProfilePlan(profile, calibration)
   if (initial?.kind !== 'plan') return
   const latest = program.changes.filter(change =>
     change.calibrationId === calibration.id && change.algorithmVersion === algorithmVersion)
     .sort((a, b) => (b.acceptedAt ?? b.dismissedAt!) - (a.acceptedAt ?? a.dismissedAt!))[0]
   const current = latest ? { ...initial, sets: latest.currentSets } : initial
+  return { current, latest }
+}
+
+export function recommendToday(
+  profile: Profile, calibration: Calibration, readiness: ReadinessState, program: Program, now: number,
+) {
+  const active = currentPlan(profile, calibration, program)
+  if (!active) return
+  const { current, latest } = active
   const plan = buildInitialSnapshot(calibration, current, 'preview', 'main')
   const decision = recommendNextPlan({
     history: program.history, calibration, goalReps: profile.goalReps, readiness, plan,

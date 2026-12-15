@@ -1,3 +1,5 @@
+import { canTest, testCalibration } from '../workout/controlTest'
+import { movementStandardId, pullUpId } from '../workout/stageA'
 import { getResult } from '../workout/result'
 import Dexie, { liveQuery, type EntityTable } from 'dexie'
 import {
@@ -9,7 +11,7 @@ import {
 } from '../workout/readiness'
 
 import { isPull, recoveryDeadline, type Decision } from '../workout/progression'
-import { recommendToday, type PlanChange, type Program } from '../workout/recommendation'
+import { currentPlan, recommendToday, type PlanChange, type Program } from '../workout/recommendation'
 
 export const workoutDatabaseVersion = 3
 
@@ -32,6 +34,7 @@ export type Calibration = {
   movementStandardId: string
   recordedAt: number
   sourceSessionId: string | null
+  startingSets?: number[]
 }
 
 export type ReadinessCheck = {
@@ -376,9 +379,13 @@ export class WorkoutRepository {
   }
 
   observeProgram(profileId: string) {
-    const { sessions, setLogs, feedback, recommendations } = this.db
-    return liveQuery(() => this.db.transaction('r', [sessions, setLogs, feedback, recommendations],
-      () => this.readProgram(profileId)))
+    const { profiles, calibrations, sessions, setLogs, feedback, recommendations } = this.db
+    return liveQuery(() => this.db.transaction('r', [profiles, calibrations, sessions, setLogs, feedback, recommendations],
+      async () => {
+        const profile = await profiles.get(profileId)
+        const calibration = profile && await calibrations.get(profile.currentCalibrationId)
+        return { profile, calibration, program: await this.readProgram(profileId) }
+      }))
   }
 
   async decidePlan(profileId: string, proposal: Decision, status: PlanChange['status'], now: number) {
@@ -562,6 +569,7 @@ export class WorkoutRepository {
       const calibration = await calibrations.get(profile.currentCalibrationId)
       if (!calibration || calibration.source !== snapshot.source || calibration.maxReps !== snapshot.maxReps ||
           calibration.movementStandardId !== snapshot.movementStandardId ||
+          JSON.stringify(calibration.startingSets) !== JSON.stringify(snapshot.startingSets) ||
           calibration.recordedAt !== snapshot.recordedAt || calibration.sourceSessionId !== snapshot.sourceSessionId) {
         throw new WorkoutConflictError('Калибровка плана не соответствует профилю')
       }
@@ -577,11 +585,19 @@ export class WorkoutRepository {
       const state = await this.readReadiness(input.profileId)
       requireAvailableLoad(state, input.mode, sets)
       requireCurrentAnswer(state, expectedCount)
-      if (sets.some(set => isPull(set.exerciseId))) {
+      if (input.mode === 'test' || sets.some(set => isPull(set.exerciseId))) {
         const program = await this.readProgram(profile.id)
         const deadline = recoveryDeadline(program.history)
         if (deadline !== null && input.startedAt < deadline) {
           throw new WorkoutConflictError('После последней попытки тяги нужно выдержать 48 часов')
+        }
+        if (input.mode === 'test') {
+          if (!canTest(profile, calibration, state, program.history, input.startedAt) || !input.readinessCheckId ||
+              sets.length !== 1 || firstSet.exerciseId !== pullUpId || firstSet.movementStandardId !== movementStandardId ||
+              firstSet.trackingUnit !== 'reps' || firstSet.targetReps !== null || firstSet.restAfter ||
+              input.planSnapshot.mainSets.length !== 0 || input.planSnapshot.prescriptionKey !== null) {
+            throw new WorkoutConflictError('Проверьте доступность и план контрольного теста')
+          }
         }
         if (input.mode === 'standard' || input.mode === 'quick') {
           const recommendation = recommendToday(profile, calibration, state, program, input.startedAt)
@@ -755,6 +771,9 @@ export class WorkoutRepository {
       if (actual !== null && (!Number.isSafeInteger(actual) || actual < 0)) {
         throw new RangeError('Введите целое неотрицательное значение')
       }
+      if (session.mode === 'test' && (actual === null || (actual > 0 && !formConfirmed))) {
+        throw new WorkoutConflictError('Подтвердите результат по технике подтягиваний')
+      }
       if (actual === null && (formConfirmed || command.performedAt !== undefined)) {
         throw new WorkoutConflictError('Пропущенный подход не содержит результата')
       }
@@ -822,9 +841,10 @@ export class WorkoutRepository {
     feedback?: Omit<Feedback, 'sessionId'>
   }, writeToken?: string | null): Promise<Session> {
     const token = await this.resolveWriteToken(input.sessionId, writeToken)
-    const { sessions, setLogs, timers, feedback, workoutOwners } = this.db
+    const { sessions, setLogs, timers, feedback, workoutOwners, profiles, calibrations, recommendations } = this.db
     let finalized = false
-    const result = await this.db.transaction('rw', [sessions, setLogs, timers, feedback, workoutOwners], async () => {
+    const stores = [sessions, setLogs, timers, feedback, workoutOwners, profiles, calibrations, recommendations]
+    const result = await this.db.transaction('rw', stores, async () => {
       const session = requireSession(await sessions.get(input.sessionId))
       if (session.status !== 'active' && session.status !== 'paused') return toSession(session)
       await this.requireWriteAccess(session.profileId, token)
@@ -834,6 +854,22 @@ export class WorkoutRepository {
       if (session.mode === 'standard' || session.mode === 'quick') {
         const sets = await setLogs.where('sessionId').equals(session.id).toArray()
         status = getResult({ session, sets }).status
+      }
+      if (session.mode === 'test') {
+        const log = await setLogs.get(session.planSnapshot.sets[0].id)
+        status = 'abandoned'
+        if (log?.attempted) {
+          const profile = await profiles.get(session.profileId)
+          if (!profile || profile.currentCalibrationId !== session.planSnapshot.calibration.id ||
+              !input.feedback?.mainBlockEffort || log.sessionId !== session.id) {
+            throw new WorkoutConflictError('Проверьте профиль и оценку контрольного теста')
+          }
+          const current = currentPlan(profile, session.planSnapshot.calibration, await this.readProgram(profile.id))?.current
+          const calibration = testCalibration(log, profile.goalReps, current?.sets)
+          await calibrations.add(calibration)
+          await profiles.put({ ...profile, currentCalibrationId: calibration.id })
+          status = 'completed'
+        }
       }
       if (!status) throw new WorkoutConflictError('Не указан результат тренировки')
       const updated: Session = {
