@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { WorkoutRepository } from '../storage/workoutRepository'
-import { type Workout, WorkoutResult } from './WorkoutResult'
+import { outcomeLabel, type Workout, WorkoutResult } from './WorkoutResult'
 
 export function SavedWorkout() {
   const { sessionId } = useParams()
@@ -50,8 +50,7 @@ function SavedWorkoutView({ sessionId }: { sessionId: string }) {
         )}
         {status === 'ready' && workout?.session.phase === 'summary' && (
           <>
-            <h2>{workout.session.status === 'abandoned' ? 'Тренировка отменена' :
-              workout.session.status === 'completed' ? 'Тренировка завершена' : 'Неполная тренировка'}</h2>
+            <h2>{outcomeLabel(workout.session.status)}</h2>
             <p role="status">Результат сохранён на этом устройстве.</p>
             <WorkoutResult workout={workout} />
             <p className="workout-id">ID тренировки: <code>{workout.session.id}</code></p>

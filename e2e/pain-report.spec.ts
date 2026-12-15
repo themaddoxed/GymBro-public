@@ -338,6 +338,11 @@ test('finishing without a selection preserves the partial result and reopens the
   const confirmed = await readWorkout(page)
   expect(confirmed.sessions).toEqual(saved.sessions)
   expect(confirmed.sets).toEqual(saved.sets)
+  await page.getByRole('link', { name: 'Прогресс' }).click()
+  await page.getByRole('link', { name: /Неполная тренировка/ }).click()
+  await expect(page.getByText('Причина досрочного завершения: боль')).toBeVisible()
+  await expect(page.getByText('Лучший подход на турнике: 0')).toBeVisible()
+  expect(await readWorkout(page)).toEqual(confirmed)
 })
 
 test('overlapping restrictions require explicit individual release and survive a ready check', async ({ page }) => {
