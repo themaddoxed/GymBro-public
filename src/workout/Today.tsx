@@ -103,7 +103,11 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const template = choice?.checkCount === readiness.checkCount ? choice.template : undefined
   const [restSaved, setRestSaved] = useState(false)
   const [program, setProgram] = useState<Program>()
-  const [effort, setEffort] = useState<Feedback['mainBlockEffort']>()
+  const [effortDraft, setEffortDraft] = useState<{
+    sessionId: string
+    revision: number
+    value: Feedback['mainBlockEffort']
+  }>()
   const [reason, setReason] = useState('')
   const [finishingEarly, setFinishingEarly] = useState(false)
   const [busy, setBusy] = useState(false)
@@ -450,6 +454,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     if (phase === 'summary') return <button type="button" onClick={() => showSummary(id)}>Открыть сохранённый результат</button>
 
     if (phase === 'feedback' || ending) {
+      const effort = effortDraft?.sessionId === id && effortDraft.revision === revision ? effortDraft.value : undefined
       const heading = confirmed === planSnapshot.sets.length ? 'Все подходы подтверждены' : 'Подходы завершены'
       return (
         <>
@@ -464,7 +469,9 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           {current.sets.some(set => set.exerciseId === pullUpId && set.attempted) &&
             <label className="workout-form">Как дались подтягивания?
               <select value={effort ?? ''} disabled={blocked} style={scheduleSelectStyle}
-                onChange={event => setEffort(event.target.value as Feedback['mainBlockEffort'])}>
+                onChange={event => setEffortDraft({
+                  sessionId: id, revision, value: event.target.value as Feedback['mainBlockEffort'],
+                })}>
                 <option value="" disabled>Без оценки</option>
                 <option value="easy">Легко</option>
                 <option value="normal">Нормально</option>
@@ -486,7 +493,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
             showSummary(result.id)
           })}>Сохранить итог</button>
           {finishingEarly && <button type="button" className="secondary" disabled={blocked}
-            onClick={() => { setFinishingEarly(false); setIssue(undefined) }}>
+            onClick={() => { setFinishingEarly(false); setEffortDraft(undefined); setIssue(undefined) }}>
             {draft ? 'Вернуться к выбору' : session.status === 'paused' ? 'Вернуться к паузе' : 'Продолжить тренировку'}
           </button>}
         </>

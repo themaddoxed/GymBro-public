@@ -114,20 +114,50 @@ for (const accept of [true, false]) {
   })
 }
 
+async function completeBlock(page: Page, time: number, cancelEarly = false) {
+  for (const action of ['Начать', 'Готов', 'Разминка выполнена']) await button(page, action).click()
+  for (let i = 0; i < 5; i++) {
+    if (i) {
+      await expect(page.getByRole('timer')).toBeVisible()
+      time += 120_000
+      await at(page, time)
+      await button(page, 'Можно начинать').click()
+    }
+    await enter(page, 1, true)
+    if (i === 0 && cancelEarly) {
+      await expect(page.getByRole('timer')).toBeVisible()
+      await button(page, 'Завершить досрочно').click()
+      await page.getByLabel(/Как дались подтягивания/).selectOption('easy')
+      await button(page, 'Продолжить тренировку').click()
+    }
+  }
+  return time
+}
+
+test('cancelled early finish only counts effort selected again for the completed block', async ({ page }) => {
+  await setup(page)
+  let time = start
+  for (const rateAgain of [false, true]) {
+    time = await completeBlock(page, time, true)
+    const effort = page.getByLabel(/Как дались подтягивания/)
+    await expect.soft(effort).toHaveValue('')
+    if (rateAgain) await effort.selectOption('easy')
+    await save(page)
+    await expect(page.getByText('Время для восстановления')).toBeVisible()
+    const { feedback } = await read(page)
+    expect.soft(feedback.map(row => row.mainBlockEffort)).toEqual(rateAgain ? ['easy'] : [])
+    time += recovery
+    await at(page, time)
+  }
+  await expect(page.getByText('5 подходов по 1 повторению')).toBeVisible()
+  await expect(button(page, 'Начать')).toBeEnabled()
+})
+
 test('explicit form and effort produce an increase and the short option uses the accepted vector', async ({ page }) => {
   await setup(page)
   let time = start
   for (let block = 0; block < 2; block++) {
-    for (const action of ['Начать', 'Готов', 'Разминка выполнена']) await button(page, action).click()
-    for (let i = 0; i < 5; i++) {
-      if (i) {
-        await expect(page.getByRole('timer')).toBeVisible()
-        time += 120_000
-        await at(page, time)
-        await button(page, 'Можно начинать').click()
-      }
-      await enter(page, 1, true)
-    }
+    time = await completeBlock(page, time)
     await page.getByLabel(/Как дались подтягивания/).selectOption('easy')
     await save(page)
     await expect(page.getByText('Время для восстановления')).toBeVisible()
