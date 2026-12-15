@@ -1,7 +1,7 @@
 import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
 import { checkSchedule, readInitialSchedule, workoutLocalDate, type ScheduleSlot as WeeklyTime } from '../workout/stageA'
 import {
-  availableSlot, hasSlotAttempt, horizon, localInstant, occurrences, slotDate, slotStart, type ScheduleRevision, type ScheduleSlot,
+  availableSlot, hasSlotAttempt, horizon, localInstant, matchesSlotDay, occurrences, slotDate, slotStart, type ScheduleRevision, type ScheduleSlot,
 } from '../workout/schedule'
 
 export type ScheduleEdit =
@@ -199,14 +199,18 @@ export async function attachManual(
 ) {
   const state = await materialize(db, profile, now, null)
   if (!state) return
-  if (previous?.localDate === session.localDate) {
+  // Editing only the sets must not claim a slot freed by another entry.
+  if (previous && !previous.slotId && previous.startedAt === session.startedAt) return
+  const slots = state.slots.filter(slot => slot.status !== 'cancelled' &&
+    matchesSlotDay(slot, session.startedAt, session.timezoneAtStart, session.localDate))
+  // A time-only edit can cross midnight in the occurrence's timezone.
+  if (previous?.slotId && slots.some(slot => slot.id === previous.slotId)) {
     session.slotId = previous.slotId
     return
   }
   if (previous?.slotId) {
     await finishSlot(db, { ...previous, endedAt: now }, false, null)
   }
-  const slots = state.slots.filter(slot => slotDate(slot) === session.localDate && slot.status !== 'cancelled')
   if (slots.some(slot => slot.linkedSessionId) || await hasOtherSession(db, session)) return
   const current = slots.filter(slot => slot.scheduleRevisionId === state.current.id)
   const candidate = (current.length ? current : slots).sort((a, b) => a.plannedAt - b.plannedAt)[0]

@@ -605,7 +605,7 @@ for (const [date, offset] of [['2027-01-26', 7], ['2027-02-02', 8]] as const) {
   })
 }
 
-async function recordManual(page: Page, plannedAt: number) {
+async function recordManual(page: Page, plannedAt: number, edit = false) {
   // The manual form uses the browser's local clock, even for a Moscow schedule.
   const [date, time] = await page.evaluate(at => {
     const local = new Date(at)
@@ -615,8 +615,8 @@ async function recordManual(page: Page, plannedAt: number) {
       [pad(local.getHours()), pad(local.getMinutes())].join(':'),
     ]
   }, plannedAt)
-  await page.goto('/progress')
-  await button(page, 'Добавить выполненное вручную').click()
+  if (!edit) await page.goto('/progress')
+  await button(page, edit ? 'Исправить запись' : 'Добавить выполненное вручную').click()
   await page.getByLabel('Дата выполнения').fill(date)
   await page.getByLabel(/Время выполнения/).fill(time)
   await page.getByRole('spinbutton').fill('3')
@@ -637,7 +637,7 @@ test('one slot per day, even for two manual entries, and deletion releases only 
     Date.parse('2026-12-07T16:00Z'), Date.parse('2026-12-07T16:30Z'),
   ])
   const url = await recordManual(page, first.plannedAt)
-  await recordManual(page, second.plannedAt)
+  const secondUrl = await recordManual(page, second.plannedAt)
   await page.goto('/progress')
   await expect(page.getByText('Начато по расписанию — 1 из 2')).toBeVisible()
   await expect(page.getByText(/Уровень .* · 0 XP/)).toBeVisible()
@@ -656,6 +656,9 @@ test('one slot per day, even for two manual entries, and deletion releases only 
   const after = await read(page)
   expect(after.slots.slice(0, 2)).toEqual([first, second])
   expect(after.sessions).toMatchObject([{ slotId: null }])
+  await page.goto(secondUrl)
+  await recordManual(page, second.plannedAt, true)
+  expect((await read(page)).sessions).toMatchObject([{ slotId: null }])
 })
 
 test('corrections recompute the linked result and daily award, a missed day changes neither', async ({ page }) => {
@@ -965,5 +968,41 @@ for (const changeAt of ['2026-12-06T16:00Z', '2026-12-06T16:01Z']) {
     const { sessions, slots } = await read(page)
     expect(sessions).toMatchObject([{ slotId: null, localDate: '2026-12-07' }])
     expect(slots.find(slot => slot.id === original.id)).toEqual({ ...original, status: 'missed' })
+  })
+}
+
+for (const [fromTokyo, shorter] of [[true, false], [true, true], [false, false]]) {
+  const tokyo = 'Asia/Tokyo'
+  const moscow = 'Europe/Moscow'
+  const zone = fromTokyo ? tokyo : moscow
+  test(`manual history checks both dates after leaving ${zone} for ${shorter ? 2 : 3} days per week`, async ({ page }) => {
+    await setup(page, '2026-12-07T08:00Z')
+    await page.getByLabel('Часовой пояс').fill(zone)
+    await save(page)
+    const { slots: [original] } = await read(page)
+    await at(page, '2026-12-07T16:01Z')
+    await button(page, 'Изменить расписание').click()
+    await page.getByLabel('Часовой пояс').fill(fromTokyo ? moscow : tokyo)
+    if (shorter) {
+      await page.getByLabel('Занятий в неделю').selectOption('2')
+      await page.getByLabel('День занятия 1').selectOption('3')
+      await page.getByLabel('День занятия 2').selectOption('5')
+    }
+    await button(page, 'Сохранить расписание').click()
+    await expect(button(page, 'Изменить расписание')).toBeVisible()
+    await at(page, '2026-12-07T16:02Z')
+    const times = shorter ? ['14:59', '15:00', '14:59'] : fromTokyo ? ['16:02', '14:59'] : ['14:59']
+    for (const [i, time] of times.entries()) {
+      const startedAt = Date.parse(`2026-12-07T${time}Z`)
+      await recordManual(page, startedAt, i > 0)
+      await page.reload()
+      await expect(button(page, 'Исправить запись')).toBeVisible()
+      const { sessions, slots } = await read(page)
+      const linked = fromTokyo && time === '14:59'
+      expect.soft(sessions).toMatchObject([{ startedAt, localDate: '2026-12-07', slotId: linked ? original.id : null }])
+      expect.soft(slots.find(slot => slot.id === original.id)).toEqual({
+        ...original, status: linked ? 'completed' : 'missed', linkedSessionId: linked ? sessions[0].id : null,
+      })
+    }
   })
 }

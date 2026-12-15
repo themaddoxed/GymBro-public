@@ -74,6 +74,12 @@ export function slotStart(slot: ScheduleSlot, eligibleAfter: number | null) {
     workoutLocalDate(eligibleAfter, slot.timezone) === slotDate(slot) ? eligibleAfter : slot.plannedAt
 }
 
+// Given a matching date label, both instants must also fall on that day in both calendars.
+export function matchesSlotDay(slot: ScheduleSlot, startedAt: number, timezone: string, date: string) {
+  return slotDate(slot) === date && (slot.timezone === timezone ||
+    (workoutLocalDate(slot.plannedAt, timezone) === date && workoutLocalDate(startedAt, slot.timezone) === date))
+}
+
 export function availableSlot(
   slots: ScheduleSlot[], revision: ScheduleRevision, now: number, eligibleAfter: number | null,
 ) {
@@ -86,9 +92,7 @@ export function availableSlot(
     const date = slotDate(item)
     // A late start must still be on the planned day in both calendars.
     if (item.scheduleRevisionId !== revision.id) {
-      if (date !== today || replacedToday) return false
-      if (item.timezone !== revision.timezone &&
-        (workoutLocalDate(item.plannedAt, revision.timezone) !== today || workoutLocalDate(now, item.timezone) !== date)) return false
+      if (replacedToday || !matchesSlotDay(item, now, revision.timezone, today)) return false
     }
     return date >= earliest && !taken.has(date)
   }).sort((a, b) => a.plannedAt - b.plannedAt)[0]
