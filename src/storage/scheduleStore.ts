@@ -43,6 +43,13 @@ function reservedDates(slot: ScheduleSlot, versions: ScheduleRevision[]) {
   return dates
 }
 
+function scheduledSlot(version: ScheduleRevision, occurrence: Pick<ScheduleSlot, 'originalLocalDate' | 'plannedAt'>): ScheduleSlot {
+  return {
+    ...occurrence, id: crypto.randomUUID(), scheduleId: version.scheduleId, scheduleRevisionId: version.id,
+    timezone: version.timezone, movedFrom: null, linkedSessionId: null, status: 'planned',
+  }
+}
+
 // All calls run inside the caller's write transaction. Only the latest
 // revision can grow. Its predecessor is filled up to the change first.
 export async function materialize(db: WorkoutDatabase, profile: Profile, now: number, eligibleAfter: number | null) {
@@ -105,11 +112,7 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
       .flatMap(slot => reservedDates(slot, versions)))
     for (const occurrence of occurrences(current, through)) {
       if (filledDates.has(occurrence.originalLocalDate)) continue
-      const slot: ScheduleSlot = {
-        ...occurrence, id: crypto.randomUUID(), scheduleId: profile.id, scheduleRevisionId: current.id,
-        timezone: current.timezone, movedFrom: null, linkedSessionId: null,
-        status: 'planned',
-      }
+      const slot = scheduledSlot(current, occurrence)
       slot.status = expired(slot, now, eligibleAfter)
       slots.push(slot)
       changed.add(slot)
@@ -231,6 +234,41 @@ export async function finishSlot(db: WorkoutDatabase, session: Session, attempte
   await db.scheduleSlots.put(slot)
 }
 
+// A completed future slot reserves its day when the schedule changes. If
+// a correction crosses that change, materialize the skipped alternatives
+// for this day only, without moving the original or replaying other dates.
+async function restoreAlternatives(
+  db: WorkoutDatabase, slots: ScheduleSlot[], versions: ScheduleRevision[], previous: Session, session: Session,
+) {
+  const original = slots.find(slot => slot.id === previous.slotId)
+  if (!original || original.supersededAt !== undefined || !matchesSlotDay(
+    original, session.startedAt, session.timezoneAtStart, session.localDate,
+  )) return
+  const later = versions.slice(versions.findIndex(version => version.id === original.scheduleRevisionId) + 1)
+  if (!later.length || later[0].effectiveFrom >= original.plannedAt || later[0].effectiveFrom > session.startedAt) return
+  const replacements: ScheduleSlot[] = []
+  let eligible = false
+  for (const [index, version] of later.entries()) {
+    if (workoutLocalDate(version.effectiveFrom, version.timezone) !== session.localDate) break
+    if (slots.some(slot => slot.scheduleRevisionId === version.id && slot.originalLocalDate === session.localDate)) break
+    const next = later[index + 1]
+    for (const occurrence of occurrences({ ...version, through: null }, session.localDate)) {
+      const slot = scheduledSlot(version, occurrence)
+      if (next && next.effectiveFrom < slot.plannedAt) {
+        slot.supersededAt = next.effectiveFrom
+        slot.status = 'cancelled'
+      }
+      if (version.effectiveFrom <= session.startedAt && (slot.supersededAt === undefined || session.startedAt < slot.supersededAt) &&
+          matchesSlotDay(slot, session.startedAt, session.timezoneAtStart, session.localDate)) eligible = true
+      replacements.push(slot)
+    }
+  }
+  if (!eligible) return
+  original.supersededAt = later[0].effectiveFrom
+  await db.scheduleSlots.bulkPut([original, ...replacements])
+  slots.push(...replacements)
+}
+
 // A retrospective entry uses the occurrence on the recorded local date,
 // including a retained occurrence from an earlier schedule revision.
 export async function attachManual(
@@ -240,6 +278,12 @@ export async function attachManual(
   if (!state) return
   // Editing only the sets must not claim a slot freed by another entry.
   if (previous && !previous.slotId && previous.startedAt === session.startedAt) return
+  // The linked workout owns its day even when its old slot is no
+  // longer eligible. A second unplanned entry cannot displace it.
+  const ownsDay = previous?.slotId && previous.localDate === session.localDate
+  if (ownsDay && previous.startedAt !== session.startedAt) {
+    await restoreAlternatives(db, state.slots, state.versions, previous, session)
+  }
   // Releasing a retained occurrence updates its calendar for new starts.
   // A correction back to an earlier instant still uses its original calendar.
   const effective = state.versions.filter(version => version.effectiveFrom <= session.startedAt)
@@ -269,7 +313,7 @@ export async function attachManual(
     await finishSlot(db, { ...previous, endedAt: now }, false, null)
   }
   if (slots.some(slot => slot.linkedSessionId && slot.id !== previous?.slotId) ||
-      (!previousOnDay && await hasOtherSession(db, session))) return
+      (!ownsDay && await hasOtherSession(db, session))) return
   const candidate = candidates.sort((a, b) => a.plannedAt - b.plannedAt)[0]
   if (!candidate) return
   session.slotId = candidate.id
