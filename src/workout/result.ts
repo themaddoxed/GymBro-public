@@ -3,7 +3,9 @@ import { pullUpId } from './stageA'
 
 export function getResult({ session, sets }: { session: Session; sets: SetLog[] }) {
   const saved = new Map(sets.map(set => [set.id, set]))
-  const rows = session.planSnapshot.sets.map(({ id, exerciseId, ordinal, trackingUnit, targetReps, targetSeconds }) => {
+  const planned = session.mode === 'manual' && session.phase === 'summary'
+    ? [...sets].sort((a, b) => a.ordinal - b.ordinal) : session.planSnapshot.sets
+  const rows = planned.map(({ id, exerciseId, ordinal, trackingUnit, targetReps, targetSeconds }) => {
     const log = saved.get(id)
     const attempt = log?.status === 'done' && log.attempted ? log : undefined
     const skipped = log?.status === 'skipped'

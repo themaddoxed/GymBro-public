@@ -6,7 +6,7 @@ import type { ReadinessState } from './readiness'
 export type PlanChange = Decision & {
   id: string
   profileId: string
-  status: 'accepted' | 'dismissed'
+  status: 'accepted' | 'dismissed' | 'invalidated'
   acceptedAt: number | null
   dismissedAt: number | null
   currentSets: number[]
@@ -21,7 +21,7 @@ export function currentPlan(profile: Profile, calibration: Calibration, program:
   const initial = getProfilePlan(profile, calibration)
   if (initial?.kind !== 'plan') return
   const latest = program.changes.filter(change =>
-    change.calibrationId === calibration.id && change.algorithmVersion === algorithmVersion)
+    change.status !== 'invalidated' && change.calibrationId === calibration.id && change.algorithmVersion === algorithmVersion)
     .sort((a, b) => (b.acceptedAt ?? b.dismissedAt!) - (a.acceptedAt ?? a.dismissedAt!))[0]
   const current = latest ? { ...initial, sets: latest.currentSets } : initial
   return { current, latest }
