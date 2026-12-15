@@ -583,11 +583,32 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     const extrasBlocked = optionalBlock.some(({ exercise }) => isRestrictedExercise(exercise.id, blockedExerciseIds))
     const selected = template === 'test' ? testAvailable : template && planForStart && supportsPullUps(profile) &&
       (template !== 'withExtras' || !extrasBlocked)
+    const pending = recommendation?.decision
+    const planComparison = recommendation && pending?.nextSets &&
+      (pending.action === 'increase' || pending.action === 'decrease') && (
+        <>
+          <p>{pending.reason}</p>
+          <p>Текущий план — {recommendation.current.sets.join(' · ')}</p>
+          <p>Предлагаем — {pending.nextSets.join(' · ')}</p>
+        </>
+      )
+    const choosePlan = (accept: boolean, nextTemplate?: WorkoutTemplate) => run(async () => {
+      if (!pending) return
+      await repository.decidePlan(profile.id, pending, accept ? 'accepted' : 'dismissed', Date.now())
+      if (nextTemplate) askReadiness(nextTemplate)
+    })
     if (selected && choice?.tired) return (
       <>
         <h2 ref={choiceHeading} tabIndex={-1}>Хотите отдохнуть?</h2>
         <p>При выборе отдыха сохраним отметку «Устал». Тренировка не начнётся.</p>
         <button type="button" disabled={busy} onClick={confirmRest}>Отдохнуть</button>
+        {planComparison && restrictions.length === 0 && <>
+          <p>Для короткой тренировки на 5–7 минут выберите план. После разминки выполните первые два подхода.</p>
+          {planComparison}
+          <button type="button" disabled={busy} onClick={() => choosePlan(true)}>Принять предложенный план</button>
+          <button type="button" className="secondary" disabled={busy}
+            onClick={() => choosePlan(false)}>Оставить прежний план</button>
+        </>}
         {quick && restrictions.length === 0 && <>
           {quick}
           <button type="button" className="secondary" disabled={busy} onClick={confirmReadiness}>Начать короткую</button>
@@ -649,16 +670,10 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     )
     if (!decision.nextSets) return <p>{decision.reason}</p>
     if (decision.action === 'increase' || decision.action === 'decrease') {
-      const choosePlan = (accept: boolean, template: WorkoutTemplate) => run(async () => {
-        await repository.decidePlan(profile.id, decision, accept ? 'accepted' : 'dismissed', Date.now())
-        askReadiness(template)
-      })
       return (
         <>
           <h2>Изменить план подтягиваний?</h2>
-          <p>{decision.reason}</p>
-          <p>Текущий план — {plan.sets.join(' · ')}</p>
-          <p>Предлагаем — {decision.nextSets.join(' · ')}</p>
+          {planComparison}
           <p>Обычная тренировка без дополнений или короткая на 5–7 минут с первыми двумя подходами.
             Отдых — {plan.restSeconds} секунд. После выбора плана подтвердите самочувствие.</p>
           <button type="button" disabled={busy} onClick={() => choosePlan(true, 'main')}>Принять и начать</button>

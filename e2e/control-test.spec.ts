@@ -31,12 +31,13 @@ async function read(page: Page) {
     })
     const db = await get(indexedDB.open('gymbro'))
     try {
-      const tx = db.transaction(['profiles', 'calibrations', 'sessions', 'setLogs'])
-      const [[profile], calibrations, sessions, sets] = await Promise.all([
+      const tx = db.transaction(['profiles', 'calibrations', 'sessions', 'setLogs', 'readinessChecks'])
+      const [[profile], calibrations, sessions, sets, checks] = await Promise.all([
         get<Profile[]>(tx.objectStore('profiles').getAll()), get<Calibration[]>(tx.objectStore('calibrations').getAll()),
         get<Session[]>(tx.objectStore('sessions').getAll()), get<SetLog[]>(tx.objectStore('setLogs').getAll()),
+        get<{ id: string; readiness: string }[]>(tx.objectStore('readinessChecks').getAll()),
       ])
-      return { profile, calibrations, sessions, sets, current: calibrations.find(c => c.id === profile.currentCalibrationId) }
+      return { profile, checks, calibrations, sessions, sets, current: calibrations.find(c => c.id === profile.currentCalibrationId) }
     } finally { db.close() }
   })
 }
@@ -183,6 +184,36 @@ test('fatigue switches the voluntary test to a short session without recalibrati
   await expect(page.getByRole('heading', { name: 'Подход 1 из 2' })).toBeVisible()
   expect((await read(page)).sessions).toMatchObject([{ mode: 'quick' }])
 })
+
+for (const [action, sets] of [
+  ['Принять предложенный план', [4, 3]],
+  ['Оставить прежний план', [4, 4]],
+] as const) {
+  test(`fatigue after a break preserves readiness through plan choice: ${action}`, async ({ page }) => {
+    await setup(page)
+    await visit(page, start + period)
+    await attempt(page, 8)
+    await save(page)
+    const previous = await read(page)
+    await visit(page, start + 2 * period)
+    await offer(page).click()
+    await button(page, 'Устал').click()
+    await expect(button(page, 'Отдохнуть')).toBeVisible()
+    await expect(page.getByText('Предлагаем — 4 · 3 · 3 · 3 · 3')).toBeVisible()
+    await expect(button(page, 'Начать короткую')).toHaveCount(0)
+    await button(page, action).click()
+    await button(page, 'Начать короткую').click()
+    await button(page, 'Разминка выполнена').click()
+    await expect(page.getByRole('heading', { name: 'Подход 1 из 2' })).toBeVisible()
+    const result = await read(page)
+    expect(result.calibrations).toEqual(previous.calibrations)
+    expect(result.current).toEqual(previous.current)
+    expect(result.sessions).toHaveLength(2)
+    const quick = result.sessions.find(session => session.mode === 'quick')
+    expect(quick?.planSnapshot.mainSets).toEqual(sets)
+    expect(result.checks.find(check => check.id === quick?.readinessCheckId)?.readiness).toBe('tired')
+  })
+}
 
 test('interrupted final save is atomic and retry creates only one new calibration', async ({ page }) => {
   await setup(page)
