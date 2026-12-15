@@ -336,3 +336,73 @@ test('a stale start cannot bypass recovery for any pull mode after a late save',
   expect(result.errors).toEqual(Array(4).fill('После последней попытки тяги нужно выдержать 48 часов'))
   expect(result.next).toBe('quick')
 })
+
+test('five strict singles, replayed completion and edits derive one campaign balance', async ({ page }) => {
+  const click = async (...names: string[]) => {
+    for (const name of names) await page.getByRole('button', { name, exact: true }).click()
+  }
+  await openHarness(page)
+  await page.clock.setFixedTime(sample.time)
+  await page.goto('/')
+  await click('Настроить профиль')
+  await page.getByLabel(/Текущий максимум/).fill('3')
+  await click('Сохранить профиль', 'Начать', 'Готов', 'Разминка выполнена')
+  for (let i = 0; i < 5; i++) {
+    if (i) {
+      await expect(page.getByRole('timer')).toBeVisible()
+      await page.clock.setFixedTime(sample.time + i * 120_000)
+      await click('Можно начинать')
+    }
+    await page.getByRole('spinbutton').fill('1')
+    await page.getByLabel('Подтверждаю технику подтягиваний').check()
+    await click('Подтвердить подход')
+  }
+  await click('Сохранить итог')
+  await expect(page.getByText('Лучший подход на турнике: 1')).toBeVisible()
+  await expect(page.getByText('Всего повторений: 5')).toBeVisible()
+  const reward = (xp: number) => page.getByText('За тренировку начислено ' + xp + ' XP.')
+  await expect(reward(100)).toBeVisible()
+  const url = page.url()
+  const replay = await page.evaluate(async modulePath => {
+    const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+    const repository = new api.WorkoutRepository()
+    try {
+      const sessionId = location.pathname.split('/').pop()!
+      const before = await repository.readSummary(sessionId)
+      const repeated = await repository.finalizeSession({
+        sessionId, expectedRevision: 0, status: 'abandoned', endedAt: Date.now() + 1000,
+      })
+      return { before, repeated, after: await repository.readSummary(sessionId) }
+    } finally { repository.close() }
+  }, modulePath)
+  expect(replay.repeated).toEqual(replay.before?.session)
+  expect(replay.after).toEqual(replay.before)
+  await page.reload()
+  await expect(reward(100)).toBeVisible()
+  const progress = async (xp: number, volume: number, best: number, five: boolean, ten: boolean) => {
+    await page.goto('/progress')
+    await expect(page.getByText('Уровень 1 · ' + xp + ' XP', { exact: true })).toBeVisible()
+    await expect(page.getByText('Всего подтягиваний: ' + volume, { exact: true })).toBeVisible()
+    await expect(page.getByText('Рекорд за один подход с подтверждённой техникой: ' + best)).toBeVisible()
+    await expect(page.getByRole('list', { name: 'История тренировок' }).getByRole('link')).toHaveCount(1)
+    for (const [threshold, earned] of [[5, five], [10, ten]] as const) {
+      const row = page.getByRole('listitem').filter({ hasText: threshold + ' строгих подтягиваний за подход' })
+      await expect(row.locator('strong')).toHaveText(earned ? 'Получено' : 'Пока закрыто')
+    }
+    await page.goto(url)
+  }
+  await progress(100, 5, 1, false, false)
+  for (const reps of [10, 5, 0]) {
+    await click('Исправить запись')
+    await page.getByRole('spinbutton').first().fill(String(reps))
+    await click('Проверить запись', 'Подтвердить сохранение')
+    const xp = reps ? 100 : 20
+    await expect(page.getByText('Всего повторений: ' + (reps + 4))).toBeVisible()
+    await expect(reward(xp)).toBeVisible()
+    await progress(xp, reps + 4, reps || 1, reps >= 5, reps >= 10)
+  }
+  await click('Удалить тренировку', 'Подтвердить удаление')
+  await expect(page.getByText('Уровень 1 · 0 XP')).toBeVisible()
+  await expect(page.getByRole('listitem').filter({ hasText: 'Первая сохранённая тренировка' }))
+    .toContainText('Пока закрыто')
+})
