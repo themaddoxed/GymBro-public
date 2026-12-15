@@ -1,3 +1,4 @@
+import { HistoryEditor } from './HistoryEditor'
 import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { WorkoutRepository } from '../storage/workoutRepository'
@@ -53,6 +54,11 @@ function SavedWorkoutView({ sessionId }: { sessionId: string }) {
             <h2>{outcomeLabel(workout.session.status)}</h2>
             <p role="status">Результат сохранён на этом устройстве.</p>
             <WorkoutResult workout={workout} />
+            {workout.session.mode === 'manual' && <p>За ручную запись начислено 0 XP.</p>}
+            <HistoryEditor profileId={workout.session.profileId} workout={workout} onEdited={() => {
+              setStatus('loading')
+              setAttempt(value => value + 1)
+            }} />
             <p className="workout-id">ID тренировки: <code>{workout.session.id}</code></p>
           </>
         )}

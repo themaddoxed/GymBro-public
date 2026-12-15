@@ -24,7 +24,7 @@ export function testSnapshot(calibration: Calibration, sessionId: string): PlanS
   }
 }
 
-function isControlResult(set: SetLog): set is SetLog & { actualReps: number; performedAt: number } {
+export function isControlResult(set: SetLog): set is SetLog & { actualReps: number; performedAt: number } {
   return readinessExerciseId(set.exerciseId) === pullUpId && set.movementStandardId === movementStandardId &&
     set.status === 'done' && set.attempted && set.performedAt !== null && set.trackingUnit === 'reps' &&
     set.actualReps !== null && (set.formConfirmed || set.actualReps === 0)

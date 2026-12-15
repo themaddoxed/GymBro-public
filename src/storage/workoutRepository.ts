@@ -1,3 +1,4 @@
+import { correctedSets, manualWorkout, recalibrate, type Correction, type Entry } from '../workout/history'
 import { canTest, testCalibration } from '../workout/controlTest'
 import { movementStandardId, pullUpId } from '../workout/stageA'
 import { getResult } from '../workout/result'
@@ -11,7 +12,7 @@ import {
 } from '../workout/readiness'
 
 import { isPull, recoveryDeadline, type Decision } from '../workout/progression'
-import { currentPlan, recommendToday, type PlanChange, type Program } from '../workout/recommendation'
+import { currentPlan, recommendToday, type PlanChange } from '../workout/recommendation'
 
 export const workoutDatabaseVersion = 3
 
@@ -362,7 +363,7 @@ export class WorkoutRepository {
     return summarizeReadiness(checks)
   }
 
-  private async readProgram(profileId: string): Promise<Program> {
+  private async readProgram(profileId: string) {
     const { sessions, setLogs, feedback, recommendations } = this.db
     const closed = await sessions.where('profileId').equals(profileId)
       .filter(session => session.phase === 'summary').toArray()
@@ -388,7 +389,7 @@ export class WorkoutRepository {
       }))
   }
 
-  async decidePlan(profileId: string, proposal: Decision, status: PlanChange['status'], now: number) {
+  async decidePlan(profileId: string, proposal: Decision, status: 'accepted' | 'dismissed', now: number) {
     const { profiles, calibrations, sessions, setLogs, feedback, recommendations, readinessChecks } = this.db
     await this.db.transaction('rw', [profiles, calibrations, sessions, setLogs, feedback, recommendations, readinessChecks], async () => {
       const profile = await profiles.get(profileId)
@@ -650,12 +651,91 @@ export class WorkoutRepository {
   }
 
   observeHistory() {
-    return liveQuery(async () => {
+    const { profiles, sessions, setLogs, feedback, recommendations } = this.db
+    return liveQuery(() => this.db.transaction('r', [profiles, sessions, setLogs, feedback, recommendations], async () => {
       const profile = await this.getProfile()
-      if (!profile) return []
-      const closed = await this.db.sessions.where('profileId').equals(profile.id)
-        .filter(session => session.phase === 'summary').toArray()
-      return closed.map(toSession).sort((a, b) => b.startedAt - a.startedAt || b.id.localeCompare(a.id))
+      if (!profile) return { profile, workouts: [] }
+      const { history } = await this.readProgram(profile.id)
+      const workouts = history.map(({ session, sets }) => ({ session: toSession(session), sets }))
+        .sort((a, b) => b.session.startedAt - a.session.startedAt || b.session.id.localeCompare(a.session.id))
+      return { profile, workouts }
+    }))
+  }
+
+  async changeHistory(command:
+    | { action: 'add'; profileId: string; entry: Entry }
+    | ({ id: string; revision: number } & (
+        | { action: 'manual'; entry: Entry }
+        | { action: 'correct'; changes: Correction[] }
+        | { action: 'delete' }
+      ))
+  ) {
+    const { profiles, calibrations, sessions, setLogs, timers, feedback, recommendations } = this.db
+    const stores = [profiles, calibrations, sessions, setLogs, timers, feedback, recommendations]
+    return this.db.transaction('rw', stores, async () => {
+      const now = Date.now()
+      const profile = await this.getProfile()
+      const calibration = profile && await calibrations.get(profile.currentCalibrationId)
+      if (!profile || !calibration) throw new WorkoutConflictError('Сначала настройте профиль')
+      let previous: Session | undefined
+      if (command.action === 'add') {
+        if (profile.id !== command.profileId) throw new WorkoutConflictError('Профиль изменился')
+      } else {
+        previous = requireSession(await sessions.get(command.id))
+        requireRevision(previous, command.revision)
+        if (previous.profileId !== profile.id || previous.phase !== 'summary' ||
+            (command.action !== 'delete' && (command.action === 'manual') !== (previous.mode === 'manual'))) {
+          throw new WorkoutConflictError('Изменение этой тренировки недоступно')
+        }
+      }
+      let id: string | undefined
+      if (command.action === 'delete') {
+        await setLogs.where('sessionId').equals(command.id).delete()
+        await feedback.delete(command.id)
+        await timers.delete(command.id)
+        await sessions.delete(command.id)
+      } else if (command.action === 'correct') {
+        const session = previous!
+        const logs = await setLogs.where('sessionId').equals(session.id).toArray()
+        const sets = correctedSets(session, logs, command.changes, now)
+        const status = session.mode === 'test' ? session.status : getResult({ session, sets }).status
+        await setLogs.bulkPut(sets)
+        await sessions.put({ ...session, status, revision: session.revision + 1 })
+        id = session.id
+      } else {
+        const { session, sets } = manualWorkout(profile, calibration, command.entry, now, previous)
+        if (previous) {
+          await setLogs.where('sessionId').equals(previous.id).delete()
+          await sessions.put(session)
+        } else await sessions.add(session)
+        await setLogs.bulkAdd(sets)
+        id = session.id
+      }
+
+      const program = await this.readProgram(profile.id)
+      if (previous?.mode === 'test' && previous.status === 'completed') {
+        const next = recalibrate(profile, program.history, await calibrations.toArray())
+        await calibrations.add(next)
+        await profiles.put({ ...profile, currentCalibrationId: next.id })
+        for (const change of program.changes) {
+          if (change.calibrationId === calibration.id) await recommendations.put({ ...change, status: 'invalidated' })
+        }
+      } else {
+        // Replay earlier decisions in order. A retroactive pull can interrupt a pair
+        // even if its session was not listed in the original recommendation.
+        const changes: PlanChange[] = []
+        const at = (item: PlanChange) => item.acceptedAt ?? item.dismissedAt!
+        for (const change of program.changes.sort((a, b) => at(a) - at(b))) {
+          if (change.calibrationId !== calibration.id || change.status === 'invalidated') continue
+          const history = program.history.filter(({ session }) => session.endedAt! <= at(change))
+          const decision = recommendToday(profile, calibration, summarizeReadiness([]), { history, changes }, at(change))?.decision
+          if (decision?.reasonCode === change.reasonCode &&
+              JSON.stringify(decision.basedOnSessionIds) === JSON.stringify(change.basedOnSessionIds) &&
+              JSON.stringify(decision.nextSets) === JSON.stringify(change.nextSets)) changes.push(change)
+          else await recommendations.put({ ...change, status: 'invalidated' })
+        }
+      }
+      return id
     })
   }
 
@@ -860,11 +940,12 @@ export class WorkoutRepository {
         status = 'abandoned'
         if (log?.attempted) {
           const profile = await profiles.get(session.profileId)
-          if (!profile || profile.currentCalibrationId !== session.planSnapshot.calibration.id ||
+          const live = profile && await calibrations.get(profile.currentCalibrationId)
+          if (!profile || !live ||
               !input.feedback?.mainBlockEffort || log.sessionId !== session.id) {
             throw new WorkoutConflictError('Проверьте профиль и оценку контрольного теста')
           }
-          const current = currentPlan(profile, session.planSnapshot.calibration, await this.readProgram(profile.id))?.current
+          const current = currentPlan(profile, live, await this.readProgram(profile.id))?.current
           const calibration = testCalibration(log, profile.goalReps, current?.sets)
           await calibrations.add(calibration)
           await profiles.put({ ...profile, currentCalibrationId: calibration.id })
