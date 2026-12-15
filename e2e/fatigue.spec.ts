@@ -114,6 +114,8 @@ test('back, abort and double retry preserve an existing restriction', async ({ p
   await button(page, 'Начать').click()
   const before = await snapshot(page)
   await button(page, 'Устал').click()
+  await expect(button(page, 'Отдохнуть')).toBeEnabled()
+  await expect(button(page, 'Начать короткую')).toHaveCount(0)
   await button(page, 'Назад').click()
   await expect(button(page, 'Готов')).toBeEnabled()
   await button(page, 'Устал').click()

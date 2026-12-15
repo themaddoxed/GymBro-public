@@ -429,6 +429,13 @@ test('keeps a confirmed zero, an absolute rest deadline and its next-set cursor 
 
   // Save a different result, then reopen the first ID to rule out a latest-result fallback.
   await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
+  const boundary = time + 48 * 3600_000
+  await expect(page.getByText('Время для восстановления')).toBeVisible()
+  await expect(page.getByRole('button', { name: /Начать|Короткая тренировка/ })).toHaveCount(0)
+  await page.clock.setFixedTime(new Date(boundary - 1))
+  await page.reload()
+  await expect(page.getByText('Время для восстановления')).toBeVisible()
+  await page.clock.setFixedTime(new Date(boundary))
   await confirmReadiness(page)
   await confirmWarmup(page)
   await page.getByRole('spinbutton').fill('2')
@@ -707,7 +714,7 @@ test('opens a full and a partial workout from one profile in chronological histo
   await expect(page.getByText('Основной блок выполнен')).toBeVisible()
   const full = page.url()
   await page.getByRole('link', { name: 'Сегодня', exact: true }).click()
-  await page.clock.setFixedTime(new Date(time + 48 * 3600_000))
+  await page.clock.setFixedTime(new Date(time + 4 * 120_000 + 48 * 3600_000))
   await confirmReadiness(page)
   await confirmWarmup(page)
   await page.getByRole('spinbutton').fill('0')

@@ -87,6 +87,18 @@ function toInstant(formatter: Intl.DateTimeFormat, clock: number) {
   return candidates.find((candidate) => localClock(formatter, candidate) === clock) ?? candidates[1]
 }
 
+export function nextTrainingSlot(profile: Profile, now: number, eligibleAfter: number | null) {
+  const schedule = readInitialSchedule(profile)
+  if (!schedule.length) return
+  const formatter = scheduleFormatter(profile.timezone)
+  const day = new Date(localClock(formatter, Math.max(now, eligibleAfter ?? now)))
+  const midnight = day.setUTCHours(0, 0, 0, 0)
+  const monday = midnight - ((day.getUTCDay() + 6) % 7) * dayMs
+  const clocks = scheduleOffsets(schedule).map(offset => monday + offset)
+  const plannedAt = toInstant(formatter, Math.min(...clocks.map(clock => clock < midnight ? clock + weekMs : clock)))
+  return { plannedAt, suggestedAt: Math.max(plannedAt, eligibleAfter ?? plannedAt) }
+}
+
 export function checkSchedule(schedule: readonly ScheduleSlot[], timezone: string, now: number) {
   const formatter = scheduleFormatter(timezone)
   const offsets = scheduleOffsets(schedule)
@@ -161,7 +173,7 @@ export function getProfilePlan(profile: Profile, calibration: Calibration | unde
 
 type InitialPlan = Extract<ReturnType<typeof getInitialPlan>, { kind: 'plan' }>
 
-export type WorkoutTemplate = 'main' | 'withExtras'
+export type WorkoutTemplate = 'main' | 'withExtras' | 'quick'
 
 export const optionalBlock = [
   { id: 'pushup_floor', count: 2, reps: 6 },
@@ -185,7 +197,7 @@ export function exerciseInstructions(id: string) {
 export function buildInitialSnapshot(
   calibration: Calibration, plan: InitialPlan, sessionId: string, template: WorkoutTemplate,
 ): PlanSnapshot {
-  const mainSets = [...plan.sets]
+  const mainSets = template === 'quick' ? plan.sets.slice(0, 2) : [...plan.sets]
   const targets = mainSets.map(targetReps => ({ exerciseId: pullUpId, movementStandardId, targetReps }))
   if (template === 'withExtras') {
     for (const { exercise, count, reps } of optionalBlock) {

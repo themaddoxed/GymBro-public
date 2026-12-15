@@ -37,10 +37,14 @@ export type Decision = {
   prescriptionKey: string | null
 }
 
+export function isPull(exerciseId: string) {
+  return readinessExerciseId(exerciseId) === pullUpId ||
+    ['scapular_pullup', 'negative_pullup', 'inverted_row_supported'].includes(exerciseId)
+}
+
 function pullAttempts(workout: Workout) {
   const attempts = workout.sets.filter(set => set.attempted && set.status === 'done' &&
-    set.performedAt !== null && (readinessExerciseId(set.exerciseId) === pullUpId ||
-      ['scapular_pullup', 'negative_pullup', 'inverted_row_supported'].includes(set.exerciseId)))
+    set.performedAt !== null && isPull(set.exerciseId))
   if (!attempts.length) return []
   const at = attempts.reduce((latest, set) => Math.max(latest, set.performedAt!), -Infinity)
   return [{ ...workout, at, attempts }]
@@ -76,6 +80,11 @@ function signal({ session, attempts, feedback }: Block, plan: PlanSnapshot) {
 function reduced(sets: number[]) {
   const total = Math.max(5, Math.floor(sets.reduce((sum, n) => sum + n, 0) * 0.8))
   return sets.map((_, i) => Math.floor(total / 5) + Number(i < total % 5))
+}
+
+export function recoveryDeadline(history: ProgressionInput['history']) {
+  const latest = history.flatMap(pullAttempts).reduce((at, block) => Math.max(at, block.at), -Infinity)
+  return latest === -Infinity ? null : latest + recovery
 }
 
 export function recommendNextPlan(input: ProgressionInput, now: number): Decision {

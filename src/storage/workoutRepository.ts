@@ -8,7 +8,10 @@ import {
   readinessExerciseId, summarizeReadiness, type ReadinessState,
 } from '../workout/readiness'
 
-export const workoutDatabaseVersion = 2
+import { isPull, recoveryDeadline, type Decision } from '../workout/progression'
+import { recommendToday, type PlanChange, type Program } from '../workout/recommendation'
+
+export const workoutDatabaseVersion = 3
 
 export type Profile = {
   id: string
@@ -140,6 +143,7 @@ class WorkoutDatabase extends Dexie {
   setLogs!: EntityTable<SetLog, 'id'>
   timers!: EntityTable<TimerState, 'sessionId'>
   feedback!: EntityTable<Feedback, 'sessionId'>
+  recommendations!: EntityTable<PlanChange, 'id'>
   workoutOwners!: EntityTable<WorkoutOwner, 'profileId'>
 
   constructor(name: string) {
@@ -153,7 +157,8 @@ class WorkoutDatabase extends Dexie {
       timers: 'sessionId',
       feedback: 'sessionId',
     })
-    this.version(workoutDatabaseVersion).stores({ workoutOwners: 'profileId' })
+    this.version(2).stores({ workoutOwners: 'profileId' })
+    this.version(workoutDatabaseVersion).stores({ recommendations: 'id, profileId' })
   }
 }
 
@@ -354,6 +359,49 @@ export class WorkoutRepository {
     return summarizeReadiness(checks)
   }
 
+  private async readProgram(profileId: string): Promise<Program> {
+    const { sessions, setLogs, feedback, recommendations } = this.db
+    const closed = await sessions.where('profileId').equals(profileId)
+      .filter(session => session.phase === 'summary').toArray()
+    const reports = await feedback.bulkGet(closed.map(session => session.id))
+    const logs = new Map<string, SetLog[]>()
+    for (const log of await setLogs.toArray()) {
+      if (!logs.has(log.sessionId)) logs.set(log.sessionId, [])
+      logs.get(log.sessionId)!.push(log)
+    }
+    return {
+      history: closed.map((session, i) => ({ session, sets: logs.get(session.id) ?? [], feedback: reports[i] })),
+      changes: await recommendations.where('profileId').equals(profileId).toArray(),
+    }
+  }
+
+  observeProgram(profileId: string) {
+    const { sessions, setLogs, feedback, recommendations } = this.db
+    return liveQuery(() => this.db.transaction('r', [sessions, setLogs, feedback, recommendations],
+      () => this.readProgram(profileId)))
+  }
+
+  async decidePlan(profileId: string, proposal: Decision, status: PlanChange['status'], now: number) {
+    const { profiles, calibrations, sessions, setLogs, feedback, recommendations, readinessChecks } = this.db
+    await this.db.transaction('rw', [profiles, calibrations, sessions, setLogs, feedback, recommendations, readinessChecks], async () => {
+      const profile = await profiles.get(profileId)
+      const calibration = profile && await calibrations.get(profile.currentCalibrationId)
+      const current = profile && calibration && recommendToday(profile, calibration,
+        await this.readReadiness(profileId), await this.readProgram(profileId), now)
+      if (!current || await this.findOpenSession(profileId) ||
+          !['increase', 'decrease'].includes(current.decision.action) || !current.decision.nextSets ||
+          JSON.stringify(current.decision) !== JSON.stringify(proposal)) {
+        throw new WorkoutConflictError('Рекомендация изменилась. Проверьте текущий план')
+      }
+      await recommendations.add({
+        ...current.decision, id: crypto.randomUUID(), profileId, status,
+        acceptedAt: status === 'accepted' ? now : null,
+        dismissedAt: status === 'dismissed' ? now : null,
+        currentSets: status === 'accepted' ? current.decision.nextSets : current.current.sets,
+      })
+    })
+  }
+
   observeReadiness(profileId: string) {
     return liveQuery(() => this.readReadiness(profileId))
   }
@@ -498,8 +546,8 @@ export class WorkoutRepository {
   }
 
   private insertSession(input: SessionStart, readiness: ReadinessCheck | undefined, token: string, claiming: boolean, expectedCount?: number) {
-    const { profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners } = this.db
-    return this.db.transaction('rw', [profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners], async () => {
+    const { profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners, feedback, recommendations } = this.db
+    return this.db.transaction('rw', [profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners, feedback, recommendations], async () => {
       if (claiming) {
         if (await this.findOpenSession(input.profileId)) throw new WorkoutOwnershipError()
         await workoutOwners.put({ profileId: input.profileId, token })
@@ -529,8 +577,28 @@ export class WorkoutRepository {
       const state = await this.readReadiness(input.profileId)
       requireAvailableLoad(state, input.mode, sets)
       requireCurrentAnswer(state, expectedCount)
+      if (sets.some(set => isPull(set.exerciseId))) {
+        const program = await this.readProgram(profile.id)
+        const deadline = recoveryDeadline(program.history)
+        if (deadline !== null && input.startedAt < deadline) {
+          throw new WorkoutConflictError('После последней попытки тяги нужно выдержать 48 часов')
+        }
+        if (input.mode === 'standard' || input.mode === 'quick') {
+          const recommendation = recommendToday(profile, calibration, state, program, input.startedAt)
+          if (recommendation) {
+            const count = input.mode === 'quick' ? 2 : 5
+            const targets = sets.filter(set => isPull(set.exerciseId))
+            if (recommendation.decision.action !== 'keep' || targets.length !== count ||
+                targets.some((set, index) => set.targetReps !== recommendation.current.sets[index])) {
+              throw new WorkoutConflictError('Проверьте текущий план и рекомендацию')
+            }
+          }
+        }
+      }
+      const validAnswer = (answer: ReadinessCheck) => answer.readiness === 'ready' ||
+        (answer.readiness === 'tired' && input.mode === 'quick' && state.restrictions.length === 0)
       if (readiness) {
-        if (readiness.id !== input.readinessCheckId || readiness.readiness !== 'ready' ||
+        if (readiness.id !== input.readinessCheckId || !validAnswer(readiness) ||
             readiness.painExerciseIds.length > 0 || readiness.resolvedPainEventIds.length > 0 ||
             readiness.draftPainExerciseIds?.length) {
           throw new WorkoutConflictError('Проверьте отметку самочувствия')
@@ -540,7 +608,7 @@ export class WorkoutRepository {
       if (input.readinessCheckId !== null) {
         const check = await readinessChecks.get(input.readinessCheckId)
         if (!check) throw new WorkoutConflictError('Отметка самочувствия не найдена')
-        if (check.readiness !== 'ready') throw new WorkoutConflictError('Проверьте отметку самочувствия')
+        if (!validAnswer(check)) throw new WorkoutConflictError('Проверьте отметку самочувствия')
       }
       const session: StoredSession = {
         ...input,
