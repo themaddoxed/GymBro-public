@@ -357,13 +357,52 @@ async function saveThird(page: Page, start = startedAt) {
 }
 
 async function sample(page: Page, elapsedSeconds: number, jumpSeconds = 0, visible = true) {
+  await sampleMs(page, elapsedSeconds * 1000, (elapsedSeconds + jumpSeconds) * 1000, visible)
+}
+
+async function sampleMs(page: Page, elapsed: number, wallDelta: number, visible = true) {
   await page.evaluate(({ elapsed, wall, visible }) => {
     performance.now = () => elapsed
     Date.now = () => wall
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: visible ? 'visible' : 'hidden' })
     document.dispatchEvent(new Event('visibilitychange'))
-  }, { elapsed: elapsedSeconds * 1000, wall: thirdSaveAt + (elapsedSeconds + jumpSeconds) * 1000, visible })
+  }, { elapsed, wall: thirdSaveAt + wallDelta, visible })
 }
+
+for (const [from, to, wallDelta, display] of [[0.1, 250.9, 60_250, '1:00'], [0.9, 251.1, -59_749, '3:00']] as const) {
+  test(`detects a minute jump with fractional samples from ${from} to ${to} ms`, async ({ page }) => {
+    const saved = await saveThird(page)
+    await sampleMs(page, from, 0)
+    await sampleMs(page, to, wallDelta)
+    await expect(page.getByRole('timer')).toHaveText(display)
+    await expect(page.getByRole('status')).toContainText('Системное время изменилось')
+    await expect(restart(page)).toBeEnabled()
+    expect(await readWorkout(page)).toEqual(saved)
+  })
+}
+
+for (const jump of [-60_000, -59_999, 59_999, 60_000]) {
+  test(`checks a ${jump} ms jump across a background interval`, async ({ page }) => {
+    const saved = await saveThird(page)
+    await sampleMs(page, 0, 0, false)
+    await sampleMs(page, 30_000, 30_000 + jump)
+    const seconds = Math.ceil((90_000 - jump) / 1000)
+    await expect(page.getByRole('timer')).toHaveText(`${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, '0')}`)
+    await expect(restart(page)).toHaveCount(Math.abs(jump) >= 60_000 ? 1 : 0)
+    expect(await readWorkout(page)).toEqual(saved)
+  })
+}
+
+test('resumes when the monotonic clock stopped during a screen lock', async ({ page }) => {
+  const saved = await saveThird(page)
+  await sampleMs(page, 500, 500, false)
+  await sampleMs(page, 500, 125_500)
+  await expect(page.getByRole('timer')).toHaveText('0:00')
+  await expect(ready(page)).toBeEnabled()
+  await expect(page.getByRole('status')).toHaveCount(0)
+  await expect(restart(page)).toHaveCount(0)
+  expect(await readWorkout(page)).toEqual(saved)
+})
 
 for (const jump of [-61, -60, -59, 59, 60, 61]) {
   test(`checks a system clock jump of ${jump} seconds without rewriting the third set`, async ({ page }) => {

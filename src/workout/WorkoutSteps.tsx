@@ -11,14 +11,20 @@ export function useRestClock(timer: TimerState | undefined) {
   useLayoutEffect(() => {
     setClockChanged(false)
     if (deadline === undefined) return
-    let previousOffset: number | undefined
+    let previous: { wall: number; monotonic: number; hidden: boolean } | undefined
     const updateTime = () => {
       const now = Date.now()
-      const offset = now - performance.now()
-      if (previousOffset !== undefined && Math.abs(Math.round(offset - previousOffset)) >= 60_000) {
-        setClockChanged(true)
+      const monotonic = performance.now()
+      if (previous) {
+        const elapsed = monotonic - previous.monotonic
+        const jump = now - previous.wall - elapsed
+        // A stopped clock while hidden cannot distinguish sleep from a forward jump.
+        const suspended = previous.hidden && elapsed === 0 && jump > 0
+        // Date.now() records whole milliseconds. Its two samples can lose a fraction
+        // of a millisecond in either direction relative to performance.now().
+        if (!suspended && Math.ceil(Math.abs(jump)) >= 60_000) setClockChanged(true)
       }
-      previousOffset = offset
+      previous = { wall: now, monotonic, hidden: document.visibilityState === 'hidden' }
       setRemaining(Math.max(0, Math.ceil((deadline - now) / 1000)))
     }
     updateTime()
