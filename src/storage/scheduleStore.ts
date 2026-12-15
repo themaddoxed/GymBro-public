@@ -1,0 +1,147 @@
+import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
+import { checkSchedule, readInitialSchedule, workoutLocalDate, type ScheduleSlot as WeeklyTime } from '../workout/stageA'
+import {
+  availableSlot, horizon, localInstant, occurrences, slotDate, type ScheduleRevision, type ScheduleSlot,
+} from '../workout/schedule'
+
+export type ScheduleEdit =
+  | { kind: 'revise'; times: WeeklyTime[]; timezone: string }
+  | { kind: 'cancel'; slot: ScheduleSlot }
+  | { kind: 'move'; slot: ScheduleSlot; date: string; time: string }
+
+function revision(profile: Profile, times: WeeklyTime[], now: number, version: number): ScheduleRevision {
+  checkSchedule(times, profile.timezone, now)
+  return {
+    id: crypto.randomUUID(), scheduleId: profile.id, revision: version,
+    weekdays: times.map(item => item.weekday), localTime: times.map(item => item.time),
+    timezone: profile.timezone, through: null,
+    // The setup day is available in full. Subsequent changes only affect future instants.
+    effectiveFrom: version === 1 ? localInstant(workoutLocalDate(now, profile.timezone), '00:00', profile.timezone) : now,
+  }
+}
+
+function expired(slot: ScheduleSlot, now: number) {
+  return slot.plannedAt < now ? 'missed' : 'planned'
+}
+
+// All calls run inside the caller's write transaction. Only the latest
+// revision can grow. Its predecessor is filled up to the change first.
+export async function materialize(db: WorkoutDatabase, profile: Profile, now: number) {
+  const versions = await db.scheduleRevisions.where('scheduleId').equals(profile.id).sortBy('revision')
+  let current = versions.at(-1)
+  if (!current) {
+    const times = readInitialSchedule(profile)
+    if (!times.length) return
+    current = revision(profile, times, now, 1)
+    await db.scheduleRevisions.add(current)
+  }
+  const slots = await db.scheduleSlots.where('scheduleId').equals(profile.id).toArray()
+  const changed: ScheduleSlot[] = []
+  const linked = slots.flatMap(slot => slot.linkedSessionId ? [slot.linkedSessionId] : [])
+  const existing = new Set((await db.sessions.bulkGet(linked)).map(session => session?.id))
+  for (const slot of slots) {
+    if (slot.status === 'cancelled') continue
+    if (slot.linkedSessionId) {
+      // A removed session releases its original slot, never a replacement.
+      if (existing.has(slot.linkedSessionId)) continue
+      slot.linkedSessionId = null
+    } else if (slot.status === expired(slot, now)) continue
+    slot.status = expired(slot, now)
+    changed.push(slot)
+  }
+  const through = horizon(now, current.timezone)
+  if (!current.through || current.through < through) {
+    const filledDates = new Set(slots.filter(slot => slot.linkedSessionId).map(slotDate))
+    for (const occurrence of occurrences(current, through)) {
+      if (filledDates.has(occurrence.originalLocalDate)) continue
+      const slot: ScheduleSlot = {
+        ...occurrence, id: crypto.randomUUID(), scheduleId: profile.id, scheduleRevisionId: current.id,
+        timezone: current.timezone, movedFrom: null, linkedSessionId: null,
+        status: occurrence.plannedAt < now ? 'missed' : 'planned',
+      }
+      slots.push(slot)
+      changed.push(slot)
+    }
+    await db.scheduleRevisions.put({ ...current, through })
+  }
+  if (changed.length) await db.scheduleSlots.bulkPut(changed)
+  return { current, slots }
+}
+
+export async function editSchedule(
+  db: WorkoutDatabase, profile: Profile, expectedId: string, edit: ScheduleEdit, now: number,
+) {
+  const state = await materialize(db, profile, now)
+  if (!state || state.current.id !== expectedId || now < state.current.effectiveFrom) {
+    throw new RangeError('Расписание изменилось. Проверьте текущую неделю')
+  }
+  const { current, slots } = state
+  const editable = (slot: ScheduleSlot) => slot.status === 'planned' && !slot.linkedSessionId && slot.plannedAt > now
+  if (edit.kind === 'revise') {
+    const updated = {
+      ...profile, timezone: edit.timezone.trim(),
+      preferences: { ...profile.preferences, currentSchedule: JSON.stringify(edit.times) },
+    }
+    const next = revision(updated, edit.times, now, current.revision + 1)
+    const future = slots.filter(editable)
+    for (const slot of future) slot.status = 'cancelled'
+    if (future.length) await db.scheduleSlots.bulkPut(future)
+    await db.profiles.put(updated)
+    await db.scheduleRevisions.add(next)
+    await materialize(db, updated, now)
+    return
+  }
+  const slot = slots.find(item => item.id === edit.slot.id)
+  if (!slot || !editable(slot) || slot.plannedAt !== edit.slot.plannedAt) {
+    throw new RangeError('Перенос и отмена доступны только для будущего свободного занятия')
+  }
+  if (edit.kind === 'cancel') {
+    await db.scheduleSlots.put({ ...slot, status: 'cancelled' })
+    return
+  }
+  const plannedAt = localInstant(edit.date, edit.time, current.timezone)
+  if (plannedAt <= now || workoutLocalDate(plannedAt, current.timezone) !== edit.date) {
+    throw new RangeError('Укажите будущее занятие в выбранном часовом поясе')
+  }
+  const alreadyTrained = await db.sessions.where('profileId').equals(profile.id)
+    .filter(session => session.localDate === edit.date && session.status !== 'abandoned').first()
+  const occupied = slots.some(item => item.id !== slot.id && item.status !== 'cancelled' && slotDate(item) === edit.date)
+  // Beyond the materialized window a regular weekday is already reserved.
+  const weekday = new Date(edit.date).getUTCDay() || 7
+  if (alreadyTrained || occupied || (edit.date > horizon(now, current.timezone) && current.weekdays.includes(weekday))) {
+    throw new RangeError('На этот день уже назначено занятие')
+  }
+  if (slot.plannedAt === plannedAt) return
+  await db.scheduleSlots.put({ ...slot, plannedAt, movedFrom: slot.movedFrom ?? slot.plannedAt })
+}
+
+export async function attachSlot(db: WorkoutDatabase, profile: Profile, session: Session) {
+  const state = await materialize(db, profile, session.startedAt)
+  if (!state) {
+    if (session.slotId !== null) throw new RangeError('Занятие не найдено')
+    return
+  }
+  const date = workoutLocalDate(session.startedAt, profile.timezone)
+  if (session.localDate !== date || session.timezoneAtStart !== profile.timezone) {
+    throw new RangeError('Часовой пояс изменился. Проверьте дату начала')
+  }
+  const sameDay = state.slots.filter(slot => slotDate(slot) === date)
+  const candidate = availableSlot(sameDay, state.current, session.startedAt, null)?.slot
+  if (session.slotId !== null && session.slotId !== candidate?.id) throw new RangeError('Занятие уже изменилось')
+  session.slotId = candidate?.id ?? null
+  if (candidate) await db.scheduleSlots.put({ ...candidate, linkedSessionId: session.id, status: 'planned' })
+}
+
+export async function finishSlot(db: WorkoutDatabase, session: Session, attempted: boolean) {
+  if (!session.slotId) return
+  const slot = await db.scheduleSlots.get(session.slotId)
+  if (!slot || slot.linkedSessionId !== session.id) throw new RangeError('Связь с расписанием изменилась')
+  if (attempted) {
+    slot.status = session.status === 'completed' ? 'completed' : 'partial'
+  } else {
+    slot.status = expired(slot, session.endedAt!)
+    slot.linkedSessionId = null
+    session.slotId = null
+  }
+  await db.scheduleSlots.put(slot)
+}

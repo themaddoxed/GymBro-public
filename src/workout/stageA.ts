@@ -57,7 +57,7 @@ function scheduleOffsets(schedule: readonly ScheduleSlot[]) {
   return offsets
 }
 
-function scheduleFormatter(timezone: string) {
+export function scheduleFormatter(timezone: string) {
   try {
     const formatter = new Intl.DateTimeFormat('en-GB', {
       timeZone: timezone.trim(), calendar: 'iso8601', numberingSystem: 'latn', hourCycle: 'h23',
@@ -77,7 +77,7 @@ function localClock(formatter: Intl.DateTimeFormat, instant: number) {
   return Date.UTC(year, month - 1, day, hour, minute, second)
 }
 
-function toInstant(formatter: Intl.DateTimeFormat, clock: number) {
+export function toInstant(formatter: Intl.DateTimeFormat, clock: number) {
   const candidates = [-dayMs, dayMs].map((shift) => {
     const sample = clock + shift
     const offset = localClock(formatter, sample) - sample
@@ -149,7 +149,7 @@ export function createInitialProfile(input: InitialProfileInput, now: number) {
 }
 
 export function readInitialSchedule(profile: Profile): ScheduleSlot[] {
-  const stored = profile.preferences.initialSchedule
+  const stored = profile.preferences.currentSchedule ?? profile.preferences.initialSchedule
   if (typeof stored !== 'string') return []
   try {
     const schedule: ScheduleSlot[] = JSON.parse(stored)
