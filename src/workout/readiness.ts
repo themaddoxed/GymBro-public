@@ -24,6 +24,8 @@ export function summarizeReadiness(checks: ReadinessCheck[]) {
   const restrictions = orderedEvents.filter(({ id, painExerciseIds }) =>
     painExerciseIds.length > 0 && !resolvedIds.has(id))
   return {
+    // Checks are appended, even when two answers share the same timestamp.
+    checkCount: checks.length,
     draft,
     restrictions,
     blockedExerciseIds: [...new Set(restrictions.flatMap(({ painExerciseIds }) =>
