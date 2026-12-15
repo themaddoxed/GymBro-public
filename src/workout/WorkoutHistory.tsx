@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { HistoryEditor } from './HistoryEditor'
-import { bestObservedSet } from './controlTest'
-import { pullUpId } from './stageA'
+import { campaign } from './campaign'
 import { WorkoutRepository, type Profile, type Session, type SetLog } from '../storage/workoutRepository'
 import { outcomeLabel, sessionLabel } from './WorkoutResult'
 
@@ -37,15 +36,32 @@ export function WorkoutHistory() {
   )
   if (!history) return <p role="status">Загружаем историю…</p>
   const { profile, workouts } = history
-  const best = bestObservedSet(workouts)
-  const total = workouts.flatMap(workout => workout.sets).reduce((sum, set) =>
-    set.exerciseId === pullUpId && set.attempted && set.status === 'done' ? sum + (set.actualReps ?? 0) : sum, 0)
+  const { best, total, totalXp, level, achievements } = campaign(workouts)
+  const milestones = [
+    ['Первая сохранённая тренировка', achievements.first],
+    ['Пять завершённых тренировок', achievements.fiveWorkouts],
+    ['5 строгих подтягиваний за подход', achievements.fiveReps],
+    ['10 строгих подтягиваний за подход', achievements.tenReps],
+  ] as const
   return (
     <section className="workout-card">
       {profile ? <HistoryEditor profileId={profile.id} /> : <Link to="/">Настроить профиль</Link>}
-      {!workouts.length ? <p>История тренировок пока пуста.</p> : <>
+      {profile && <>
+        <h2>Уровень {level} · {totalXp} XP</h2>
         <p>Всего подтягиваний: {total}</p>
         <p>Рекорд за один подход с подтверждённой техникой: {best ?? '—'}</p>
+        <h2>Достижения</h2>
+        <ul className="workout-result" role="list" aria-label="Достижения">
+          {milestones.map(([title, unlocked]) => (
+            <li key={title}>
+              <span>{title}<br /><strong style={{ color: unlocked ? 'var(--accent)' : undefined }}>
+                {unlocked ? 'Получено' : 'Пока закрыто'}
+              </strong></span>
+            </li>
+          ))}
+        </ul>
+      </>}
+      {!workouts.length ? <p>История тренировок пока пуста.</p> : <>
         <h2>История тренировок</h2>
         <ol className="workout-result" role="list" aria-label="История тренировок">
           {workouts.map(({ session }) => (

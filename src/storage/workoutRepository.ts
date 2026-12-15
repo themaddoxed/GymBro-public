@@ -1,3 +1,4 @@
+import { campaign } from '../workout/campaign'
 import { correctedSets, manualWorkout, recalibrate, type Correction, type Entry } from '../workout/history'
 import { canTest, testCalibration } from '../workout/controlTest'
 import { movementStandardId, pullUpId } from '../workout/stageA'
@@ -737,6 +738,16 @@ export class WorkoutRepository {
         }
       }
       return id
+    })
+  }
+
+  readSummary(sessionId: string) {
+    const { sessions, setLogs, timers, feedback, recommendations } = this.db
+    return this.db.transaction('r', [sessions, setLogs, timers, feedback, recommendations], async () => {
+      const workout = await this.readSession(sessionId)
+      if (!workout) return undefined
+      const { history } = await this.readProgram(workout.session.profileId)
+      return { ...workout, xp: campaign(history).awards.get(sessionId) ?? 0 }
     })
   }
 

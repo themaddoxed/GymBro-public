@@ -10,14 +10,14 @@ export function SavedWorkout() {
 }
 
 function SavedWorkoutView({ sessionId }: { sessionId: string }) {
-  const [workout, setWorkout] = useState<Workout | undefined>()
+  const [workout, setWorkout] = useState<(Workout & { xp: number }) | undefined>()
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
     const repository = new WorkoutRepository()
     let current = true
-    repository.open().then(() => repository.readSession(sessionId)).then(
+    repository.open().then(() => repository.readSummary(sessionId)).then(
       (result) => {
         if (!current) return
         setWorkout(result)
@@ -54,7 +54,8 @@ function SavedWorkoutView({ sessionId }: { sessionId: string }) {
             <h2>{outcomeLabel(workout.session.status)}</h2>
             <p role="status">Результат сохранён на этом устройстве.</p>
             <WorkoutResult workout={workout} />
-            {workout.session.mode === 'manual' && <p>За ручную запись начислено 0 XP.</p>}
+            <p>{workout.session.mode === 'manual' ? 'За ручную запись' : 'За тренировку'} начислено {workout.xp} XP.</p>
+            <p>За день учитывается только самая высокая награда.</p>
             <HistoryEditor profileId={workout.session.profileId} workout={workout} onEdited={() => {
               setStatus('loading')
               setAttempt(value => value + 1)
