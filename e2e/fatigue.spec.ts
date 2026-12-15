@@ -189,6 +189,26 @@ test('rest invalidates a concurrent start already waiting for write access', asy
 test.describe('repeated taps', () => {
   test.use({ hasTouch: true })
 
+  test('a second tap on Back cannot start a workout', async ({ page }) => {
+    await button(page, 'Начать').tap()
+    await button(page, 'Устал').tap()
+    const before = await snapshot(page)
+    const box = await button(page, 'Назад').boundingBox()
+    if (!box) throw new Error('Missing back button')
+    const tap = () => page.touchscreen.tap(box.x + box.width / 2, box.y + box.height / 2)
+    await tap()
+    await tap()
+    // A deliberate tap at the same position must work once the repeat window closes.
+    await page.waitForTimeout(400)
+    expect(await snapshot(page)).toEqual(before)
+    await expect(button(page, 'Готов')).toBeEnabled()
+    await button(page, 'Готов').tap()
+    await expect(button(page, 'Разминка выполнена')).toBeEnabled()
+    const started = await snapshot(page)
+    expect(started.checks).toMatchObject([{ readiness: 'ready' }])
+    expect(started.workout.map((rows) => rows.length)).toEqual([1, 0, 0, 0, 1])
+  })
+
   test('a second tap on the previous answer cannot report pain', async ({ page }) => {
     await button(page, 'Начать').tap()
     const tired = button(page, 'Устал')

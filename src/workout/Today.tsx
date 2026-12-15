@@ -289,6 +289,17 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     })
   }
 
+  function showRestChoice(tired: boolean, event: React.MouseEvent<HTMLButtonElement>) {
+    if (!choice) return
+    // A repeat can hit Pain on the way in or Ready on the way back.
+    const { detail, clientX, clientY, currentTarget } = event
+    recentPress.current = detail > 0 ? {
+      clientX, clientY, area: currentTarget.getBoundingClientRect(), until: performance.now() + repeatWindowMs,
+    } : undefined
+    if (!tired) setIssue(undefined)
+    setChoice({ ...choice, tired })
+  }
+
   function askReadiness(template: WorkoutTemplate) {
     recentPress.current = undefined
     setIssue(undefined)
@@ -507,7 +518,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         <p>Сохраним отметку «Устал». Тренировка не начнётся.</p>
         <button type="button" disabled={busy} onClick={confirmRest}>Отдохнуть</button>
         <button type="button" className="secondary" disabled={busy}
-          onClick={() => askReadiness(template)}>Назад</button>
+          onClick={(event) => showRestChoice(false, event)}>Назад</button>
       </>
     )
     if (template && choice && (template === 'main' || !extrasBlocked)) return (
@@ -522,15 +533,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         <p>Нажмите «Готов», если чувствуете себя хорошо и у вас ничего не болит.</p>
         <button type="button" disabled={busy} onClick={confirmReadiness}>Готов</button>
         <button type="button" className="secondary" disabled={busy}
-          onClick={({ detail, clientX, clientY, currentTarget }) => {
-            // A second pointer click here can land on the pain button after the transition.
-            if (detail > 0) {
-              recentPress.current = {
-                clientX, clientY, area: currentTarget.getBoundingClientRect(), until: performance.now() + repeatWindowMs,
-              }
-            }
-            setChoice({ ...choice, tired: true })
-          }}>Устал</button>
+          onClick={(event) => showRestChoice(true, event)}>Устал</button>
         <button type="button" className="secondary" disabled={busy}
           onClick={() => { setChoice(undefined); setIssue(undefined) }}>Назад</button>
       </>
