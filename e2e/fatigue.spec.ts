@@ -48,6 +48,32 @@ async function reach(page: Page, name: string) {
 }
 
 for (const start of ['Начать', 'Начать с дополнениями']) {
+  for (const key of ['Enter', 'Space']) {
+    test(`repeated ${key} cannot choose another answer from ${start}`, async ({ page }) => {
+      await button(page, start).click()
+      const before = await snapshot(page)
+      await reach(page, 'Устал')
+      await page.keyboard.press(key)
+      await page.keyboard.press(key)
+      await expect(button(page, 'Отдохнуть')).toBeEnabled()
+      expect(await snapshot(page)).toEqual(before)
+
+      await reach(page, 'Назад')
+      await page.keyboard.press(key)
+      await page.keyboard.press(key)
+      await expect(button(page, 'Готов')).toBeEnabled()
+      expect(await snapshot(page)).toEqual(before)
+      await expect(page.getByRole('heading', { name: 'Как вы себя чувствуете?' })).toBeFocused()
+
+      await reach(page, 'Готов')
+      await page.keyboard.press(key)
+      await expect(button(page, 'Разминка выполнена')).toBeEnabled()
+      const started = await snapshot(page)
+      expect(started.checks).toMatchObject([{ readiness: 'ready' }])
+      expect(started.workout.map((rows) => rows.length)).toEqual([1, 0, 0, 0, 1])
+    })
+  }
+
   for (const scale of [100, 200]) {
     test(`rest by keyboard at ${scale}% from ${start}`, async ({ page }) => {
       await page.addStyleTag({ content: `:root { font-size: ${scale}% !important; }` })

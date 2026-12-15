@@ -102,6 +102,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState<{ message: string; conflict: boolean }>()
   const [resumeRequest, requestResume] = useState(0)
+  const choiceHeading = useRef<HTMLHeadingElement>(null)
   const writing = useRef(false)
   const recentPress = useRef<(SkipTouch & { until: number; touchOnly?: boolean }) | undefined>(undefined)
   const writeSequence = useRef(0)
@@ -114,6 +115,11 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const commandToken = canWrite ? writeToken ?? null : null
   const blocked = busy || !canWrite
   const painBusy = workout ? blocked : busy
+
+  useLayoutEffect(() => {
+    // A reused button (Back → Ready) must not receive the next Enter or Space.
+    choiceHeading.current?.focus({ preventScroll: true })
+  }, [choice])
 
   useEffect(() => {
     // The setup form can leave the plan above the viewport on mobile.
@@ -514,7 +520,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     const extrasBlocked = optionalBlock.some(({ exercise }) => isRestrictedExercise(exercise.id, blockedExerciseIds))
     if (template && choice?.tired) return (
       <>
-        <h2>Хотите отдохнуть?</h2>
+        <h2 ref={choiceHeading} tabIndex={-1}>Хотите отдохнуть?</h2>
         <p>Сохраним отметку «Устал». Тренировка не начнётся.</p>
         <button type="button" disabled={busy} onClick={confirmRest}>Отдохнуть</button>
         <button type="button" className="secondary" disabled={busy}
@@ -523,7 +529,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     )
     if (template && choice && (template === 'main' || !extrasBlocked)) return (
       <>
-        <h2>Как вы себя чувствуете?</h2>
+        <h2 ref={choiceHeading} tabIndex={-1}>Как вы себя чувствуете?</h2>
         {template === 'withExtras' ? (
           <>
             <OptionalBlock />
