@@ -229,3 +229,45 @@ test('a started control test remains finishable after correcting the preceding b
   expect(final.current).toMatchObject({ maxReps: 7, sourceSessionId: open.id, startingSets: [3, 3, 3, 3, 3] })
   expect(final.sessions.find(session => session.id === open.id)?.planSnapshot).toEqual(open.planSnapshot)
 })
+
+test('a dismissed reduction cannot restore an invalidated increase after a correction', async ({ page }) => {
+  await setup(page)
+  let firstUrl = ''
+  for (const days of [0, 3]) {
+    await today(page, days)
+    await click(page, 'Начать', 'Готов', 'Разминка выполнена')
+    for (let i = 0; i < 5; i++) {
+      if (i) {
+        await expect(page.getByRole('timer')).toBeVisible()
+        await page.clock.setFixedTime(start + days * day + i * 120_000)
+        await click(page, 'Можно начинать')
+      }
+      await page.getByRole('spinbutton').fill('4')
+      await page.getByLabel('Подтверждаю технику подтягиваний').check()
+      await click(page, 'Подтвердить подход')
+    }
+    await page.getByLabel(/Как дались подтягивания/).selectOption('easy')
+    await click(page, 'Сохранить итог')
+    await expect(button(page, 'Исправить запись')).toBeVisible()
+    if (!days) firstUrl = page.url()
+  }
+
+  await today(page, 6)
+  await click(page, 'Принять и начать', 'Назад')
+  await today(page, 18)
+  await expect(page.getByText('Текущий план — 5 · 4 · 4 · 4 · 4')).toBeVisible()
+  await expect(page.getByText('Предлагаем — 4 · 3 · 3 · 3 · 3')).toBeVisible()
+  await click(page, 'Оставить прежний план', 'Назад')
+  const { decisions } = await read(page)
+  expect(decisions.map(d => d.status).sort()).toEqual(['accepted', 'dismissed'])
+
+  await page.goto(firstUrl)
+  await click(page, 'Исправить запись')
+  await page.getByRole('spinbutton').first().fill('3')
+  await save(page)
+  await page.goto('/')
+  const edited = await read(page)
+  expect.soft(edited.decisions.map(d => d.status)).toEqual(['invalidated', 'invalidated'])
+  await expect(page.getByText('Текущий план — 4 · 4 · 4 · 4 · 4')).toBeVisible()
+  await expect(page.getByText('Предлагаем — 4 · 3 · 3 · 3 · 3')).toBeVisible()
+})

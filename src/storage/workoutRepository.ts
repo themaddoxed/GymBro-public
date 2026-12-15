@@ -730,6 +730,7 @@ export class WorkoutRepository {
           const history = program.history.filter(({ session }) => session.endedAt! <= at(change))
           const decision = recommendToday(profile, calibration, summarizeReadiness([]), { history, changes }, at(change))?.decision
           if (decision?.reasonCode === change.reasonCode &&
+              decision.prescriptionKey === change.prescriptionKey &&
               JSON.stringify(decision.basedOnSessionIds) === JSON.stringify(change.basedOnSessionIds) &&
               JSON.stringify(decision.nextSets) === JSON.stringify(change.nextSets)) changes.push(change)
           else await recommendations.put({ ...change, status: 'invalidated' })
