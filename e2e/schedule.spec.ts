@@ -480,10 +480,22 @@ test('one slot per day, even for two manual entries, and deletion releases only 
   await page.getByLabel('Время занятия 2').fill('19:30')
   await save(page)
   const { slots: [first, second] } = await read(page)
-  async function record(time: string) {
+  expect([first.plannedAt, second.plannedAt]).toEqual([
+    Date.parse('2026-12-07T16:00Z'), Date.parse('2026-12-07T16:30Z'),
+  ])
+  async function record(plannedAt: number) {
+    // The manual form uses the browser's local clock, even for a Moscow schedule.
+    const [date, time] = await page.evaluate(at => {
+      const local = new Date(at)
+      const pad = (n: number) => String(n).padStart(2, '0')
+      return [
+        [local.getFullYear(), pad(local.getMonth() + 1), pad(local.getDate())].join('-'),
+        [pad(local.getHours()), pad(local.getMinutes())].join(':'),
+      ]
+    }, plannedAt)
     await page.goto('/progress')
     await button(page, 'Добавить выполненное вручную').click()
-    await page.getByLabel('Дата выполнения').fill('2026-12-07')
+    await page.getByLabel('Дата выполнения').fill(date)
     await page.getByLabel(/Время выполнения/).fill(time)
     await page.getByRole('spinbutton').fill('3')
     await page.getByRole('checkbox').check()
@@ -492,13 +504,14 @@ test('one slot per day, even for two manual entries, and deletion releases only 
     await expect(button(page, 'Исправить запись')).toBeVisible()
     return page.url()
   }
-  const url = await record('19:00')
-  await record('19:30')
+  const url = await record(first.plannedAt)
+  await record(second.plannedAt)
   await page.goto('/progress')
   await expect(page.getByText('Начато по расписанию — 1 из 2')).toBeVisible()
   await expect(page.getByText(/Уровень .* · 0 XP/)).toBeVisible()
   await expect(page.getByText('Всего подтягиваний: 6')).toBeVisible()
   const { slots, sessions } = await read(page)
+  expect(sessions.map(s => s.startedAt).sort((a, b) => a - b)).toEqual([first.plannedAt, second.plannedAt])
   expect(slots[0]).toMatchObject({ id: first.id, status: 'completed' })
   expect(sessions.find(s => s.id === slots[0].linkedSessionId)?.slotId).toBe(first.id)
   expect(sessions.filter(s => !s.slotId)).toHaveLength(1)
