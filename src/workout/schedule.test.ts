@@ -25,6 +25,10 @@ test('recovery can delay the displayed start but cannot rewrite or roll over a s
   for (const at of [now, eligible - 1, eligible]) {
     expect(availableSlot(slots, schedule, at, eligible)).toEqual({ slot: slots[1], suggestedAt: eligible })
   }
+  expect(weekSummary(slots, '2026-12-09', eligible - 1, 0, eligible).passed).toBe(1)
+  expect(weekSummary(slots, '2026-12-09', eligible, 0, eligible).passed).toBe(2)
+  const tomorrow = Date.parse('2026-12-09T21:00Z')
+  expect(weekSummary(slots, '2026-12-09', eligible - 1, 0, tomorrow).passed).toBe(2)
   expect(slots[1].plannedAt).toBe(Date.parse('2026-12-09T16:00Z'))
   expect(availableSlot(slots, schedule, Date.parse('2026-12-09T21:00Z'), eligible)?.slot).toEqual(slots[2])
 })

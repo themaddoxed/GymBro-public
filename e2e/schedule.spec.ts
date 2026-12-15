@@ -79,7 +79,7 @@ test('moves the same occurrence twice across a week, rejects collisions and keep
   expect(sessions).toEqual([])
 })
 
-test('an empty cancellation releases its slot, a zero attempt counts once and delays Wednesday', async ({ page }) => {
+async function delayWednesday(page: Page) {
   await setup(page)
   await save(page)
   await begin(page)
@@ -101,11 +101,35 @@ test('an empty cancellation releases its slot, a zero attempt counts once and de
   const logged = await read(page)
   expect(logged.sessions.filter(s => s.slotId === slot.id)).toMatchObject([{ status: 'partial' }])
   expect(logged.slots[0]).toMatchObject({ id: slot.id, status: 'partial', linkedSessionId: logged.sets[0].sessionId })
+  return logged
+}
+
+test('a zero attempt delays Wednesday without a premature miss or an extra slot', async ({ page }) => {
+  const { slots: [, wednesday] } = await delayWednesday(page)
+  expect(wednesday).toMatchObject({ plannedAt: Date.parse('2026-12-09T16:00Z'), status: 'planned' })
   await at(page, '2026-12-09T16:09:59.999Z')
   await page.reload()
   await expect(page.getByText('Время для восстановления')).toBeVisible()
+  await page.getByText('Расписание по неделям').click()
+  await expect(page.getByText(/09.12.*По плану/)).toBeVisible()
+  await expect(page.getByText('Начато по расписанию — 1 из 1')).toBeVisible()
+  expect((await read(page)).slots[1]).toEqual(wednesday)
+  await page.goto('/progress')
+  await expect(page.getByText('Начато по расписанию — 1 из 1')).toBeVisible()
+  await expect(page.getByText(/09.12.*По плану/)).toBeVisible()
+  await page.goto('/')
+  await expect(page.getByText('Время для восстановления')).toBeVisible()
   await at(page, '2026-12-09T16:10Z')
   await expect(button(page, 'Начать')).toBeVisible()
+  await begin(page)
+  const { slots, sessions } = await read(page)
+  const linked = sessions.filter(session => session.slotId === wednesday.id)
+  expect(linked).toHaveLength(1)
+  expect(slots[1]).toEqual({ ...wednesday, linkedSessionId: linked[0].id })
+})
+
+test('a delayed Wednesday without an attempt is missed the next day', async ({ page }) => {
+  const logged = await delayWednesday(page)
   await at(page, '2026-12-10T10:00Z')
   await page.goto('/progress')
   await expect(page.getByText(/09.12.*Пропущено/)).toBeVisible()

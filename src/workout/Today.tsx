@@ -15,7 +15,6 @@ import { recommendToday, type Program } from './recommendation'
 import {
   ScheduleFields, TrainingCalendar, hasScheduleConflict, scheduleSelectStyle, scheduleWarning, suggestedSchedule,
 } from './Calendar'
-import { recoveryDeadline } from './progression'
 import { getResult } from './result'
 import { type Workout, WorkoutResult } from './WorkoutResult'
 import { isTouchClick, RestStep, SetStep, useRestClock, type SkipTouch } from './WorkoutSteps'
@@ -567,7 +566,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     const initialPlan = getProfilePlan(profile, calibration)
     if (draft) return painSelection()
     const schedule = <TrainingCalendar repository={repository} profile={profile} onProfile={setProfile}
-      now={now} eligibleAfter={program ? recoveryDeadline(program.history) : null} />
+      now={now} />
     const hasEquipment = supportsPullUps(profile)
     if (initialPlan?.kind !== 'plan' || !hasEquipment) return (
       <>

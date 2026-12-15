@@ -341,19 +341,20 @@ export class WorkoutRepository {
 
   private get calendarTables() {
     const { profiles, scheduleRevisions, scheduleSlots, sessions } = this.db
-    return [profiles, scheduleRevisions, scheduleSlots, sessions]
+    return [profiles, scheduleRevisions, scheduleSlots, sessions, this.db.setLogs]
   }
 
   async refreshSchedule(profileId: string, now: number) {
     await this.db.transaction('rw', this.calendarTables, async () => {
       const profile = await this.db.profiles.get(profileId)
-      if (profile) await materialize(this.db, profile, now)
+      if (profile) await materialize(this.db, profile, now, await this.readDeadline(profileId))
     })
   }
 
   observeSchedule(profileId: string) {
     const { profiles, scheduleRevisions, scheduleSlots } = this.db
-    return liveQuery(() => this.db.transaction('r', [profiles, scheduleRevisions, scheduleSlots], async () => ({
+    return liveQuery(() => this.db.transaction('r', this.calendarTables, async () => ({
+      eligibleAfter: await this.readDeadline(profileId),
       profile: await profiles.get(profileId),
       current: (await scheduleRevisions.where('scheduleId').equals(profileId).sortBy('revision')).at(-1),
       slots: await scheduleSlots.where('scheduleId').equals(profileId).toArray(),
@@ -366,7 +367,7 @@ export class WorkoutRepository {
       if (!profile || await this.findOpenSession(profileId)) {
         throw new WorkoutConflictError('Сначала завершите тренировку')
       }
-      await editSchedule(this.db, profile, expectedId, edit, now)
+      await editSchedule(this.db, profile, expectedId, edit, now, await this.readDeadline(profileId))
     })
   }
 
@@ -394,7 +395,7 @@ export class WorkoutRepository {
         throw new WorkoutConflictError('Сохраните изменения через расписание')
       }
       await profiles.put(profile)
-      if (initialCalibration) await materialize(this.db, profile, initialCalibration.recordedAt)
+      if (initialCalibration) await materialize(this.db, profile, initialCalibration.recordedAt, null)
     })
   }
 
@@ -405,18 +406,28 @@ export class WorkoutRepository {
     return summarizeReadiness(checks)
   }
 
-  private async readProgram(profileId: string): Promise<Program> {
-    const { sessions, setLogs, feedback, recommendations } = this.db
+  private async readWorkouts(profileId: string) {
+    const { sessions, setLogs } = this.db
     const closed = await sessions.where('profileId').equals(profileId)
       .filter(session => session.phase === 'summary').toArray()
-    const reports = await feedback.bulkGet(closed.map(session => session.id))
     const logs = new Map<string, SetLog[]>()
     for (const log of await setLogs.toArray()) {
       if (!logs.has(log.sessionId)) logs.set(log.sessionId, [])
       logs.get(log.sessionId)!.push(log)
     }
+    return closed.map(session => ({ session, sets: logs.get(session.id) ?? [] }))
+  }
+
+  private async readDeadline(profileId: string) {
+    return recoveryDeadline(await this.readWorkouts(profileId))
+  }
+
+  private async readProgram(profileId: string): Promise<Program> {
+    const { feedback, recommendations } = this.db
+    const workouts = await this.readWorkouts(profileId)
+    const reports = await feedback.bulkGet(workouts.map(({ session }) => session.id))
     return {
-      history: closed.map((session, i) => ({ session, sets: logs.get(session.id) ?? [], feedback: reports[i] })),
+      history: workouts.map((workout, i) => ({ ...workout, feedback: reports[i] })),
       changes: await recommendations.where('profileId').equals(profileId).toArray(),
     }
   }
@@ -593,7 +604,7 @@ export class WorkoutRepository {
 
   private insertSession(input: SessionStart, readiness: ReadinessCheck | undefined, token: string, claiming: boolean, expectedCount?: number) {
     const { profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners, feedback, recommendations } = this.db
-    return this.db.transaction('rw', [...this.calendarTables, calibrations, readinessChecks, setLogs, workoutOwners, feedback, recommendations], async () => {
+    return this.db.transaction('rw', [...this.calendarTables, calibrations, readinessChecks, workoutOwners, feedback, recommendations], async () => {
       if (claiming) {
         if (await this.findOpenSession(input.profileId)) throw new WorkoutOwnershipError()
         await workoutOwners.put({ profileId: input.profileId, token })
@@ -623,9 +634,9 @@ export class WorkoutRepository {
       const state = await this.readReadiness(input.profileId)
       requireAvailableLoad(state, input.mode, sets)
       requireCurrentAnswer(state, expectedCount)
+      const program = await this.readProgram(profile.id)
+      const deadline = recoveryDeadline(program.history)
       if (sets.some(set => isPull(set.exerciseId))) {
-        const program = await this.readProgram(profile.id)
-        const deadline = recoveryDeadline(program.history)
         if (deadline !== null && input.startedAt < deadline) {
           throw new WorkoutConflictError('После последней попытки тяги нужно выдержать 48 часов')
         }
@@ -669,7 +680,7 @@ export class WorkoutRepository {
         mainRestOverridden: false,
         extraMainWork: false,
       }
-      await attachSlot(this.db, profile, session)
+      await attachSlot(this.db, profile, session, deadline)
       await sessions.add(session)
       return toSession(session)
     })
@@ -904,7 +915,9 @@ export class WorkoutRepository {
           earlyFinishReason: submitted.earlyFinishReason ?? previous.earlyFinishReason,
         }, submitted.painExerciseIds) : submitted)
       }
-      await finishSlot(this.db, updated, sets.some(set => set.status === 'done' && set.attempted))
+      const attempted = sets.some(set => set.status === 'done' && set.attempted)
+      await finishSlot(this.db, updated, attempted,
+        updated.slotId && !attempted ? await this.readDeadline(updated.profileId) : null)
       await timers.delete(session.id)
       await sessions.put(updated)
       await workoutOwners.delete(session.profileId)

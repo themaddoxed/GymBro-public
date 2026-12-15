@@ -65,6 +65,12 @@ export function slotDate(slot: ScheduleSlot) {
   return slot.movedFrom === null ? slot.originalLocalDate : workoutLocalDate(slot.plannedAt, slot.timezone)
 }
 
+// Recovery postpones the start within this local day only. Keep the calendar instant intact.
+export function slotStart(slot: ScheduleSlot, eligibleAfter: number | null) {
+  return eligibleAfter !== null && eligibleAfter > slot.plannedAt &&
+    workoutLocalDate(eligibleAfter, slot.timezone) === slotDate(slot) ? eligibleAfter : slot.plannedAt
+}
+
 export function availableSlot(
   slots: ScheduleSlot[], revision: ScheduleRevision, now: number, eligibleAfter: number | null,
 ) {
@@ -75,17 +81,17 @@ export function availableSlot(
     const date = slotDate(item)
     return date >= earliest && !taken.has(date)
   }).sort((a, b) => a.plannedAt - b.plannedAt)[0]
-  if (slot) return { slot, suggestedAt: Math.max(slot.plannedAt, eligibleAfter ?? slot.plannedAt) }
+  if (slot) return { slot, suggestedAt: slotStart(slot, eligibleAfter) }
 }
 
-export function weekSummary(slots: ScheduleSlot[], today: string, now: number, offset: number) {
+export function weekSummary(slots: ScheduleSlot[], today: string, now: number, offset: number, eligibleAfter: number | null = null) {
   const start = monday(Date.parse(today)) + offset * 7 * day
   const from = dateKey(start)
   const until = dateKey(start + 7 * day)
   const week = [...new Map(slots.map(slot => [slot.id, slot])).values()]
     .filter(slot => slot.status !== 'cancelled' && slotDate(slot) >= from && slotDate(slot) < until)
     .sort((a, b) => a.plannedAt - b.plannedAt)
-  const passed = week.filter(slot => slot.plannedAt <= now)
+  const passed = week.filter(slot => slotStart(slot, eligibleAfter) <= now)
   const started = passed.filter(slot => slot.linkedSessionId && (slot.status === 'completed' || slot.status === 'partial'))
   return { from, week, passed: passed.length, started: started.length }
 }

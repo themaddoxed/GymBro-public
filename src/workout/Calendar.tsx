@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { Profile, WorkoutRepository } from '../storage/workoutRepository'
 import type { ScheduleEdit } from '../storage/scheduleStore'
-import { availableSlot, slotDate, weekSummary, type ScheduleRevision, type ScheduleSlot as Occurrence } from './schedule'
+import { availableSlot, slotDate, slotStart, weekSummary, type ScheduleRevision, type ScheduleSlot as Occurrence } from './schedule'
 import { checkSchedule, readInitialSchedule, weekdayOptions, workoutLocalDate, type ScheduleSlot } from './stageA'
 
 export const suggestedSchedule: ScheduleSlot[] = [1, 3, 5].map((weekday) => ({ weekday, time: '19:00' }))
@@ -67,16 +67,16 @@ function format(at: number, timezone: string) {
   })
 }
 
-type Calendar = { current: ScheduleRevision; slots: Occurrence[] }
+type Calendar = { current: ScheduleRevision; slots: Occurrence[]; eligibleAfter: number | null }
 
 function useCalendar(repository: WorkoutRepository, profileId: string, now: number, onProfile?: (p: Profile) => void) {
   const [calendar, setCalendar] = useState<Calendar>()
   const [failed, setFailed] = useState(false)
   useEffect(() => {
     const subscription = repository.observeSchedule(profileId).subscribe({
-      next({ profile, current, slots }) {
+      next({ profile, current, slots, eligibleAfter }) {
         if (profile) onProfile?.(profile)
-        if (current) setCalendar({ current, slots })
+        if (current) setCalendar({ current, slots, eligibleAfter })
       },
       error: () => setFailed(true),
     })
@@ -84,7 +84,8 @@ function useCalendar(repository: WorkoutRepository, profileId: string, now: numb
   }, [repository, profileId, onProfile])
 
   const date = calendar && workoutLocalDate(now, calendar.current.timezone)
-  const expired = calendar?.slots.some(slot => !slot.linkedSessionId && slot.status === 'planned' && slot.plannedAt < now)
+  const expired = calendar?.slots.some(slot => !slot.linkedSessionId && slot.status === 'planned' &&
+    slotStart(slot, calendar.eligibleAfter) < now)
   useEffect(() => {
     void repository.refreshSchedule(profileId, Date.now()).catch(() => setFailed(true))
   }, [repository, profileId, date, expired])
@@ -98,7 +99,7 @@ function Week({ calendar, now, onSelect }: {
 }) {
   const [offset, setOffset] = useState(0)
   const today = workoutLocalDate(now, calendar.current.timezone)
-  const { from, week, passed, started } = weekSummary(calendar.slots, today, now, offset)
+  const { from, week, passed, started } = weekSummary(calendar.slots, today, now, offset, calendar.eligibleAfter)
   return <>
     <h3 style={{ margin: 0 }}>Неделя с {from}</h3>
     <p>{passed ? `Начато по расписанию — ${started} из ${passed}` : 'Пока нет прошедших тренировок'}</p>
@@ -132,12 +133,11 @@ export function WeeklyProgress({ repository, profileId }: { repository: WorkoutR
   return calendar && <section className="workout-card"><Week calendar={calendar} now={now} /></section>
 }
 
-export function TrainingCalendar({ repository, profile, onProfile, now, eligibleAfter }: {
+export function TrainingCalendar({ repository, profile, onProfile, now }: {
   repository: WorkoutRepository
   profile: Profile
   onProfile: (p: Profile) => void
   now: number
-  eligibleAfter: number | null
 }) {
   const { calendar, failed } = useCalendar(repository, profile.id, now, onProfile)
   const [selection, setSelection] = useState<{ target: Occurrence | 'schedule'; revisionId: string }>()
@@ -146,7 +146,7 @@ export function TrainingCalendar({ repository, profile, onProfile, now, eligible
   const [busy, setBusy] = useState(false)
   if (failed) return <p role="alert">Не удалось загрузить расписание.</p>
   if (!calendar) return null
-  const { current, slots } = calendar
+  const { current, slots, eligibleAfter } = calendar
   const next = availableSlot(slots, current, now, eligibleAfter)
   function select(target?: Occurrence | 'schedule') {
     setSelection(target ? { target, revisionId: current.id } : undefined)

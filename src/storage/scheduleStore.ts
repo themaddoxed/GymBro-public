@@ -1,7 +1,7 @@
 import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
 import { checkSchedule, readInitialSchedule, workoutLocalDate, type ScheduleSlot as WeeklyTime } from '../workout/stageA'
 import {
-  availableSlot, horizon, localInstant, occurrences, slotDate, type ScheduleRevision, type ScheduleSlot,
+  availableSlot, horizon, localInstant, occurrences, slotDate, slotStart, type ScheduleRevision, type ScheduleSlot,
 } from '../workout/schedule'
 
 export type ScheduleEdit =
@@ -20,13 +20,13 @@ function revision(profile: Profile, times: WeeklyTime[], now: number, version: n
   }
 }
 
-function expired(slot: ScheduleSlot, now: number) {
-  return slot.plannedAt < now ? 'missed' : 'planned'
+function expired(slot: ScheduleSlot, now: number, eligibleAfter: number | null) {
+  return slotStart(slot, eligibleAfter) < now ? 'missed' : 'planned'
 }
 
 // All calls run inside the caller's write transaction. Only the latest
 // revision can grow. Its predecessor is filled up to the change first.
-export async function materialize(db: WorkoutDatabase, profile: Profile, now: number) {
+export async function materialize(db: WorkoutDatabase, profile: Profile, now: number, eligibleAfter: number | null) {
   const versions = await db.scheduleRevisions.where('scheduleId').equals(profile.id).sortBy('revision')
   let current = versions.at(-1)
   if (!current) {
@@ -45,8 +45,8 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
       // A removed session releases its original slot, never a replacement.
       if (existing.has(slot.linkedSessionId)) continue
       slot.linkedSessionId = null
-    } else if (slot.status === expired(slot, now)) continue
-    slot.status = expired(slot, now)
+    } else if (slot.status === expired(slot, now, eligibleAfter)) continue
+    slot.status = expired(slot, now, eligibleAfter)
     changed.push(slot)
   }
   const through = horizon(now, current.timezone)
@@ -57,8 +57,9 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
       const slot: ScheduleSlot = {
         ...occurrence, id: crypto.randomUUID(), scheduleId: profile.id, scheduleRevisionId: current.id,
         timezone: current.timezone, movedFrom: null, linkedSessionId: null,
-        status: occurrence.plannedAt < now ? 'missed' : 'planned',
+        status: 'planned',
       }
+      slot.status = expired(slot, now, eligibleAfter)
       slots.push(slot)
       changed.push(slot)
     }
@@ -69,9 +70,9 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
 }
 
 export async function editSchedule(
-  db: WorkoutDatabase, profile: Profile, expectedId: string, edit: ScheduleEdit, now: number,
+  db: WorkoutDatabase, profile: Profile, expectedId: string, edit: ScheduleEdit, now: number, eligibleAfter: number | null,
 ) {
-  const state = await materialize(db, profile, now)
+  const state = await materialize(db, profile, now, eligibleAfter)
   if (!state || state.current.id !== expectedId || now < state.current.effectiveFrom) {
     throw new RangeError('Расписание изменилось. Проверьте текущую неделю')
   }
@@ -88,7 +89,7 @@ export async function editSchedule(
     if (future.length) await db.scheduleSlots.bulkPut(future)
     await db.profiles.put(updated)
     await db.scheduleRevisions.add(next)
-    await materialize(db, updated, now)
+    await materialize(db, updated, now, eligibleAfter)
     return
   }
   const slot = slots.find(item => item.id === edit.slot.id)
@@ -115,8 +116,8 @@ export async function editSchedule(
   await db.scheduleSlots.put({ ...slot, plannedAt, movedFrom: slot.movedFrom ?? slot.plannedAt })
 }
 
-export async function attachSlot(db: WorkoutDatabase, profile: Profile, session: Session) {
-  const state = await materialize(db, profile, session.startedAt)
+export async function attachSlot(db: WorkoutDatabase, profile: Profile, session: Session, eligibleAfter: number | null) {
+  const state = await materialize(db, profile, session.startedAt, eligibleAfter)
   if (!state) {
     if (session.slotId !== null) throw new RangeError('Занятие не найдено')
     return
@@ -132,14 +133,14 @@ export async function attachSlot(db: WorkoutDatabase, profile: Profile, session:
   if (candidate) await db.scheduleSlots.put({ ...candidate, linkedSessionId: session.id, status: 'planned' })
 }
 
-export async function finishSlot(db: WorkoutDatabase, session: Session, attempted: boolean) {
+export async function finishSlot(db: WorkoutDatabase, session: Session, attempted: boolean, eligibleAfter: number | null) {
   if (!session.slotId) return
   const slot = await db.scheduleSlots.get(session.slotId)
   if (!slot || slot.linkedSessionId !== session.id) throw new RangeError('Связь с расписанием изменилась')
   if (attempted) {
     slot.status = session.status === 'completed' ? 'completed' : 'partial'
   } else {
-    slot.status = expired(slot, session.endedAt!)
+    slot.status = expired(slot, session.endedAt!, eligibleAfter)
     slot.linkedSessionId = null
     session.slotId = null
   }
