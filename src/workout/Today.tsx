@@ -14,8 +14,8 @@ import {
 import { getResult, type Workout, WorkoutResult } from './WorkoutResult'
 import { isTouchClick, RestStep, SetStep, type SkipTouch } from './WorkoutSteps'
 
-const skipRepeatWindowMs = 300
-const skipRepeatRadiusPx = 12
+const repeatWindowMs = 300
+const repeatRadiusPx = 12
 const readerRefreshMs = 500
 const initialReadiness = summarizeReadiness([])
 
@@ -95,13 +95,16 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const [writeToken, setWriteToken] = useState(initial.writeToken)
   const [writeAvailable, setWriteAvailable] = useState(false)
   const [settingUp, setSettingUp] = useState(false)
-  const [template, setTemplate] = useState<WorkoutTemplate>()
+  const [choice, setChoice] = useState<{ template: WorkoutTemplate; checkCount: number; tired: boolean }>()
+  const template = choice?.checkCount === readiness.checkCount ? choice.template : undefined
+  const [restSaved, setRestSaved] = useState(false)
   const [finishingEarly, setFinishingEarly] = useState(false)
   const [busy, setBusy] = useState(false)
   const [issue, setIssue] = useState<{ message: string; conflict: boolean }>()
   const [resumeRequest, requestResume] = useState(0)
+  const choiceHeading = useRef<HTMLHeadingElement>(null)
   const writing = useRef(false)
-  const recentSkip = useRef<(SkipTouch & { until: number }) | undefined>(undefined)
+  const recentPress = useRef<(SkipTouch & { until: number; touchOnly?: boolean }) | undefined>(undefined)
   const writeSequence = useRef(0)
   const readResumeRequest = useRef(0)
   const navigate = useNavigate()
@@ -113,38 +116,46 @@ function TodayFlow({ repository, ...initial }: TodayData) {
   const blocked = busy || !canWrite
   const painBusy = workout ? blocked : busy
 
+  useLayoutEffect(() => {
+    // A reused button (Back → Ready) must not receive the next Enter or Space.
+    choiceHeading.current?.focus({ preventScroll: true })
+  }, [choice])
+
   useEffect(() => {
     // The setup form can leave the plan above the viewport on mobile.
     if (profileId) window.scrollTo(0, 0)
-  }, [profileId, template, draft?.id])
+  }, [profileId, template, choice?.tired, draft?.id])
 
   useEffect(() => {
-    function blockRepeatedSkip(event: MouseEvent) {
-      const previous = recentSkip.current
-      if (!previous || !isTouchClick(event) || performance.now() >= previous.until) return
+    function blockRepeatedPress(event: MouseEvent) {
+      const previous = recentPress.current
+      if (!previous || performance.now() >= previous.until) return
+      if (previous.touchOnly ? !isTouchClick(event) : event.detail === 0) return
       const { clientX, clientY } = event
       const { left, top, right, bottom } = previous.area
       const insideOldButton = clientX >= left && clientX < right && clientY >= top && clientY < bottom
-      const nearOriginalTouch = Math.hypot(clientX - previous.clientX, clientY - previous.clientY) <= skipRepeatRadiusPx
+      const nearOriginalTouch = Math.hypot(clientX - previous.clientX, clientY - previous.clientY) <= repeatRadiusPx
       if (!insideOldButton && !nearOriginalTouch) return
 
-      // The next screen can place a different control where the skip button was.
+      // The next screen can place a different control where the previous button was.
       event.preventDefault()
       event.stopPropagation()
     }
 
-    window.addEventListener('click', blockRepeatedSkip, true)
-    return () => window.removeEventListener('click', blockRepeatedSkip, true)
+    window.addEventListener('click', blockRepeatedPress, true)
+    return () => window.removeEventListener('click', blockRepeatedPress, true)
   }, [])
 
   useEffect(() => {
     if (!profileId) return
-    // A report from another tab must reach the writer even without a focus
-    // change. An ordinary ready check leaves the current form alone.
-    let previous = JSON.stringify(initial.readiness)
+    // Pain must interrupt even a hidden tab. Let concurrent Ready clicks
+    // finish before the normal reader refresh replaces the form. Both
+    // start and rest still check the answer count in their transaction.
+    const observed = ({ draft, restrictions }: ReadinessState) => JSON.stringify({ draft, restrictions })
+    let previous = observed(initial.readiness)
     const subscription = repository.observeReadiness(profileId).subscribe({
       next(state) {
-        const updated = JSON.stringify(state)
+        const updated = observed(state)
         if (previous === updated) return
         previous = updated
         requestResume((value) => value + 1)
@@ -200,7 +211,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       }
       setReadiness(data.readiness)
       if (data.readiness.draft) {
-        setTemplate(undefined)
+        setChoice(undefined)
         if (!result) {
           setWorkout(undefined)
           setWriteToken(undefined)
@@ -210,7 +221,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           result.session.revision <= sessionRevision)) return
 
       setIssue(undefined)
-      setTemplate(undefined)
+      setChoice(undefined)
       setFinishingEarly(false)
       if (result.session.phase === 'summary') {
         void navigate(`/workouts/${encodeURIComponent(result.session.id)}`, { replace: true })
@@ -262,7 +273,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         return
       }
       setFinishingEarly(false)
-      recentSkip.current = undefined
+      recentPress.current = undefined
       setWriteToken(token)
     }, 'Не удалось получить право записи.')
   }
@@ -284,8 +295,36 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     })
   }
 
+  function showRestChoice(tired: boolean, event: React.MouseEvent<HTMLButtonElement>) {
+    if (!choice) return
+    // A repeat can hit Pain on the way in or Ready on the way back.
+    const { detail, clientX, clientY, currentTarget } = event
+    recentPress.current = detail > 0 ? {
+      clientX, clientY, area: currentTarget.getBoundingClientRect(), until: performance.now() + repeatWindowMs,
+    } : undefined
+    if (!tired) setIssue(undefined)
+    setChoice({ ...choice, tired })
+  }
+
+  function askReadiness(template: WorkoutTemplate) {
+    recentPress.current = undefined
+    setIssue(undefined)
+    setRestSaved(false)
+    setChoice({ template, checkCount: readiness.checkCount, tired: false })
+  }
+
+  function confirmRest() {
+    if (!template || !choice?.tired || !profileId) return
+    return run(async () => {
+      await repository.saveRest(profileId, choice.checkCount, Date.now())
+      setReadiness({ ...readiness, checkCount: choice.checkCount + 1 })
+      setChoice(undefined)
+      setRestSaved(true)
+    })
+  }
+
   function confirmReadiness() {
-    if (!template || !profile || !calibration || !supportsPullUps(profile)) return
+    if (!template || !choice || choice.tired || !profile || !calibration || !supportsPullUps(profile)) return
     const plan = getProfilePlan(profile, calibration)
     if (plan?.kind !== 'plan') return
     return run(async () => {
@@ -301,7 +340,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
             id, profileId: profile.id, mode: 'standard', slotId: null, readinessCheckId, startedAt: now,
             timezoneAtStart: profile.timezone, localDate: workoutLocalDate(now, profile.timezone),
             planSnapshot: buildInitialSnapshot(calibration, plan, id, template),
-          }, { id: readinessCheckId, checkedAt: now, readiness: 'ready', painExerciseIds: [], resolvedPainEventIds: [] })
+          }, { id: readinessCheckId, checkedAt: now, readiness: 'ready', painExerciseIds: [], resolvedPainEventIds: [] }, choice.checkCount)
           setWriteToken(repository.getWriteToken(profile.id))
           setWorkout({ session, sets: [], timer: undefined, feedback: undefined })
         } catch (error) {
@@ -311,7 +350,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           await refreshWorkout(winner.id)
         }
       }
-      setTemplate(undefined)
+      setChoice(undefined)
     })
   }
 
@@ -322,7 +361,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       const snapshot = await repository.readToday(profileId)
       setReadiness(snapshot.readiness)
       setWorkout(snapshot.workout)
-      setTemplate(undefined)
+      setChoice(undefined)
       setFinishingEarly(false)
       if (!snapshot.workout) setWriteToken(undefined)
     })
@@ -414,7 +453,7 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       return run(async () => {
         await repository.recordSet({ sessionId: id, setId: set.id, expectedRevision: revision, actual, formConfirmed: false }, Date.now(), commandToken)
         await refreshWorkout(id)
-        recentSkip.current = skipTouch && { ...skipTouch, until: performance.now() + skipRepeatWindowMs }
+        recentPress.current = skipTouch && { ...skipTouch, touchOnly: true, until: performance.now() + repeatWindowMs }
       })
     }
 
@@ -479,9 +518,18 @@ function TodayFlow({ repository, ...initial }: TodayData) {
       return <p>Подтягивания временно недоступны из-за отметки боли.</p>
     }
     const extrasBlocked = optionalBlock.some(({ exercise }) => isRestrictedExercise(exercise.id, blockedExerciseIds))
-    if (template && (template === 'main' || !extrasBlocked)) return (
+    if (template && choice?.tired) return (
       <>
-        <h2>Как вы себя чувствуете?</h2>
+        <h2 ref={choiceHeading} tabIndex={-1}>Хотите отдохнуть?</h2>
+        <p>Сохраним отметку «Устал». Тренировка не начнётся.</p>
+        <button type="button" disabled={busy} onClick={confirmRest}>Отдохнуть</button>
+        <button type="button" className="secondary" disabled={busy}
+          onClick={(event) => showRestChoice(false, event)}>Назад</button>
+      </>
+    )
+    if (template && choice && (template === 'main' || !extrasBlocked)) return (
+      <>
+        <h2 ref={choiceHeading} tabIndex={-1}>Как вы себя чувствуете?</h2>
         {template === 'withExtras' ? (
           <>
             <OptionalBlock />
@@ -491,23 +539,26 @@ function TodayFlow({ repository, ...initial }: TodayData) {
         <p>Нажмите «Готов», если чувствуете себя хорошо и у вас ничего не болит.</p>
         <button type="button" disabled={busy} onClick={confirmReadiness}>Готов</button>
         <button type="button" className="secondary" disabled={busy}
-          onClick={() => { setTemplate(undefined); setIssue(undefined) }}>Назад</button>
+          onClick={(event) => showRestChoice(true, event)}>Устал</button>
+        <button type="button" className="secondary" disabled={busy}
+          onClick={() => { setChoice(undefined); setIssue(undefined) }}>Назад</button>
       </>
     )
     return (
       <>
+        {restSaved && <p role="status">Отметка «Устал» сохранена. Вы выбрали отдых.</p>}
         <h2>Подтягивания</h2>
         <p>Для тренировки нужен турник.</p>
         <p>{plan.sets.length} подходов по {plan.sets[0]} {plan.sets[0] === 1 ? 'повторению' : 'повторения'}</p>
         <p>Отдых между подходами: {plan.restSeconds} секунд</p>
         <strong id="main-plan">Без дополнительных упражнений</strong>
         <p>Длительность — {(plan.sets.length - 1) * plan.restSeconds / 60} мин отдыха плюс время на разминку и подходы.</p>
-        <button type="button" aria-describedby="main-plan" onClick={() => setTemplate('main')}>Начать</button>
+        <button type="button" aria-describedby="main-plan" onClick={() => askReadiness('main')}>Начать</button>
         {!extrasBlocked && (
           <>
             <strong>15–25 минут с дополнениями</strong>
             <OptionalBlock />
-            <button type="button" className="secondary" onClick={() => setTemplate('withExtras')}>Начать с дополнениями</button>
+            <button type="button" className="secondary" onClick={() => askReadiness('withExtras')}>Начать с дополнениями</button>
           </>
         )}
         <ProfileDetails profile={profile} calibration={calibration} />

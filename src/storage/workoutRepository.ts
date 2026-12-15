@@ -167,6 +167,12 @@ export class WorkoutOwnershipError extends WorkoutConflictError {
   }
 }
 
+function requireCurrentAnswer(state: ReadinessState, expectedCount?: number) {
+  if (expectedCount !== undefined && state.checkCount !== expectedCount) {
+    throw new WorkoutConflictError('Самочувствие изменилось. Проверьте его заново')
+  }
+}
+
 function requireAvailableLoad(state: ReadinessState, mode: Session['mode'], sets: readonly PlannedSet[]) {
   if (state.draft) throw new WorkoutConflictError('Сначала подтвердите затронутые упражнения')
   const controlTestRestriction = controlTestRestrictionMessage(mode, state)
@@ -359,6 +365,20 @@ export class WorkoutRepository {
     })
   }
 
+  async saveRest(profileId: string, expectedCount: number, now: number): Promise<void> {
+    const { profiles, readinessChecks, sessions } = this.db
+    await this.db.transaction('rw', profiles, readinessChecks, sessions, async () => {
+      if (!await profiles.get(profileId)) throw new WorkoutConflictError('Локальный профиль не найден')
+      const state = await this.readReadiness(profileId)
+      if (state.draft) throw new WorkoutConflictError('Сначала подтвердите затронутые упражнения')
+      requireCurrentAnswer(state, expectedCount)
+      if (await this.findOpenSession(profileId)) throw new WorkoutConflictError('Тренировка уже начата')
+      await readinessChecks.add({
+        id: crypto.randomUUID(), profileId, checkedAt: now, readiness: 'tired', painExerciseIds: [], resolvedPainEventIds: [],
+      })
+    })
+  }
+
   // A report can only stop work. It never uses the rendered session or grants
   // write access. Serializing with startSession covers either order of the race.
   async beginPainDraft(profileId: string, now: number): Promise<void> {
@@ -457,23 +477,23 @@ export class WorkoutRepository {
     })
   }
 
-  async startSession(input: SessionStart, readiness?: ReadinessCheck): Promise<Session> {
+  async startSession(input: SessionStart, readiness?: ReadinessCheck, expectedCount?: number): Promise<Session> {
     const { profileId } = input
     const current = this.getWriteToken(profileId)
-    if (current) return this.insertSession(input, readiness, current, false)
+    if (current) return this.insertSession(input, readiness, current, false, expectedCount)
     if (typeof navigator === 'undefined' || !navigator.locks) {
       throw new WorkoutOwnershipError('Браузер не поддерживает блокировку записи тренировки')
     }
     let started: Session | undefined
     const token = await acquireWorkoutLock(this.lockName(profileId), async (token) => {
-      started = await this.insertSession(input, readiness, token, true)
+      started = await this.insertSession(input, readiness, token, true, expectedCount)
       return true
     })
     if (!token || !started) throw new WorkoutOwnershipError('Тренировка уже открыта в другой вкладке')
     return started
   }
 
-  private insertSession(input: SessionStart, readiness: ReadinessCheck | undefined, token: string, claiming: boolean) {
+  private insertSession(input: SessionStart, readiness: ReadinessCheck | undefined, token: string, claiming: boolean, expectedCount?: number) {
     const { profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners } = this.db
     return this.db.transaction('rw', [profiles, calibrations, sessions, readinessChecks, setLogs, workoutOwners], async () => {
       if (claiming) {
@@ -502,17 +522,21 @@ export class WorkoutRepository {
       if (existingLogs.some((log) => log !== undefined)) {
         throw new WorkoutConflictError('План содержит подход, уже сохранённый в другой тренировке')
       }
-      requireAvailableLoad(await this.readReadiness(input.profileId), input.mode, sets)
+      const state = await this.readReadiness(input.profileId)
+      requireAvailableLoad(state, input.mode, sets)
+      requireCurrentAnswer(state, expectedCount)
       if (readiness) {
-        if (readiness.id !== input.readinessCheckId || readiness.readiness === 'pain' ||
+        if (readiness.id !== input.readinessCheckId || readiness.readiness !== 'ready' ||
             readiness.painExerciseIds.length > 0 || readiness.resolvedPainEventIds.length > 0 ||
             readiness.draftPainExerciseIds?.length) {
           throw new WorkoutConflictError('Проверьте отметку самочувствия')
         }
         await readinessChecks.add(readiness)
       }
-      if (input.readinessCheckId !== null && !await readinessChecks.get(input.readinessCheckId)) {
-        throw new WorkoutConflictError('Отметка самочувствия не найдена')
+      if (input.readinessCheckId !== null) {
+        const check = await readinessChecks.get(input.readinessCheckId)
+        if (!check) throw new WorkoutConflictError('Отметка самочувствия не найдена')
+        if (check.readiness !== 'ready') throw new WorkoutConflictError('Проверьте отметку самочувствия')
       }
       const session: StoredSession = {
         ...input,
