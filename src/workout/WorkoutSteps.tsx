@@ -1,30 +1,81 @@
-import { useEffect, useState } from 'react'
+import { useLayoutEffect, useState } from 'react'
+import { restExtensionSeconds, type RestChange, type TimerState } from '../storage/workoutRepository'
 
-export function RestStep({ deadline, ordinal, busy, onStart }: {
-  deadline: number
-  ordinal: number
-  busy: boolean
-  onStart: () => void
-}) {
-  const [now, setNow] = useState(Date.now)
+// Keep the clock sample while a pause or the early-finish form hides the controls.
+// A new document has no comparable monotonic sample. Trust the stored deadline.
+export function useRestClock(timer: TimerState | undefined) {
+  const [remaining, setRemaining] = useState(0)
+  const [clockChanged, setClockChanged] = useState(false)
+  const deadline = timer?.restEndsAt
 
-  useEffect(() => {
-    const updateTime = () => setNow(Date.now())
+  useLayoutEffect(() => {
+    setClockChanged(false)
+    if (deadline === undefined) return
+    let previous: { wall: number; monotonic: number; hidden: boolean } | undefined
+    const updateTime = () => {
+      const now = Date.now()
+      const monotonic = performance.now()
+      if (previous) {
+        const elapsed = monotonic - previous.monotonic
+        const jump = now - previous.wall - elapsed
+        // A stopped clock while hidden cannot distinguish sleep from a forward jump.
+        const suspended = previous.hidden && elapsed === 0 && jump > 0
+        // Date.now() records whole milliseconds. Its two samples can lose a fraction
+        // of a millisecond in either direction relative to performance.now().
+        if (!suspended && Math.ceil(Math.abs(jump)) >= 60_000) setClockChanged(true)
+      }
+      previous = { wall: now, monotonic, hidden: document.visibilityState === 'hidden' }
+      setRemaining(Math.max(0, Math.ceil((deadline - now) / 1000)))
+    }
+    updateTime()
     const interval = window.setInterval(updateTime, 250)
     document.addEventListener('visibilitychange', updateTime)
+    window.addEventListener('focus', updateTime)
+    window.addEventListener('pageshow', updateTime)
     return () => {
       window.clearInterval(interval)
       document.removeEventListener('visibilitychange', updateTime)
+      window.removeEventListener('focus', updateTime)
+      window.removeEventListener('pageshow', updateTime)
     }
-  }, [])
+  }, [deadline, timer?.sessionId, timer?.restStartedAt])
 
-  const remaining = Math.max(0, Math.ceil((deadline - now) / 1000))
+  return { remaining, clockChanged, acknowledge: () => setClockChanged(false) }
+}
+
+export function RestStep({ clock, ordinal, busy, onStart, onChange }: {
+  clock: ReturnType<typeof useRestClock>
+  ordinal: number
+  busy: boolean
+  onStart: () => void
+  onChange?: (change: RestChange) => void
+}) {
+  const { remaining, clockChanged, acknowledge } = clock
   const seconds = String(remaining % 60).padStart(2, '0')
   return (
     <>
       <h2>Отдых</h2>
       <p>Следующий подход: {ordinal}</p>
       <p role="timer" aria-label="Осталось отдыхать" className="workout-timer">{Math.floor(remaining / 60)}:{seconds}</p>
+      {clockChanged && (
+        <>
+          <p role="status">Системное время изменилось. Проверьте остаток отдыха или перезапустите таймер.</p>
+          {onChange && (
+            <>
+              <button type="button" className="secondary" disabled={busy} onClick={acknowledge}>Оставить текущий отсчёт</button>
+              <button type="button" className="secondary" disabled={busy} onClick={() => onChange('restart')}>Перезапустить таймер</button>
+            </>
+          )}
+        </>
+      )}
+      {remaining > 0 && onChange && !clockChanged && (
+        <>
+          <button type="button" className="secondary" disabled={busy} onClick={() => onChange('extend')}>
+            Продлить на {restExtensionSeconds} с
+          </button>
+          <button type="button" className="secondary" disabled={busy} onClick={() => onChange('skip')}>Пропустить отдых</button>
+        </>
+      )}
       {remaining === 0 && <button type="button" disabled={busy} onClick={onStart}>Можно начинать</button>}
     </>
   )
