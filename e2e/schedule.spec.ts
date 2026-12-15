@@ -884,3 +884,86 @@ test('late release does not carry the slot across local midnight', async ({ page
   expect(sessions[0].slotId).not.toBe(original.id)
   expect(slots.find(slot => slot.id === original.id)).toMatchObject({ status: 'missed', linkedSessionId: null })
 })
+
+async function retainTokyoMonday(page: Page, changeAt = '2026-12-06T15:30Z') {
+  const manual = '2026-12-06T15:30Z'
+  await setup(page, manual)
+  await page.getByLabel('Часовой пояс').fill('Asia/Tokyo')
+  await page.getByLabel('Время занятия 1').fill('01:00')
+  await save(page)
+  const { slots: [original] } = await read(page)
+  expect(original).toMatchObject({
+    originalLocalDate: '2026-12-07', timezone: 'Asia/Tokyo', plannedAt: Date.parse('2026-12-06T16:00Z'),
+  })
+  const url = await recordManual(page, Date.parse(manual))
+  const before = await read(page)
+  expect(before.sessions).toMatchObject([{ slotId: original.id, localDate: '2026-12-07', timezoneAtStart: 'Asia/Tokyo' }])
+  await at(page, changeAt)
+  await page.goto('/')
+  await button(page, 'Изменить расписание').click()
+  await page.getByLabel('Часовой пояс').fill('Europe/Moscow')
+  await button(page, 'Сохранить расписание').click()
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  const after = await read(page)
+  expect(after.sessions).toEqual(before.sessions)
+  expect(after.slots.find(slot => slot.id === original.id)).toEqual(before.slots[0])
+  return { original, url }
+}
+
+for (const release of ['2026-12-06T20:59Z', '2026-12-06T21:00Z', '2026-12-06T21:01Z']) {
+  test(`Tokyo Monday stays on Moscow Sunday after release at ${release}`, async ({ page }) => {
+    const { original, url } = await retainTokyoMonday(page)
+    await at(page, release)
+    await removeResult(page, url)
+    await at(page, '2026-12-06T21:02Z')
+    await page.reload()
+    expect.soft(await page.getByText(/Ближайшее занятие/).innerText()).toContain('09.12.2026, 19:00')
+    await page.getByText('Расписание по неделям').click()
+    const calendar = page.locator('details').filter({ hasText: 'Расписание по неделям' })
+    expect.soft(await calendar.innerText()).toContain('Пока нет прошедших тренировок')
+    await button(page, 'Предыдущая неделя').click()
+    expect.soft(await calendar.innerText()).toContain('06.12.2026, 19:00 · Europe/Moscow · Пропущено')
+    expect.soft(await calendar.innerText()).toContain('Начато по расписанию — 0 из 1')
+
+    await begin(page)
+    const { slots, sessions } = await read(page)
+    expect.soft(sessions).toMatchObject([{ slotId: null, localDate: '2026-12-07', timezoneAtStart: 'Europe/Moscow' }])
+    expect.soft(slots.filter(slot => slot.plannedAt === original.plannedAt)).toMatchObject([{
+      id: original.id, originalLocalDate: original.originalLocalDate, timezone: 'Europe/Moscow',
+      status: 'missed', linkedSessionId: null,
+    }])
+    await page.getByRole('spinbutton').fill('3')
+    await button(page, 'Подтвердить подход').click()
+    await expect(page.getByRole('timer')).toBeVisible()
+    await at(page, '2026-12-06T21:03Z')
+    await finish(page)
+    await page.goto('/progress')
+    await expect(page.getByText('Неделя с 2026-12-07')).toBeVisible()
+    const week = page.locator('section').filter({ hasText: 'Неделя с 2026-12-07' }).last()
+    expect.soft(await week.innerText()).toContain('Пока нет прошедших тренировок')
+    await button(page, 'Предыдущая неделя').click()
+    await expect(page.getByText('Начато по расписанию — 0 из 1')).toBeVisible()
+  })
+}
+
+test('Tokyo Monday is still available just before Moscow midnight', async ({ page }) => {
+  const { original, url } = await retainTokyoMonday(page)
+  await at(page, '2026-12-06T20:59Z')
+  await removeResult(page, url)
+  await at(page, '2026-12-06T20:59:59.999Z')
+  await begin(page)
+  expect((await read(page)).sessions).toMatchObject([{ slotId: original.id, localDate: '2026-12-06' }])
+})
+
+for (const changeAt of ['2026-12-06T16:00Z', '2026-12-06T16:01Z']) {
+  test(`changing to Moscow at ${changeAt} preserves Tokyo history without offering yesterday`, async ({ page }) => {
+    const { original, url } = await retainTokyoMonday(page, changeAt)
+    await at(page, '2026-12-06T21:01Z')
+    await removeResult(page, url)
+    expect.soft(await page.getByText(/Ближайшее занятие/).innerText()).toContain('09.12.2026, 19:00')
+    await begin(page)
+    const { sessions, slots } = await read(page)
+    expect(sessions).toMatchObject([{ slotId: null, localDate: '2026-12-07' }])
+    expect(slots.find(slot => slot.id === original.id)).toEqual({ ...original, status: 'missed' })
+  })
+}

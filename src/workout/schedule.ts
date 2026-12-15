@@ -84,8 +84,12 @@ export function availableSlot(
   const slot = slots.filter(item => {
     if (item.status !== 'planned' && item.status !== 'missed') return false
     const date = slotDate(item)
-    // An edit after today's planned time leaves that occurrence in its original revision.
-    if (item.scheduleRevisionId !== revision.id && (date !== today || replacedToday)) return false
+    // A late start must still be on the planned day in both calendars.
+    if (item.scheduleRevisionId !== revision.id) {
+      if (date !== today || replacedToday) return false
+      if (item.timezone !== revision.timezone &&
+        (workoutLocalDate(item.plannedAt, revision.timezone) !== today || workoutLocalDate(now, item.timezone) !== date)) return false
+    }
     return date >= earliest && !taken.has(date)
   }).sort((a, b) => a.plannedAt - b.plannedAt)[0]
   if (slot) return { slot, suggestedAt: slotStart(slot, eligibleAfter) }

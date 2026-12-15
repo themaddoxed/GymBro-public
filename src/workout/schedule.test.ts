@@ -81,3 +81,12 @@ test('a same-day revision cannot offer the retired time or claim a second sessio
   expect(availableSlot([{ ...retired, linkedSessionId: 'workout' }, current], schedule, retired.plannedAt, null))
     .toBeUndefined()
 })
+
+test('a later timezone edit cannot extend the day of a retained occurrence', () => {
+  const plannedAt = Date.parse('2026-12-07T10:00Z') // 19:00 in Tokyo and 13:00 in Moscow
+  const retained = { ...slots[0], timezone: 'Asia/Tokyo', plannedAt, status: 'missed' as const }
+  const moscow = { ...schedule, id: 'moscow', revision: 2, effectiveFrom: plannedAt + 1 }
+  const midnight = Date.parse('2026-12-07T15:00Z')
+  expect(availableSlot([retained], moscow, midnight - 1, null)?.slot).toEqual(retained)
+  expect(availableSlot([retained], moscow, midnight, null)).toBeUndefined()
+})
