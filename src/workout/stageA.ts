@@ -4,7 +4,7 @@ import type { Calibration, PlanSnapshot, Profile } from '../storage/workoutRepos
 const pullUpBar = 'pull-up-bar'
 export const pullUpId = 'pull-up'
 const movementStandardId = 'pull-up-standard'
-const algorithmVersion = 'stage-a-1'
+export const algorithmVersion = 'stage-a-1'
 const minuteMs = 60_000
 const dayMs = 24 * 60 * minuteMs
 const weekMs = 7 * dayMs
