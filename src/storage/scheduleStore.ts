@@ -55,7 +55,7 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
     await db.scheduleRevisions.add(current)
   }
   const slots = await db.scheduleSlots.where('scheduleId').equals(profile.id).toArray()
-  const changed: ScheduleSlot[] = []
+  const changed = new Set<ScheduleSlot>()
   const linked = slots.flatMap(slot => slot.linkedSessionId ? [slot.linkedSessionId] : [])
   const existing = new Map((await db.sessions.bulkGet(linked)).map(session => [session?.id, session]))
   for (const slot of slots) {
@@ -66,6 +66,7 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
     if (released) {
       if (slot.timezone !== released.timezone) slot.movedFromTimezone ??= slot.timezone
       slot.timezone = released.timezone
+      slot.retainedRevisionId ??= slot.scheduleRevisionId
       slot.scheduleRevisionId = released.id
     }
     let status: ScheduleSlot['status'] = expired(slot, now, eligibleAfter)
@@ -78,12 +79,21 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
     if (!released && slot.status === status && slot.linkedSessionId === linkedSessionId) continue
     slot.linkedSessionId = linkedSessionId
     slot.status = status
-    changed.push(slot)
+    changed.add(slot)
   }
   const through = horizon(now, current.timezone)
   if (!current.through || current.through < through) {
     // A retained start (including one delayed by recovery) still occupies its date.
-    const filledDates = new Set(slots.filter(slot => slot.linkedSessionId || slot.status === 'planned')
+    const filledDates = new Set(slots.filter(slot => {
+      // Keep later alternatives for past manual results so a time correction
+      // can cross the revision boundary, regardless of entry order.
+      const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
+      if (session && session.mode === 'manual' && slot.plannedAt <= current.effectiveFrom &&
+          !releaseRevision(slot, versions) && matchesSlotDay(slot, session.startedAt, current.timezone, slotDate(slot))) {
+        return false
+      }
+      return slot.linkedSessionId || slot.status === 'planned'
+    })
       .flatMap(slot => reservedDates(slot, versions)))
     for (const occurrence of occurrences(current, through)) {
       if (filledDates.has(occurrence.originalLocalDate)) continue
@@ -94,11 +104,28 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
       }
       slot.status = expired(slot, now, eligibleAfter)
       slots.push(slot)
-      changed.push(slot)
+      changed.add(slot)
     }
     await db.scheduleRevisions.put({ ...current, through })
   }
-  if (changed.length) await db.scheduleSlots.bulkPut(changed)
+  // Only a later schedule's automatic replacement is covered. Never hide
+  // a second time from the same revision or revive an explicit cancellation.
+  const manual = new Map<string, number>()
+  for (const slot of slots) {
+    const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
+    if (session && session.mode === 'manual') manual.set(slotDate(slot), session.startedAt)
+  }
+  const starts = new Map(versions.map(version => [version.id, version.effectiveFrom]))
+  for (const slot of slots) {
+    if (slot.linkedSessionId || slot.movedFrom !== null || (slot.status === 'cancelled' && !slot.covered)) continue
+    const performed = manual.get(slotDate(slot))
+    const covered = performed !== undefined && performed < starts.get(slot.scheduleRevisionId)!
+    if (covered === !!slot.covered) continue
+    slot.covered = covered
+    slot.status = covered ? 'cancelled' : expired(slot, now, eligibleAfter)
+    changed.add(slot)
+  }
+  if (changed.size) await db.scheduleSlots.bulkPut([...changed])
   return { current, slots, versions }
 }
 
@@ -116,8 +143,11 @@ export async function editSchedule(
       preferences: { ...profile.preferences, currentSchedule: JSON.stringify(edit.times) },
     }
     const next = revision(updated, edit.times, now, (state?.current.revision ?? 0) + 1)
-    const future = state?.slots.filter(editable) ?? []
-    for (const slot of future) slot.status = 'cancelled'
+    const future = state?.slots.filter(slot => editable(slot) || (slot.covered && slot.plannedAt > now)) ?? []
+    for (const slot of future) {
+      slot.status = 'cancelled'
+      if (slot.covered) slot.covered = false
+    }
     if (future.length) await db.scheduleSlots.bulkPut(future)
     await db.profiles.put(updated)
     await db.scheduleRevisions.add(next)
@@ -150,7 +180,7 @@ export async function editSchedule(
   // Confirming the new wall time can be an explicit move to the same instant.
   if (slot.plannedAt === plannedAt && (slot.movedFrom !== null || !slot.movedFromTimezone)) return
   await db.scheduleSlots.put({
-    ...slot, plannedAt, timezone: current.timezone, scheduleRevisionId: current.id,
+    ...slot, plannedAt, timezone: current.timezone, scheduleRevisionId: current.id, retainedRevisionId: undefined,
     movedFrom: slot.movedFrom ?? slot.plannedAt,
   })
 }
@@ -201,16 +231,24 @@ export async function attachManual(
   if (!state) return
   // Editing only the sets must not claim a slot freed by another entry.
   if (previous && !previous.slotId && previous.startedAt === session.startedAt) return
-  const slots = state.slots.filter(slot => slot.status !== 'cancelled' &&
-    matchesSlotDay(slot, session.startedAt, session.timezoneAtStart, session.localDate))
+  // Releasing a retained occurrence updates its calendar for new starts.
+  // A correction back to an earlier instant still uses its original calendar.
+  const effective = state.versions.filter(version => version.effectiveFrom <= session.startedAt)
+  const slots = state.slots.filter(slot => slot.status !== 'cancelled' || slot.covered).map(slot => {
+    if (!slot.retainedRevisionId) return slot
+    const origin = state.versions.find(version => version.id === slot.retainedRevisionId)!
+    if (origin.effectiveFrom > session.startedAt) return slot
+    const prior = releaseRevision({ ...slot, scheduleRevisionId: origin.id }, effective) ?? origin
+    return { ...slot, scheduleRevisionId: prior.id, timezone: prior.timezone }
+  }).filter(slot => matchesSlotDay(slot, session.startedAt, session.timezoneAtStart, session.localDate))
   // A retained occurrence still counts if no later revision had an
   // occurrence on this day when the workout actually started.
-  const revision = [...state.versions].reverse().find(version =>
-    version.effectiveFrom <= session.startedAt && slots.some(slot => slot.scheduleRevisionId === version.id))
+  const revision = effective.reverse().find(version => slots.some(slot => slot.scheduleRevisionId === version.id))
   const candidates = slots.filter(slot => slot.scheduleRevisionId === revision?.id)
   const previousOnDay = previous?.slotId && slots.find(slot => slot.id === previous.slotId)
   if (previousOnDay && previousOnDay.scheduleRevisionId === revision?.id) {
     session.slotId = previousOnDay.id
+    if (previousOnDay.retainedRevisionId) await db.scheduleSlots.put(previousOnDay)
     return
   }
   if (previous?.slotId) {
@@ -221,5 +259,6 @@ export async function attachManual(
   const candidate = candidates.sort((a, b) => a.plannedAt - b.plannedAt)[0]
   if (!candidate) return
   session.slotId = candidate.id
+  if (candidate.covered) candidate.covered = false
   await db.scheduleSlots.put({ ...candidate, linkedSessionId: session.id, status: 'completed' })
 }
