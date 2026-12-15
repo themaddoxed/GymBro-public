@@ -17,6 +17,7 @@ export type ScheduleSlot = {
   scheduleId: string
   scheduleRevisionId: string
   retainedRevisionId?: string
+  restoredFor?: string
   covered?: boolean
   supersededAt?: number
   timezone: string

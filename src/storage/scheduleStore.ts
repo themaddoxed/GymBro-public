@@ -34,12 +34,18 @@ function releaseRevision(slot: ScheduleSlot, versions: ScheduleRevision[]) {
   }
 }
 
+function keepsWeekday(version: ScheduleRevision, slot: ScheduleSlot) {
+  return version.weekdays.includes(new Date(slotDate(slot)).getUTCDay() || 7)
+}
+
 // A linked result retains its recorded day. Reserve the day it would
 // occupy if released as well, so another edit cannot create a duplicate.
 function reservedDates(slot: ScheduleSlot, versions: ScheduleRevision[]) {
   const dates = [slotDate(slot)]
   const target = releaseRevision(slot, versions)
-  if (target && slot.timezone !== target.timezone) dates.push(workoutLocalDate(slot.plannedAt, target.timezone))
+  if (target && slot.timezone !== target.timezone && keepsWeekday(target, slot)) {
+    dates.push(workoutLocalDate(slot.plannedAt, target.timezone))
+  }
   return dates
 }
 
@@ -52,7 +58,9 @@ function scheduledSlot(version: ScheduleRevision, occurrence: Pick<ScheduleSlot,
 
 // All calls run inside the caller's write transaction. Only the latest
 // revision can grow. Its predecessor is filled up to the change first.
-export async function materialize(db: WorkoutDatabase, profile: Profile, now: number, eligibleAfter: number | null) {
+export async function materialize(
+  db: WorkoutDatabase, profile: Profile, now: number, eligibleAfter: number | null, releasedDaySlotId?: string | null,
+) {
   const versions = await db.scheduleRevisions.where('scheduleId').equals(profile.id).sortBy('revision')
   let current = versions.at(-1)
   if (!current) {
@@ -72,8 +80,19 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
     const released = !session && releaseRevision(slot, versions)
     // A date edit and a deletion both free the original day. If that
     // weekday disappeared, there is no new calendar time to retain.
-    if (released && slot.supersededAt === undefined && !released.weekdays.includes(new Date(slotDate(slot)).getUTCDay() || 7)) {
+    if (released && slot.supersededAt === undefined && !keepsWeekday(released, slot)) {
       restoreDay(slots, versions, slot, slotDate(slot), now, changed)
+    }
+    // Returning across a revision boundary can leave a generated alternative
+    // under the original result. Releasing it must match a direct date edit.
+    if (released && slot.id === releasedDaySlotId && slot.supersededAt !== undefined && keepsWeekday(released, slot)) {
+      const replacement = slots.find(item => item.restoredFor === slot.id && item.covered &&
+        item.scheduleRevisionId === released.id)
+      if (replacement) {
+        replacement.covered = false
+        changed.add(replacement)
+        slot.supersededAt = undefined
+      }
     }
     // A retrospective link temporarily reopens an automatic cancellation.
     // Once detached, its replacement is the only scheduled time again.
@@ -179,7 +198,7 @@ export async function editSchedule(
     throw new RangeError('Перенос и отмена доступны только для будущего свободного занятия')
   }
   if (edit.kind === 'cancel') {
-    await db.scheduleSlots.put({ ...slot, status: 'cancelled' })
+    await db.scheduleSlots.put({ ...slot, status: 'cancelled', restoredFor: undefined })
     return
   }
   const plannedAt = localInstant(edit.date, edit.time, current.timezone)
@@ -266,9 +285,18 @@ function restoreDay(
     const version = versions[i]
     if (workoutLocalDate(version.effectiveFrom, version.timezone) !== date) continue
     // An existing occurrence may have been explicitly cancelled or moved.
-    if (slots.some(slot => slot.scheduleRevisionId === version.id && slot.originalLocalDate === date)) continue
+    const existing = slots.find(slot => slot.scheduleRevisionId === version.id && slot.originalLocalDate === date)
+    if (existing) {
+      if (existing.restoredFor === original.id && !existing.covered &&
+          existing.status === 'cancelled' && existing.supersededAt === undefined) {
+        existing.status = 'planned'
+        changes.add(existing)
+      }
+      continue
+    }
     for (const occurrence of occurrences({ ...version, through: null }, date)) {
       const slot = scheduledSlot(version, occurrence)
+      slot.restoredFor = original.id
       const next = versions[i + 1]
       if (next && next.effectiveFrom < slot.plannedAt) {
         slot.supersededAt = next.effectiveFrom

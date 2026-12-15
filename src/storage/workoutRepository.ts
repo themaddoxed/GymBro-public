@@ -517,7 +517,9 @@ export class WorkoutRepository {
         }
       }
       let id: string | undefined
+      let releasedDaySlotId: string | null = null
       if (command.action === 'delete') {
+        releasedDaySlotId = previous!.slotId
         await setLogs.where('sessionId').equals(command.id).delete()
         await feedback.delete(command.id)
         await timers.delete(command.id)
@@ -534,6 +536,7 @@ export class WorkoutRepository {
         id = session.id
       } else {
         const { session, sets } = manualWorkout(profile, calibration, command.entry, now, previous)
+        if (previous && previous.localDate !== session.localDate) releasedDaySlotId = previous.slotId
         await attachManual(this.db, profile, session, now, previous)
         if (previous) {
           await setLogs.where('sessionId').equals(previous.id).delete()
@@ -544,7 +547,7 @@ export class WorkoutRepository {
       }
 
       const program = await this.readProgram(profile.id)
-      await materialize(this.db, profile, now, await this.readDeadline(profile.id))
+      await materialize(this.db, profile, now, await this.readDeadline(profile.id), releasedDaySlotId)
       if (previous?.mode === 'test' && previous.status === 'completed') {
         const next = recalibrate(profile, program.history, await calibrations.toArray())
         await calibrations.add(next)
