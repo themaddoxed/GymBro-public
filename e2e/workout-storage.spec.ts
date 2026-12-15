@@ -282,3 +282,57 @@ test('reports blocked IndexedDB on Today and recovers after retry', async ({ pag
   await expect(page.getByText('План тренировки пока недоступен.')).toBeVisible()
   await expect(page.getByRole('alert')).toHaveCount(0)
 })
+
+test('a stale start cannot bypass recovery for any pull mode after a late save', async ({ page }) => {
+  await openHarness(page)
+  const result = await page.evaluate(async ({ modulePath, time }) => {
+    const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+    const repository = new api.WorkoutRepository('recovery')
+    const calibration = {
+      id: 'one', source: 'initial' as const, maxReps: 3, movementStandardId: 'pull-up-standard',
+      recordedAt: time, sourceSessionId: null,
+    }
+    await repository.saveProfile({
+      id: 'profile', name: 'Test', timezone: 'UTC', equipment: [], capabilities: [],
+      goalReps: 10, initialBaseline: 3, currentCalibrationId: calibration.id, preferences: {},
+    }, calibration)
+    const input = (mode: SessionStart['mode'], startedAt: number): SessionStart => {
+      const id = crypto.randomUUID()
+      const mainSets = Array<number>(mode === 'standard' ? 5 : 2).fill(1)
+      return {
+        id, mode, startedAt, profileId: 'profile', localDate: '2027-01-15', timezoneAtStart: 'UTC',
+        slotId: null, readinessCheckId: null,
+        planSnapshot: {
+          catalogVersion: 'test', algorithmVersion: 'test', prescriptionKey: null, calibration, mainSets,
+          restSeconds: 120, sets: mainSets.map((targetReps, i) => ({
+            id: crypto.randomUUID(), ordinal: i + 1, exerciseId: 'pullup_strict_pronated',
+            movementStandardId: calibration.movementStandardId, restAfter: i < mainSets.length - 1,
+            trackingUnit: 'reps', targetReps, targetSeconds: null,
+          })),
+        },
+      }
+    }
+    const session = await repository.startSession(input('manual', time))
+    await repository.recordSet({
+      sessionId: session.id, setId: session.currentSetId!, expectedRevision: session.revision,
+      actual: 0, formConfirmed: false, performedAt: time,
+    }, time + 60_000)
+    await repository.finalizeSession({
+      sessionId: session.id, expectedRevision: session.revision + 1, status: 'partial', endedAt: time + 3600_000,
+    })
+    const boundary = time + 48 * 3600_000
+    const errors = []
+    for (const mode of ['standard', 'quick', 'test', 'manual'] as const) {
+      try {
+        await repository.startSession(input(mode, boundary - 1))
+      } catch (error) {
+        errors.push((error as Error).message)
+      }
+    }
+    const next = await repository.startSession(input('quick', boundary))
+    repository.close()
+    return { errors, next: next.mode }
+  }, { modulePath, time: sample.time })
+  expect(result.errors).toEqual(Array(4).fill('После последней попытки тяги нужно выдержать 48 часов'))
+  expect(result.next).toBe('quick')
+})

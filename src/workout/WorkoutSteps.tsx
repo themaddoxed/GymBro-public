@@ -91,16 +91,18 @@ export type SkipTouch = {
   area: Pick<DOMRectReadOnly, 'left' | 'top' | 'right' | 'bottom'>
 }
 
-export function SetStep({ ordinal, count, target, exerciseLabelId, instructions, busy, onConfirm, onSkip }: {
+export function SetStep({ ordinal, count, target, exerciseLabelId, instructions, busy, checkForm, onConfirm, onSkip }: {
   ordinal: number
   count: number
   target: number | null
   exerciseLabelId?: string
   instructions?: string
   busy: boolean
-  onConfirm: (reps: number) => void
+  checkForm: boolean
+  onConfirm: (reps: number, formConfirmed: boolean) => void
   onSkip?: (touch?: SkipTouch) => void
 }) {
+  const [formConfirmed, setFormConfirmed] = useState(false)
   const [value, setValue] = useState('')
   const reps = Number(value)
   const valid = value.trim() !== '' && Number.isSafeInteger(reps) && reps >= 0
@@ -119,12 +121,17 @@ export function SetStep({ ordinal, count, target, exerciseLabelId, instructions,
       )}
       <form className="workout-form" onSubmit={(event) => {
         event.preventDefault()
-        if (valid) onConfirm(reps)
+        if (valid) onConfirm(reps, checkForm && formConfirmed)
       }}>
         <label htmlFor="actual-reps">Выполнено повторений</label>
         <input id="actual-reps" type="number" inputMode="numeric" min="0" step="1" required
           aria-describedby={exerciseLabelId ? `${exerciseLabelId} set-target` : 'set-target'}
           value={value} disabled={busy} onChange={(event) => setValue(event.target.value)} />
+        {checkForm && <label style={{ minHeight: 44 }}>
+          <input type="checkbox" checked={formConfirmed} disabled={busy}
+            onChange={event => setFormConfirmed(event.target.checked)} />
+          Подтверждаю технику подтягиваний
+        </label>}
         <button type="submit" disabled={busy || !valid}>Подтвердить подход</button>
       </form>
       {onSkip && <button type="button" className="secondary" disabled={busy}

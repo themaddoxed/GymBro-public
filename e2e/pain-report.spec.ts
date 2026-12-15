@@ -105,6 +105,8 @@ async function finishInOtherTab(old: Page, context: BrowserContext) {
   await takeOver(owner).click()
   await saveSet(owner, 2)
   await finish(owner)
+  await expect(owner.getByText('Время для восстановления')).toBeVisible()
+  await owner.clock.setFixedTime(new Date(startedAt + 48 * 3600_000))
   await expect(button(owner, 'Начать')).toBeVisible()
   // Restore the document's event channel, but keep the tab hidden.
   await old.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
@@ -144,7 +146,7 @@ for (const replacement of ['first set', 'rest', 'none']) {
     if (open) {
       expect(after.sessions).toContainEqual({
         ...open, status: 'paused', revision: open.revision + 1,
-        pauseIntervals: [{ startedAt, endedAt: null }],
+        pauseIntervals: [{ startedAt: startedAt + 48 * 3600_000, endedAt: null }],
       })
       expect(after.feedback).toMatchObject([{ sessionId: open.id, pain: true, painExerciseIds: [] }])
       await expect(choose(page)).toBeDisabled()
@@ -192,6 +194,8 @@ test('a read-only tab can stop the new warmup from its old form without taking o
   await expect(input(reader)).toBeDisabled()
   await saveSet(page, 2)
   await finish(page)
+  await expect(page.getByText('Время для восстановления')).toBeVisible()
+  await page.clock.setFixedTime(new Date(startedAt + 48 * 3600_000))
   await button(page, 'Начать').click()
   await button(page, 'Готов').click()
   await expect(warmup(page)).toBeEnabled()
