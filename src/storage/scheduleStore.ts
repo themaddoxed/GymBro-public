@@ -24,6 +24,16 @@ function expired(slot: ScheduleSlot, now: number, eligibleAfter: number | null) 
   return slotStart(slot, eligibleAfter) < now ? 'missed' : 'planned'
 }
 
+// A linked result retains its recorded day. If released, a future occurrence
+// will also need its day in the current calendar. Reserve both until then.
+function reservedDates(slot: ScheduleSlot, current: ScheduleRevision) {
+  const dates = [slotDate(slot)]
+  if (slot.timezone !== current.timezone && slot.plannedAt > current.effectiveFrom) {
+    dates.push(workoutLocalDate(slot.plannedAt, current.timezone))
+  }
+  return dates
+}
+
 // All calls run inside the caller's write transaction. Only the latest
 // revision can grow. Its predecessor is filled up to the change first.
 export async function materialize(db: WorkoutDatabase, profile: Profile, now: number, eligibleAfter: number | null) {
@@ -43,6 +53,15 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
     if (slot.status === 'cancelled') continue
     const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
     if (session && !session.openProfileId) continue
+    // A future occurrence retained by an earlier result is free again.
+    // Keep its instant and identity, but display and match it in the new calendar.
+    const released = !session && slot.scheduleRevisionId !== current.id &&
+      slot.plannedAt > current.effectiveFrom && slot.plannedAt >= now
+    if (released) {
+      if (slot.timezone !== current.timezone) slot.movedFromTimezone ??= slot.timezone
+      slot.timezone = current.timezone
+      slot.scheduleRevisionId = current.id
+    }
     let status: ScheduleSlot['status'] = expired(slot, now, eligibleAfter)
     if (session) {
       // An empty start can expire without losing the link needed to resume it.
@@ -50,7 +69,7 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
       if (hasSlotAttempt(slot, sets)) status = 'planned'
     }
     const linkedSessionId = session ? session.id : null
-    if (slot.status === status && slot.linkedSessionId === linkedSessionId) continue
+    if (!released && slot.status === status && slot.linkedSessionId === linkedSessionId) continue
     slot.linkedSessionId = linkedSessionId
     slot.status = status
     changed.push(slot)
@@ -58,7 +77,8 @@ export async function materialize(db: WorkoutDatabase, profile: Profile, now: nu
   const through = horizon(now, current.timezone)
   if (!current.through || current.through < through) {
     // A retained start (including one delayed by recovery) still occupies its date.
-    const filledDates = new Set(slots.filter(slot => slot.linkedSessionId || slot.status === 'planned').map(slotDate))
+    const filledDates = new Set(slots.filter(slot => slot.linkedSessionId || slot.status === 'planned')
+      .flatMap(slot => reservedDates(slot, current)))
     for (const occurrence of occurrences(current, through)) {
       if (filledDates.has(occurrence.originalLocalDate)) continue
       const slot: ScheduleSlot = {
@@ -114,16 +134,15 @@ export async function editSchedule(
   }
   const alreadyTrained = await db.sessions.where('profileId').equals(profile.id)
     .filter(session => session.localDate === edit.date && session.status !== 'abandoned').first()
-  const occupied = slots.some(item => item.id !== slot.id && item.status !== 'cancelled' && slotDate(item) === edit.date)
+  const occupied = slots.some(item => item.id !== slot.id && item.status !== 'cancelled' &&
+    reservedDates(item, current).includes(edit.date))
   // Beyond the materialized window a regular weekday is already reserved.
   const weekday = new Date(edit.date).getUTCDay() || 7
   if (alreadyTrained || occupied || (edit.date > horizon(now, current.timezone) && current.weekdays.includes(weekday))) {
     throw new RangeError('На этот день уже назначено занятие')
   }
-  if (slot.plannedAt === plannedAt && slot.timezone === current.timezone) return
-  // A released slot can belong to an older revision. The explicit move uses
-  // the current calendar, even when the new wall time denotes the same instant.
-  if (slot.timezone !== current.timezone) slot.movedFromTimezone ??= slot.timezone
+  // Confirming the new wall time can be an explicit move to the same instant.
+  if (slot.plannedAt === plannedAt && (slot.movedFrom !== null || !slot.movedFromTimezone)) return
   await db.scheduleSlots.put({
     ...slot, plannedAt, timezone: current.timezone, scheduleRevisionId: current.id,
     movedFrom: slot.movedFrom ?? slot.plannedAt,

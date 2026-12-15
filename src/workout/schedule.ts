@@ -64,7 +64,8 @@ export function horizon(now: number, timezone: string) {
 }
 
 export function slotDate(slot: ScheduleSlot) {
-  return slot.movedFrom === null ? slot.originalLocalDate : workoutLocalDate(slot.plannedAt, slot.timezone)
+  return slot.movedFrom === null && !slot.movedFromTimezone
+    ? slot.originalLocalDate : workoutLocalDate(slot.plannedAt, slot.timezone)
 }
 
 // Recovery postpones the start within this local day only. Keep the calendar instant intact.

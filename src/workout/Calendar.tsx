@@ -107,7 +107,7 @@ function Week({ calendar, now, onSelect }: {
     {week.map(slot => <div key={slot.id} className="workout-form">
       <p>{format(slot.plannedAt, slot.timezone)} · {slot.timezone} · {labels[slot.status]}
         {slot.movedFrom !== null && ` · перенесено с ${format(slot.movedFrom, slot.movedFromTimezone ?? slot.timezone)}`}
-        {slot.movedFromTimezone && slot.movedFromTimezone !== slot.timezone && ` · ${slot.movedFromTimezone}`}</p>
+        {slot.movedFrom !== null && slot.movedFromTimezone && slot.movedFromTimezone !== slot.timezone && ` · ${slot.movedFromTimezone}`}</p>
       {onSelect && slot.status === 'planned' && slot.plannedAt > now && !slot.linkedSessionId &&
         <button type="button" className="secondary" onClick={() => onSelect(slot)}>
           Изменить занятие {format(slot.plannedAt, slot.timezone)}

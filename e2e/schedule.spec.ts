@@ -694,32 +694,122 @@ test('corrections recompute the linked result and daily award, a missed day chan
   expect(after.slots[0]).toEqual({ ...slot, status: 'partial' })
 })
 
+async function retainMonday(page: Page, timezone: string, tuesday = false) {
+  await setup(page, '2026-12-07T08:00Z')
+  await save(page)
+  const { slots: [original] } = await read(page)
+  expect(original).toMatchObject({ timezone: 'Europe/Moscow', plannedAt: Date.parse('2026-12-07T16:00Z') })
+  const url = await recordManual(page, Date.parse('2026-12-07T08:00Z'))
+  expect((await read(page)).sessions).toMatchObject([{ slotId: original.id }])
+  await page.goto('/')
+  await button(page, 'Изменить расписание').click()
+  if (tuesday) await page.getByLabel('День занятия 2').selectOption('2')
+  await page.getByLabel('Часовой пояс').fill(timezone)
+  await button(page, 'Сохранить расписание').click()
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  return { original, url }
+}
+
+async function releaseMonday(page: Page, timezone: string, tuesday = false) {
+  const { original, url } = await retainMonday(page, timezone, tuesday)
+  await page.goto(url)
+  await button(page, 'Удалить тренировку').click()
+  await button(page, 'Подтвердить удаление').click()
+  await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+  await page.goto('/')
+  await page.reload()
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  return original
+}
+
+async function startReleased(page: Page, original: ScheduleSlot, timezone: string, start: string, date: string) {
+  await at(page, start)
+  await page.reload()
+  await begin(page)
+  const active = await read(page)
+  expect.soft(active.sessions).toMatchObject([{ slotId: original.id, localDate: date, timezoneAtStart: timezone }])
+  expect.soft(active.slots.filter(slot => slot.linkedSessionId)).toMatchObject([
+    { id: original.id, linkedSessionId: active.sessions[0].id },
+  ])
+  await page.getByRole('spinbutton').fill('3')
+  await button(page, 'Подтвердить подход').click()
+  await expect(page.getByRole('timer')).toBeVisible()
+  await at(page, new Date(Date.parse(start) + 60_000).toISOString())
+  await finish(page)
+  await page.reload()
+  const done = await read(page)
+  expect.soft(done.sessions).toMatchObject([{ id: active.sessions[0].id, slotId: original.id, status: 'partial' }])
+  expect.soft(done.slots.filter(slot => slot.linkedSessionId || slot.status === 'missed')).toMatchObject([
+    { id: original.id, status: 'partial', linkedSessionId: active.sessions[0].id },
+  ])
+  await page.goto('/progress')
+  await expect(page.getByText('Начато по расписанию — 1 из 1')).toBeVisible()
+}
+
+for (const [timezone, date, time] of [
+  ['Europe/Moscow', '2026-12-07', '19:00'],
+  ['Asia/Tokyo', '2026-12-08', '01:00'],
+]) {
+  test(`starts a released occurrence without moving it in ${timezone}`, async ({ page }) => {
+    const original = await releaseMonday(page, timezone)
+    expect.soft(await page.getByText(/Ближайшее занятие/).textContent()).toContain(`${date.slice(-2)}.12.2026, ${time}`)
+    await page.getByText('Расписание по неделям').click()
+    await expect(button(page, `Изменить занятие ${date.slice(-2)}.12.2026, ${time}`)).toBeVisible()
+    await expect(page.getByText(/перенесено с/)).toHaveCount(0)
+    await startReleased(page, original, timezone, '2026-12-07T16:00Z', date)
+  })
+
+  test(`rejects moving Wednesday onto a released occurrence in ${timezone}`, async ({ page }) => {
+    const original = await releaseMonday(page, timezone)
+    const before = await read(page)
+    await page.getByText('Расписание по неделям').click()
+    await page.getByRole('button', { name: /^Изменить занятие 09\.12/ }).click()
+    await page.getByLabel('Новая дата').fill(date)
+    await page.getByLabel('Новое время').fill(time)
+    await button(page, 'Сохранить перенос').click()
+    await expect.soft(page.getByRole('alert')).toHaveText('На этот день уже назначено занятие')
+    await page.reload()
+    await expect(button(page, 'Изменить расписание')).toBeVisible()
+    expect.soft((await read(page)).slots).toEqual(before.slots)
+    await startReleased(page, original, timezone, '2026-12-07T16:00Z', date)
+  })
+}
+
+test('a retained result keeps its original date and protects the new day before release', async ({ page }) => {
+  const { original } = await retainMonday(page, 'Asia/Tokyo')
+  const before = await read(page)
+  expect(before.sessions).toMatchObject([{
+    slotId: original.id, localDate: '2026-12-07', timezoneAtStart: 'Europe/Moscow',
+  }])
+  await page.getByText('Расписание по неделям').click()
+  await page.getByRole('button', { name: /^Изменить занятие 09\.12/ }).click()
+  await page.getByLabel('Новая дата').fill('2026-12-08')
+  await page.getByLabel('Новое время').fill('08:00')
+  await button(page, 'Сохранить перенос').click()
+  await expect(page.getByRole('alert')).toHaveText('На этот день уже назначено занятие')
+  await page.reload()
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  expect(await read(page)).toEqual(before)
+})
+
+test('a retained Monday reserves Tuesday in Tokyo when generating a new schedule', async ({ page }) => {
+  const original = await releaseMonday(page, 'Asia/Tokyo', true)
+  const { slots } = await read(page)
+  expect(slots.filter(slot => slot.status !== 'cancelled' && slot.plannedAt < Date.parse('2026-12-08T15:00Z')))
+    .toMatchObject([{ id: original.id, plannedAt: original.plannedAt, timezone: 'Asia/Tokyo', status: 'planned' }])
+  await startReleased(page, original, 'Asia/Tokyo', '2026-12-07T16:00Z', '2026-12-08')
+})
+
 for (const [timezone, time, start] of [
   ['Europe/Moscow', '00:30', '2026-12-07T21:30Z'],
   ['Asia/Tokyo', '00:30', '2026-12-07T15:30Z'],
   ['Asia/Tokyo', '01:00', '2026-12-07T16:00Z'], // Same instant as the original Moscow slot.
 ]) {
   test(`moves a released occurrence in the current timezone ${timezone} at ${time}`, async ({ page }) => {
-    await setup(page, '2026-12-07T08:00Z')
-    await save(page)
-    const { slots: [original] } = await read(page)
-    expect(original).toMatchObject({ timezone: 'Europe/Moscow', plannedAt: Date.parse('2026-12-07T16:00Z') })
-    const url = await recordManual(page, Date.parse('2026-12-07T08:00Z'))
-    expect((await read(page)).sessions).toMatchObject([{ slotId: original.id }])
-
-    await page.goto('/')
-    await button(page, 'Изменить расписание').click()
-    await page.getByLabel('Часовой пояс').fill(timezone)
-    await button(page, 'Сохранить расписание').click()
-    await expect(button(page, 'Изменить расписание')).toBeVisible()
-    await page.goto(url)
-    await button(page, 'Удалить тренировку').click()
-    await button(page, 'Подтвердить удаление').click()
-    await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
-
-    await page.goto('/')
+    const original = await releaseMonday(page, timezone)
     await page.getByText('Расписание по неделям').click()
-    await page.getByRole('button', { name: /^Изменить занятие 07\.12/ }).click()
+    const day = timezone === 'Asia/Tokyo' ? '08.12.2026, 01:00' : '07.12.2026, 19:00'
+    await button(page, `Изменить занятие ${day}`).click()
     if (timezone === 'Asia/Tokyo') {
       expect.soft(await page.getByLabel('Новая дата').inputValue()).toBe('2026-12-08')
       expect.soft(await page.getByLabel('Новое время').inputValue()).toBe('01:00')
@@ -742,26 +832,6 @@ for (const [timezone, time, start] of [
       id: original.id, plannedAt: Date.parse(start), movedFrom: original.plannedAt, timezone, status: 'planned',
     }])
 
-    await at(page, start)
-    await page.reload()
-    await begin(page)
-    const active = await read(page)
-    expect.soft(active.sessions).toMatchObject([{ slotId: original.id, localDate: '2026-12-08', timezoneAtStart: timezone }])
-    expect.soft(active.slots.filter(slot => slot.linkedSessionId)).toMatchObject([
-      { id: original.id, linkedSessionId: active.sessions[0].id },
-    ])
-    await page.getByRole('spinbutton').fill('3')
-    await button(page, 'Подтвердить подход').click()
-    await expect(page.getByRole('timer')).toBeVisible()
-    await at(page, new Date(Date.parse(start) + 60_000).toISOString())
-    await finish(page)
-    await page.reload()
-    const done = await read(page)
-    expect.soft(done.sessions).toMatchObject([{ id: active.sessions[0].id, slotId: original.id, status: 'partial' }])
-    expect.soft(done.slots.filter(slot => slot.linkedSessionId || slot.status === 'missed')).toMatchObject([
-      { id: original.id, status: 'partial', linkedSessionId: active.sessions[0].id },
-    ])
-    await page.goto('/progress')
-    await expect(page.getByText('Начато по расписанию — 1 из 1')).toBeVisible()
+    await startReleased(page, original, timezone, start, '2026-12-08')
   })
 }
