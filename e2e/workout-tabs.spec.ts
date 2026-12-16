@@ -1,6 +1,9 @@
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 import type { Feedback, ReadinessCheck, Session, SetLog, TimerState } from '../src/storage/workoutRepository'
 
+// Each scenario owns its entire context, including both sides of any lock handoff.
+test.describe.configure({ mode: 'parallel' })
+
 const startedAt = Date.UTC(2027, 0, 15, 12)
 const restMs = 120_000
 // Readers check for a released browser lock every 500 ms while visible.
@@ -35,11 +38,13 @@ async function readWorkout(page: Page) {
 }
 
 async function setup(page: Page) {
-  await page.clock.setFixedTime(new Date(startedAt))
-  await page.goto('/')
-  await button(page, 'Настроить профиль').click()
-  await button(page, 'Сохранить профиль').click()
-  await expect(button(page, 'Начать')).toBeVisible()
+  await test.step('Prepare profile', async () => {
+    await page.clock.setFixedTime(new Date(startedAt))
+    await page.goto('/')
+    await button(page, 'Настроить профиль').click()
+    await button(page, 'Сохранить профиль').click()
+    await expect(button(page, 'Начать')).toBeVisible()
+  })
 }
 
 async function newToday(context: BrowserContext, now = startedAt) {

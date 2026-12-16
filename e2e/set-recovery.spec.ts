@@ -344,8 +344,37 @@ test('rejects a stale revision even when the same set is still expected', async 
 const action = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const restart = (page: Page) => action(page, 'Перезапустить таймер')
 
+// Cache only the precondition for the timer cases. Fault injection and
+// the midnight boundary still start from an empty database.
+async function prepareThirdSet(page: Page) {
+  const seed = await page.context().browser()!.newPage()
+  try {
+    const before = await openThirdSet(seed)
+    return { before, state: await seed.context().storageState({ indexedDB: true }) }
+  } finally {
+    await seed.close()
+  }
+}
+
+let third: Awaited<ReturnType<typeof prepareThirdSet>> | undefined
+async function restoreThirdSet(page: Page) {
+  third ??= await test.step('Prepare two sets and snapshot', () => prepareThirdSet(page))
+  const { state, before } = third
+  return test.step('Restore third set in a fresh context', async () => {
+    await page.context().setStorageState(state)
+    await page.clock.setFixedTime(new Date(thirdSaveAt))
+    await page.goto('/')
+    await page.getByRole('button', { name: 'Продолжить здесь', exact: true }).click()
+    await expect(thirdSet(page)).toBeVisible()
+    await expect(input(page)).toBeEnabled()
+    const restored = await readWorkout(page)
+    expect(restored).toEqual(before)
+    return restored
+  })
+}
+
 async function saveThird(page: Page, start = startedAt) {
-  const before = await openThirdSet(page, start)
+  const before = start === startedAt ? await restoreThirdSet(page) : await openThirdSet(page, start)
   // Freeze both clocks independently, leaving the browser's real task queue running.
   await page.evaluate(() => { performance.now = () => 0 })
   await input(page).fill('2')
