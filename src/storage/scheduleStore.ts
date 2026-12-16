@@ -1,7 +1,8 @@
 import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
 import { checkSchedule, readInitialSchedule, workoutLocalDate, type ScheduleSlot as WeeklyTime } from '../workout/stageA'
 import {
-  availableSlot, hasSlotAttempt, horizon, localInstant, matchesSlotDay, occurrences, slotDate, slotStart, type ScheduleRevision, type ScheduleSlot,
+  availableSlot, hasSlotAttempt, horizon, localInstant, matchesSlotDay, occurrences, retainedAtRevision, slotDate, slotStart,
+  type ScheduleRevision, type ScheduleSlot,
 } from '../workout/schedule'
 
 export type ScheduleEdit =
@@ -95,7 +96,9 @@ export async function materialize(
     // this weekday returned. Its later reservations still need releasing.
     if (released && !keepsWeekday(released, slot) &&
         (slot.supersededAt === undefined || slot.retainedFor === released.id)) {
-      restoreDay(slots, versions, slot, slotDate(slot), now, changed)
+      // finishSlot has already detached an edited session. Its reservation
+      // must survive a correction back to the original day, just as on deletion.
+      restoreDay(slots, versions, slot, slotDate(slot), now, changed, slot.id === releasedDaySlotId)
     }
     // A round trip may have filled gaps in several revisions. Even if a
     // replacement has already elapsed, it was reserved by this same result.
@@ -296,7 +299,7 @@ export async function finishSlot(db: WorkoutDatabase, session: Session, attempte
 // or deletion has released the slot into a different calendar.
 function restoreDay(
   slots: ScheduleSlot[], versions: ScheduleRevision[], original: ScheduleSlot,
-  date: string, asOf: number, changes: Set<ScheduleSlot>,
+  date: string, asOf: number, changes: Set<ScheduleSlot>, justReleased = false,
 ) {
   const originId = original.retainedRevisionId ?? original.scheduleRevisionId
   const index = versions.findIndex(version => version.id === originId)
@@ -311,7 +314,7 @@ function restoreDay(
   // Only a correction can temporarily close a retained result. Remember
   // its reservation even if the new time predates the revision. A late
   // entry on an already superseded slot must not acquire that reservation.
-  if (original.supersededAt === undefined && original.linkedSessionId) {
+  if (original.supersededAt === undefined && (original.linkedSessionId || justReleased)) {
     original.retainedFor = releaseRevision(prior, versions)?.id
   }
   original.scheduleRevisionId = origin.id
@@ -351,7 +354,7 @@ function restoreDay(
 // A retrospective entry uses the occurrence on the recorded local date,
 // including a retained occurrence from an earlier schedule revision.
 export async function attachManual(
-  db: WorkoutDatabase, profile: Profile, session: Session, now: number, previous?: Session,
+  db: WorkoutDatabase, profile: Profile, session: Session, now: number, deadline: number | null, previous?: Session,
 ) {
   const state = await materialize(db, profile, now, null)
   if (!state) return
@@ -389,9 +392,16 @@ export async function attachManual(
   // A retained occurrence still counts if no later revision had an
   // occurrence on this day when the workout actually started.
   const revision = effective.reverse().find(version => slots.some(slot => slot.scheduleRevisionId === version.id))
-  const candidates = slots.filter(slot => slot.scheduleRevisionId === revision?.id)
-  const previousOnDay = previous?.slotId && slots.find(slot => slot.id === previous.slotId)
-  if (previousOnDay && previousOnDay.scheduleRevisionId === revision?.id) {
+  // The workout may be entered long after it happened. Use the deadline
+  // at its recorded start, before this entry could reset the recovery clock.
+  const recovered = deadline !== null && deadline <= session.startedAt ? deadline : null
+  const candidates = slots.filter(slot => slot.scheduleRevisionId === revision?.id ||
+    (revision && slot.supersededAt === undefined && retainedAtRevision(slot, revision, recovered)))
+  const candidate = candidates.sort((a, b) => a.plannedAt - b.plannedAt)[0]
+  const previousOnDay = previous?.slotId && candidates.find(slot => slot.id === previous.slotId)
+  // Correcting the time across recovery can change the earliest eligible
+  // occurrence even though the day and the schedule revision did not change.
+  if (previousOnDay && (previous?.startedAt === session.startedAt || previousOnDay.id === candidate?.id)) {
     session.slotId = previousOnDay.id
     if (previousOnDay.retainedRevisionId) await db.scheduleSlots.put(previousOnDay)
     return
@@ -400,7 +410,6 @@ export async function attachManual(
     await finishSlot(db, { ...previous, endedAt: now }, false, null)
   }
   if (occupied || slots.some(slot => slot.linkedSessionId && slot.id !== previous?.slotId)) return
-  const candidate = candidates.sort((a, b) => a.plannedAt - b.plannedAt)[0]
   if (!candidate) return
   session.slotId = candidate.id
   if (candidate.covered) candidate.covered = false

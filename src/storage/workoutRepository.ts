@@ -537,7 +537,10 @@ export class WorkoutRepository {
       } else {
         const { session, sets } = manualWorkout(profile, calibration, command.entry, now, previous)
         if (previous && previous.localDate !== session.localDate) releasedDaySlotId = previous.slotId
-        await attachManual(this.db, profile, session, now, previous)
+        const prior = (await this.readWorkouts(profile.id))
+          .filter(item => item.session.id !== session.id && item.session.startedAt < session.startedAt)
+          .map(item => ({ ...item, sets: item.sets.filter(set => set.performedAt !== null && set.performedAt <= session.startedAt) }))
+        await attachManual(this.db, profile, session, now, recoveryDeadline(prior), previous)
         if (previous) {
           await setLogs.where('sessionId').equals(previous.id).delete()
           await sessions.put(session)

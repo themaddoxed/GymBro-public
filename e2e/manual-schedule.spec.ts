@@ -791,13 +791,19 @@ for (const [change, ...times] of [
 }
 
 for (const change of ['18:59', '19:00', '20:00', '20:05', '20:06']) {
-  for (const bounce of [false, true]) {
+  for (const bounce of [false, true, ...(['18:59', '19:00'].includes(change) ? ['date'] : [])]) {
     test('return Monday at ' + change + ', intermediate correction: ' + bounce, async ({ page }) => {
       const { at, record, revise } = calendar(page)
       const { original, url } = await earlyResult(page)
       const { sessions: [first] } = await history(page)
       await revise('11:00', 'Europe/Moscow', '21:00', '2')
-      if (bounce) {
+      if (bounce === 'date') {
+        await at('11:15')
+        await record('10:00', url, '2026-12-06')
+        expect((await history(page)).sessions).toMatchObject([{ id: first.id, slotId: null }])
+        await at('11:16')
+        await record('10:00', url)
+      } else if (bounce) {
         await at('11:10')
         await record('11:00', url)
         expect((await history(page)).sessions).toMatchObject([{ id: first.id, slotId: null }])
@@ -826,7 +832,23 @@ for (const change of ['18:59', '19:00', '20:00', '20:05', '20:06']) {
           status: 'cancelled', linkedSessionId: null, supersededAt: instant('17:00'),
         }])
       }
+      if (change === '18:59' || change === '19:00') {
+        await at('20:11')
+        await openTab(page, '/progress')
+        for (const reload of [false, true]) {
+          if (reload) await page.reload()
+          const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+          expect.soft(await summary.textContent()).toBe(retained ? 'Начато по расписанию — 0 из 1' : 'Пока нет прошедших тренировок')
+          const { slots, sessions } = await history(page)
+          expect.soft(sessions).toMatchObject([{ id: first.id, slotId: null }])
+          expect.soft(slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
+            .toMatchObject([start, extra].map(({ id, plannedAt }) => ({ id, plannedAt, linkedSessionId: null })))
+        }
+      }
       await at('22:01')
+      if (change === '18:59' || change === '19:00') {
+        await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+      }
       await openTab(page, '/progress')
       for (const reload of [false, true]) {
         if (reload) await page.reload()
@@ -861,7 +883,10 @@ const recovery = prepared('Изменить расписание', async (page: 
   return { mondaySlot, original, first }
 })
 
-for (const change of ['18:59', '19:00', '19:05', '19:10', '19:11', 'repeat', 'unchanged', 'start', 'reverse']) {
+for (const change of [
+  '18:59', '19:00', '19:05', '19:10', '19:11', 'repeat', 'unchanged', 'start', 'reverse',
+  'manual', 'manual late', 'manual boundary', 'manual corrected', 'manual date',
+]) {
   test('two Wednesday times across recovery: ' + change, async ({ page }) => {
     const { activate } = calendar(page)
     const { mondaySlot, original, first } = await recovery(page)
@@ -880,7 +905,8 @@ for (const change of ['18:59', '19:00', '19:05', '19:10', '19:11', 'repeat', 'un
       await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
     }
     if (change === 'repeat') await revise('19:03', '20:00', '21:30')
-    if (change === 'reverse') await revise('19:05', '22:00', '21:00')
+    if (change === 'manual boundary') await revise('19:10', '21:00', '22:00')
+    else if (change === 'reverse') await revise('19:05', '22:00', '21:00')
     else await revise(change.includes(':') ? change : '19:05', change === 'unchanged' ? '19:00' : '21:00', '22:00')
     const revised = await wednesday()
     const active = revised.slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt)
@@ -901,6 +927,42 @@ for (const change of ['18:59', '19:00', '19:05', '19:10', '19:11', 'repeat', 'un
       const linked = sessions.filter(session => session.slotId === original.id)
       expect(linked).toHaveLength(1)
       expect(slots.filter(slot => slot.linkedSessionId)).toMatchObject([{ id: original.id, linkedSessionId: linked[0].id }])
+      await page.getByRole('spinbutton').fill('0')
+      await activate('Подтвердить подход')
+      await expect(page.getByRole('timer')).toBeVisible()
+      await activate('Завершить досрочно')
+      await activate('Сохранить итог')
+    }
+    if (change === 'start' || change.startsWith('manual')) {
+      const time = change === 'manual late' ? '19:11' : '19:10'
+      await page.clock.setFixedTime(new Date(instant(time)))
+      if (change !== 'start') {
+        const { record } = calendar(page)
+        if (change === 'manual corrected' || change === 'manual date') {
+          const url = await record(change === 'manual date' ? time : '19:09', undefined, date)
+          const entry = (await wednesday()).sessions.find(item => item.id !== first.id)!
+          expect(entry.slotId).toBe(change === 'manual date' ? original.id : active[1].id)
+          if (change === 'manual date') await record(time, url, '2026-12-08')
+          await record(time, url, date)
+          expect((await wednesday()).sessions.find(item => item.id === entry.id)?.slotId).toBe(original.id)
+        } else await record(time, undefined, date)
+      }
+      const second = (await wednesday()).sessions.find(item => item.id !== first.id)!
+      for (const [clock, total] of [['19:12', '2'], ['22:01', '3']]) {
+        await page.clock.setFixedTime(new Date(instant(clock)))
+        if (total === '2') await openTab(page, '/progress')
+        else await page.evaluate(() => document.dispatchEvent(new Event('visibilitychange')))
+        for (const reload of [false, true]) {
+          if (reload) await page.reload()
+          await expect.soft(page.getByText(/Начато по расписанию/)).toHaveText('Начато по расписанию — 2 из ' + total)
+          const { slots, sessions } = await wednesday()
+          expect.soft(sessions.filter(item => item.id !== first.id)).toMatchObject([
+            { id: second.id, startedAt: instant(time), slotId: original.id },
+          ])
+          expect.soft(slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
+            .toMatchObject([{ id: original.id, linkedSessionId: second.id }, { id: active[1].id, linkedSessionId: null }])
+        }
+      }
       return
     }
     await page.clock.setFixedTime(new Date(instant('22:01')))

@@ -85,6 +85,10 @@ export function matchesSlotDay(slot: ScheduleSlot, startedAt: number, timezone: 
     (workoutLocalDate(slot.plannedAt, timezone) === date && workoutLocalDate(startedAt, slot.timezone) === date))
 }
 
+export function retainedAtRevision(slot: ScheduleSlot, revision: ScheduleRevision, eligibleAfter: number | null) {
+  return slot.plannedAt <= revision.effectiveFrom && slotStart(slot, eligibleAfter) >= revision.effectiveFrom
+}
+
 export function availableSlot(
   slots: ScheduleSlot[], revision: ScheduleRevision, now: number, eligibleAfter: number | null,
 ) {
@@ -98,7 +102,7 @@ export function availableSlot(
     // A late start must still be on the planned day in both calendars.
     if (item.scheduleRevisionId !== revision.id) {
       // A second time added during recovery does not replace the delayed start.
-      const retained = item.plannedAt <= revision.effectiveFrom && slotStart(item, eligibleAfter) >= revision.effectiveFrom
+      const retained = retainedAtRevision(item, revision, eligibleAfter)
       if ((replacedToday && !retained) || !matchesSlotDay(item, now, revision.timezone, today)) return false
     }
     return date >= earliest && !taken.has(date)
