@@ -29,12 +29,23 @@ function calendar(page: Page) {
   const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
   const at = (time: string) => page.clock.setFixedTime(new Date(instant(time)))
   async function record(time: string, url?: string, date = monday) {
-    await page.goto(url ?? '/progress')
+    if (url ? page.url() !== url : new URL(page.url()).pathname !== '/progress') {
+      await page.goto(url ?? '/progress')
+    }
     await click(url ? 'Исправить запись' : 'Добавить выполненное вручную')
     await page.getByLabel('Дата выполнения').fill(date)
     await page.getByLabel(/Время выполнения/).fill(time)
-    await page.getByRole('spinbutton').fill('3')
-    await page.getByRole('checkbox').check()
+    const reps = page.getByRole('spinbutton')
+    const technique = page.getByRole('checkbox')
+    if (url) {
+      await Promise.all([
+        expect(reps).toBeVisible(), expect(reps).toBeEditable(), expect(reps).toHaveValue('3'),
+        expect(technique).toBeVisible(), expect(technique).toBeEnabled(), expect(technique).toBeChecked(),
+      ])
+    } else {
+      await reps.fill('3')
+      await technique.check()
+    }
     await click('Проверить запись')
     await click('Подтвердить сохранение')
     await expect(page.getByRole('button', { name: 'Исправить запись' })).toBeVisible()
@@ -45,10 +56,15 @@ function calendar(page: Page) {
     await at(time)
     await page.goto('/')
     await click('Настроить профиль')
-    await page.getByLabel('Часовой пояс').fill('Europe/Moscow')
     await page.getByLabel('Занятий в неделю').selectOption('2')
-    await page.getByLabel('День занятия 1').selectOption('1')
-    await page.getByLabel('День занятия 2').selectOption('3')
+    await Promise.all([
+      expect(page.getByLabel('Часовой пояс')).toBeVisible(), expect(page.getByLabel('Часовой пояс')).toBeEditable(),
+      expect(page.getByLabel('Часовой пояс')).toHaveValue('Europe/Moscow'),
+      expect(page.getByLabel('День занятия 1')).toBeVisible(), expect(page.getByLabel('День занятия 1')).toBeEnabled(),
+      expect(page.getByLabel('День занятия 2')).toBeVisible(), expect(page.getByLabel('День занятия 2')).toBeEnabled(),
+      expect(page.getByLabel('День занятия 1')).toHaveValue('1'),
+      expect(page.getByLabel('День занятия 2')).toHaveValue('3'),
+    ])
     await click('Сохранить профиль')
     const edit = page.getByRole('button', { name: 'Изменить расписание' })
     await expect(edit).toBeVisible()
@@ -59,7 +75,7 @@ function calendar(page: Page) {
 
   async function revise(time: string, zone = 'Europe/Moscow', planned = '21:00', weekday = '1') {
     await at(time)
-    await page.goto('/')
+    if (new URL(page.url()).pathname !== '/') await page.goto('/')
     const edit = page.getByRole('button', { name: 'Изменить расписание' })
     await edit.click()
     await page.getByLabel('Часовой пояс').fill(zone)
@@ -112,7 +128,7 @@ for (const before of [true, false]) {
     expect(slots.filter(slot => slot.status !== 'cancelled')).toMatchObject([
       { id: original.id, status: 'completed', linkedSessionId: sessionId },
     ])
-    await page.goto(url)
+    if (page.url() !== url) await page.goto(url)
     await click('Удалить тренировку')
     await click('Подтвердить удаление')
     await expect(page.getByText('Начато по расписанию — 0 из 2')).toBeVisible()
@@ -146,7 +162,7 @@ for (const zone of ['Europe/Moscow', 'Asia/Tokyo']) {
       id: original.id, linkedSessionId: id, status: 'completed', timezone: original.timezone,
       scheduleRevisionId: original.scheduleRevisionId, plannedAt: original.plannedAt,
     }])
-    await page.goto(url)
+    if (page.url() !== url) await page.goto(url)
     await click('Удалить тренировку')
     await click('Подтвердить удаление')
     await expect(page.getByText('Начато по расписанию — 0 из 1')).toBeVisible()
@@ -189,7 +205,7 @@ for (const early of [true, false]) {
       await verifyResult(page, replacement, '11:00', 1)
       await record('10:59', url)
       await verifyResult(page, original, '10:59', 1)
-      await page.goto(url)
+      if (page.url() !== url) await page.goto(url)
       await click('Удалить тренировку')
       await click('Подтвердить удаление')
       await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
@@ -222,7 +238,7 @@ for (const early of [true, false]) {
     await verifyResult(page, original, '19:00', 1)
     await record('20:05', url)
     await verifyResult(page, middle, '20:05', 2)
-    await page.goto(url)
+    if (page.url() !== url) await page.goto(url)
     await click('Удалить тренировку')
     await click('Подтвердить удаление')
     await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
@@ -305,7 +321,7 @@ for (const scenario of ['before revision', 'after revision', 'second before edit
       ])
       expect(corrected.slots).toHaveLength(2)
     }
-    await page.goto(url)
+    if (page.url() !== url) await page.goto(url)
     await click('Удалить тренировку')
     await click('Подтвердить удаление')
     await expect(summary).toHaveText('Начато по расписанию — 0 из 1')
@@ -331,7 +347,7 @@ for (const removed of [false, true]) {
       let url = early ?? await record('10:00')
       if (route === 'another date') await record('10:00', url, '2026-12-06')
       if (route === 'reenter') {
-        await page.goto(url)
+        if (page.url() !== url) await page.goto(url)
         await click('Удалить тренировку')
         await click('Подтвердить удаление')
         await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
@@ -479,7 +495,7 @@ for (const route of ['directly', 'via boundary', 'by deletion']) {
       await verifyResult(page, original, '10:00', 1)
       expect((await history(page)).sessions).toMatchObject([{ id: first.id }])
     }
-    await page.goto(url)
+    if (page.url() !== url) await page.goto(url)
     await click('Удалить тренировку')
     await click('Подтвердить удаление')
     await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
@@ -530,7 +546,7 @@ for (const bounce of [false, true]) {
     await record('10:00', url)
     await verifyResult(page, original, '10:00', 1)
     await crossBoundary()
-    await page.goto(url)
+    if (page.url() !== url) await page.goto(url)
     await click('Удалить тренировку')
     await click('Подтвердить удаление')
     await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
@@ -552,7 +568,7 @@ for (const route of ['direct', 'boundary', 'delete', 'late entry']) {
       await record('10:00', url)
     }
     if (route === 'delete') {
-      await page.goto(url)
+      if (page.url() !== url) await page.goto(url)
       await click('Удалить тренировку')
       await click('Подтвердить удаление')
       await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
@@ -630,7 +646,7 @@ for (const [firstTime, change, release] of [['09:00', '12:00', '12:10'], ['12:00
       ])
       await record('10:00', url)
       expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
-      await page.goto(url)
+      if (page.url() !== url) await page.goto(url)
       await click('Удалить тренировку')
       await click('Подтвердить удаление')
       await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
@@ -689,7 +705,7 @@ for (const times of [['09:00'], ['21:00', '22:00'], ['22:00', '21:00'], ['17:00'
       expect(active).toMatchObject(expected.map(({ id, plannedAt }) => ({ id, plannedAt, status: 'missed' })))
       await record('10:00', url)
       expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
-      await page.goto(url)
+      if (page.url() !== url) await page.goto(url)
       await click('Удалить тренировку')
       await click('Подтвердить удаление')
       await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
