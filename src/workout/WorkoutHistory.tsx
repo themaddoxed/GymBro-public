@@ -1,12 +1,14 @@
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { HistoryEditor } from './HistoryEditor'
+import { WeeklyProgress } from './Calendar'
 import { campaign } from './campaign'
 import { WorkoutRepository, type Profile, type Session, type SetLog } from '../storage/workoutRepository'
 import { outcomeLabel, sessionLabel } from './WorkoutResult'
 
 export function WorkoutHistory() {
   const [history, setHistory] = useState<{
+    repository: WorkoutRepository
     profile?: Profile; workouts: { session: Session; sets: SetLog[] }[]
   }>()
   const [failed, setFailed] = useState(false)
@@ -15,7 +17,7 @@ export function WorkoutHistory() {
   useEffect(() => {
     const repository = new WorkoutRepository()
     const subscription = repository.observeHistory().subscribe({
-      next: setHistory,
+      next: data => setHistory({ ...data, repository }),
       error: () => setFailed(true),
     })
     return () => {
@@ -47,6 +49,7 @@ export function WorkoutHistory() {
     <section className="workout-card">
       {profile ? <HistoryEditor profileId={profile.id} /> : <Link to="/">Настроить профиль</Link>}
       {profile && <>
+        <WeeklyProgress repository={history.repository} profileId={profile.id} />
         <h2>Уровень {level} · {totalXp} XP</h2>
         <p>Всего подтягиваний: {total}</p>
         <p>Рекорд за один подход с подтверждённой техникой: {best ?? '—'}</p>
@@ -67,7 +70,8 @@ export function WorkoutHistory() {
           {workouts.map(({ session }) => (
             <li key={session.id}>
               <Link to={`/workouts/${session.id}`}>
-                <span><strong>{outcomeLabel(session.status)}</strong><br />{sessionLabel(session)}</span>
+                <span><strong>{outcomeLabel(session.status)}</strong><br />{sessionLabel(session)}
+                  {!session.slotId && session.status !== 'abandoned' && ' · Вне расписания'}</span>
               </Link>
             </li>
           ))}

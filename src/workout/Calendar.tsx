@@ -1,0 +1,224 @@
+import { useEffect, useState } from 'react'
+import type { Profile, SetLog, WorkoutRepository } from '../storage/workoutRepository'
+import type { ScheduleEdit } from '../storage/scheduleStore'
+import { availableSlot, hasSlotAttempt, slotDate, slotStart, weekSummary, type ScheduleRevision, type ScheduleSlot as Occurrence } from './schedule'
+import { checkSchedule, readInitialSchedule, weekdayOptions, workoutLocalDate, type ScheduleSlot } from './stageA'
+
+export const suggestedSchedule: ScheduleSlot[] = [1, 3, 5].map((weekday) => ({ weekday, time: '19:00' }))
+export const scheduleWarning = 'В ближайшем цикле расписания между занятиями меньше 48 часов. Можно сохранить расписание или изменить дни и время.'
+
+export function hasScheduleConflict(schedule: readonly ScheduleSlot[], timezone: string) {
+  try {
+    return checkSchedule(schedule, timezone, Date.now())
+  } catch {
+    // Report unfinished or invalid slots when the user confirms the form.
+    return false
+  }
+}
+
+export const scheduleSelectStyle = { font: 'inherit', minHeight: 44, minInlineSize: 0 }
+
+export function ScheduleFields({ schedule, setSchedule, scheduleCount, setScheduleCount, timezone }: {
+  schedule: ScheduleSlot[]
+  setSchedule: React.Dispatch<React.SetStateAction<ScheduleSlot[]>>
+  scheduleCount: number
+  setScheduleCount: (count: number) => void
+  timezone: string
+}) {
+  const visibleSchedule = schedule.slice(0, scheduleCount)
+  const scheduleConflict = hasScheduleConflict(visibleSchedule, timezone)
+  function updateSlot(index: number, patch: Partial<ScheduleSlot>) {
+    setSchedule((previous) => previous.map((slot, position) => position === index ? { ...slot, ...patch } : slot))
+  }
+
+  return (
+    <fieldset className="workout-form" style={{ minInlineSize: 0 }}>
+      <legend>Расписание</legend>
+      <label htmlFor="profile-schedule-count">Занятий в неделю</label>
+      <select id="profile-schedule-count" value={scheduleCount} onChange={(event) => setScheduleCount(Number(event.target.value))}
+        style={scheduleSelectStyle}>
+        {[2, 3].map((count) => <option key={count} value={count}>{count}</option>)}
+      </select>
+      <p id="profile-time-format">Формат времени ЧЧ:ММ.</p>
+      {visibleSchedule.map(({ weekday, time }, index) => (
+        <div className="workout-form" key={index}>
+          <label htmlFor={`profile-day-${index}`}>День занятия {index + 1}</label>
+          <select id={`profile-day-${index}`} value={weekday} style={scheduleSelectStyle}
+            onChange={(event) => updateSlot(index, { weekday: Number(event.target.value) })}>
+            {weekdayOptions.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+          </select>
+          <label htmlFor={`profile-time-${index}`}>Время занятия {index + 1}</label>
+          <input id={`profile-time-${index}`} value={time} aria-describedby="profile-time-format" required
+            onChange={(event) => updateSlot(index, { time: event.target.value })} />
+        </div>
+      ))}
+      {scheduleConflict && <p role="status">{scheduleWarning}</p>}
+    </fieldset>
+  )
+}
+
+const labels = {
+  planned: 'По плану', missed: 'Пропущено', completed: 'Выполнено', partial: 'Частично', cancelled: 'Отменено',
+}
+
+function format(at: number, timezone: string) {
+  return new Date(Math.ceil(at / 60_000) * 60_000).toLocaleString('ru-RU', {
+    timeZone: timezone, dateStyle: 'short', timeStyle: 'short',
+  })
+}
+
+type Calendar = { current: ScheduleRevision; slots: Occurrence[]; openSets: SetLog[]; eligibleAfter: number | null }
+
+function useCalendar(repository: WorkoutRepository, profileId: string, now: number) {
+  const [calendar, setCalendar] = useState<Calendar>()
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    const subscription = repository.observeSchedule(profileId).subscribe({
+      next({ current, slots, openSets, eligibleAfter }) {
+        if (current) setCalendar({ current, slots, openSets, eligibleAfter })
+      },
+      error: () => setFailed(true),
+    })
+    return () => subscription.unsubscribe()
+  }, [repository, profileId])
+
+  const date = calendar && workoutLocalDate(now, calendar.current.timezone)
+  const expired = calendar?.slots.some(slot => slot.status === 'planned' &&
+    slotStart(slot, calendar.eligibleAfter) < now && !hasSlotAttempt(slot, calendar.openSets))
+  useEffect(() => {
+    void repository.refreshSchedule(profileId, Date.now()).catch(() => setFailed(true))
+  }, [repository, profileId, date, expired])
+  return { calendar, failed }
+}
+
+function Week({ calendar, now, onSelect }: {
+  calendar: Calendar
+  now: number
+  onSelect?: (slot: Occurrence) => void
+}) {
+  const [offset, setOffset] = useState(0)
+  const today = workoutLocalDate(now, calendar.current.timezone)
+  const { from, week, hasLaterMove, passed, started } = weekSummary(
+    calendar.slots, today, now, offset, calendar.eligibleAfter, calendar.openSets,
+  )
+  return <>
+    <h3 style={{ margin: 0 }}>Неделя с {from}</h3>
+    <p>{passed ? `Начато по расписанию — ${started} из ${passed}` : 'Пока нет прошедших тренировок'}</p>
+    {week.map(slot => <div key={slot.id} className="workout-form">
+      <p>{format(slot.plannedAt, slot.timezone)} · {slot.timezone} · {labels[slot.status]}
+        {slot.movedFrom !== null && ` · перенесено с ${format(slot.movedFrom, slot.timezone)}`}</p>
+      {onSelect && slot.status === 'planned' && slot.plannedAt > now && !slot.linkedSessionId &&
+        <button type="button" className="secondary" onClick={() => onSelect(slot)}>
+          Изменить занятие {format(slot.plannedAt, slot.timezone)}
+        </button>}
+    </div>)}
+    <button type="button" className="secondary" onClick={() => setOffset(offset - 1)}>Предыдущая неделя</button>
+    <button type="button" className="secondary" disabled={offset >= 7 && !hasLaterMove}
+      onClick={() => setOffset(offset + 1)}>Следующая неделя</button>
+  </>
+}
+
+export function WeeklyProgress({ repository, profileId }: { repository: WorkoutRepository; profileId: string }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const refresh = () => setNow(Date.now())
+    const interval = window.setInterval(refresh, 30_000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      clearInterval(interval)
+      document.removeEventListener('visibilitychange', refresh)
+    }
+  }, [])
+  const { calendar, failed } = useCalendar(repository, profileId, now)
+  if (failed) return <p role="alert">Не удалось загрузить расписание.</p>
+  return calendar && <section className="workout-card"><Week calendar={calendar} now={now} /></section>
+}
+
+export function TrainingCalendar({ repository, profile, now, showRestHint }: {
+  repository: WorkoutRepository
+  profile: Profile
+  showRestHint: boolean
+  now: number
+}) {
+  const { calendar, failed } = useCalendar(repository, profile.id, now)
+  const [selection, setSelection] = useState<{ target: Occurrence | 'schedule'; revisionId: string | null }>()
+  const edit = selection?.target
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  if (failed) return <p role="alert">Не удалось загрузить расписание.</p>
+  if (!calendar && readInitialSchedule(profile).length) return null
+  const next = calendar && availableSlot(calendar.slots, calendar.current, now, calendar.eligibleAfter)
+  function select(target?: Occurrence | 'schedule') {
+    setSelection(target ? { target, revisionId: calendar?.current.id ?? null } : undefined)
+    setMessage('')
+  }
+  async function save(change: ScheduleEdit) {
+    if (!selection || busy) return
+    setBusy(true)
+    try {
+      await repository.updateSchedule(profile.id, selection.revisionId, change, Date.now())
+      select()
+    } catch (error) {
+      setMessage(error instanceof RangeError ? error.message : 'Не удалось сохранить. Проверьте расписание.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <>
+    {calendar && next && <p>Ближайшее занятие по расписанию — {format(next.slot.plannedAt, calendar.current.timezone)} ({calendar.current.timezone}).
+      {showRestHint && next.suggestedAt > next.slot.plannedAt &&
+        ` С учётом отдыха начните не раньше ${format(next.suggestedAt, calendar.current.timezone)}.`}</p>}
+    {edit ? <>
+      {edit === 'schedule' ? <EditSchedule profile={profile} busy={busy} save={save} /> :
+        <EditSlot slot={edit} busy={busy} save={save} />}
+      {message && <p role="alert">{message}</p>}
+      <button type="button" className="secondary" disabled={busy} onClick={() => select()}>Без изменений</button>
+    </> : <>
+      {next && next.slot.plannedAt > now &&
+        <button type="button" className="secondary" onClick={() => select(next.slot)}>Перенести занятие</button>}
+      {calendar && <details>
+        <summary style={{ minHeight: 44 }}>Расписание по неделям</summary>
+        <div className="workout-form"><Week calendar={calendar} now={now} onSelect={select} /></div>
+      </details>}
+      <button type="button" className="secondary" onClick={() => select('schedule')}>
+        {calendar ? 'Изменить расписание' : 'Настроить расписание'}
+      </button>
+    </>}
+  </>
+}
+
+type Editor = { save: (edit: ScheduleEdit) => void; busy: boolean }
+
+function EditSlot({ slot, busy, save }: Editor & { slot: Occurrence }) {
+  const [date, setDate] = useState(slotDate(slot))
+  const [time, setTime] = useState(new Date(slot.plannedAt).toLocaleTimeString('en-GB', {
+    timeZone: slot.timezone, hour: '2-digit', minute: '2-digit',
+  }))
+  return <>
+    <p>Занятие {format(slot.plannedAt, slot.timezone)} · {slot.timezone}</p>
+    <label htmlFor="move-date">Новая дата</label>
+    <input id="move-date" type="date" value={date} onChange={event => setDate(event.target.value)} />
+    <label htmlFor="move-time">Новое время</label>
+    <input id="move-time" type="time" value={time} onChange={event => setTime(event.target.value)} />
+    <button type="button" disabled={busy} onClick={() => save({ kind: 'move', slot, date, time })}>Сохранить перенос</button>
+    <button type="button" disabled={busy} className="secondary"
+      onClick={() => save({ kind: 'cancel', slot })}>Отменить это занятие</button>
+  </>
+}
+
+function EditSchedule({ profile, busy, save }: Editor & { profile: Profile }) {
+  const times = readInitialSchedule(profile)
+  const [schedule, setSchedule] = useState([...times, ...suggestedSchedule.slice(times.length)])
+  const [scheduleCount, setScheduleCount] = useState(times.length || suggestedSchedule.length)
+  const [timezone, setTimezone] = useState(profile.timezone)
+  return <>
+    <p>{times.length ? 'Новое расписание заменит будущие занятия, включая переносы. Прошедшие занятия сохранятся.'
+      : 'Выберите дни и время занятий. Можно продолжать тренировки без расписания.'}</p>
+    <label htmlFor="new-timezone">Часовой пояс</label>
+    <input id="new-timezone" value={timezone} onChange={event => setTimezone(event.target.value)} />
+    <ScheduleFields schedule={schedule} setSchedule={setSchedule} timezone={timezone}
+      scheduleCount={scheduleCount} setScheduleCount={setScheduleCount} />
+    <button type="button" disabled={busy}
+      onClick={() => save({ kind: 'revise', times: schedule.slice(0, scheduleCount), timezone })}>Сохранить расписание</button>
+  </>
+}
