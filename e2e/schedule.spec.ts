@@ -5,6 +5,30 @@ import type { ScheduleRevision, ScheduleSlot } from '../src/workout/schedule'
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const at = (page: Page, iso: string) => page.clock.setFixedTime(new Date(iso))
 
+const ready = (page: Page) => expect(button(page, 'Изменить расписание')).toBeVisible()
+
+// Snapshot only the shared UI setup. Every test keeps its own fresh browser context.
+function prepared<T, A extends unknown[]>(setup: (page: Page, ...args: A) => Promise<T>) {
+  type State = Awaited<ReturnType<import('@playwright/test').BrowserContext['storageState']>>
+  const cache = new Map<string, { state: State, time: number, url: string, value: T }>()
+  return async (page: Page, ...args: A) => {
+    const key = JSON.stringify(args)
+    const saved = cache.get(key)
+    if (saved) {
+      await page.context().setStorageState(saved.state)
+      await page.clock.setFixedTime(new Date(saved.time))
+      await page.goto(saved.url)
+      await ready(page)
+      return structuredClone(saved.value)
+    }
+    const value = await setup(page, ...args)
+    const state = await page.context().storageState({ indexedDB: true })
+    const time = await page.evaluate(() => Date.now())
+    cache.set(key, { state, time, url: page.url(), value: structuredClone(value) })
+    return value
+  }
+}
+
 async function read(page: Page) {
   return page.evaluate(async () => {
     const get = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
@@ -33,7 +57,7 @@ async function setup(page: Page, iso = '2026-12-07T15:00Z') {
 
 async function save(page: Page) {
   await button(page, 'Сохранить профиль').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
 }
 
 async function begin(page: Page) {
@@ -44,7 +68,7 @@ async function begin(page: Page) {
 async function finish(page: Page) {
   for (const name of ['Завершить досрочно', 'Сохранить итог']) await button(page, name).click()
   await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
 }
 
 test('moves the same occurrence twice across a week, rejects collisions and keeps cancellation after reload', async ({ page }) => {
@@ -181,7 +205,7 @@ for (const linked of [true, false]) {
   })
 }
 
-async function delayWednesday(page: Page) {
+const delayWednesday = prepared(async (page: Page) => {
   await setup(page)
   await save(page)
   await begin(page)
@@ -204,7 +228,7 @@ async function delayWednesday(page: Page) {
   expect(logged.sessions.filter(s => s.slotId === slot.id)).toMatchObject([{ status: 'partial' }])
   expect(logged.slots[0]).toMatchObject({ id: slot.id, status: 'partial', linkedSessionId: logged.sets[0].sessionId })
   return logged
-}
+})
 
 test('a zero attempt delays Wednesday without a premature miss or an extra slot', async ({ page }) => {
   const { slots: [, wednesday] } = await delayWednesday(page)
@@ -241,7 +265,7 @@ test('editing Friday preserves the delayed Wednesday and its session across relo
   await button(page, 'Изменить расписание').click()
   await page.getByLabel('Время занятия 3').fill('20:00')
   await button(page, 'Сохранить расписание').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   await page.reload()
   await expect(page.getByText(/Ближайшее занятие.*09.12.*19:00.*19:10/)).toBeVisible()
   const revised = await read(page)
@@ -270,7 +294,7 @@ test('a later weekly time cannot duplicate a retained start on the same day', as
   await button(page, 'Изменить расписание').click()
   await page.getByLabel('Время занятия 2').fill('20:00')
   await button(page, 'Сохранить расписание').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   await at(page, '2026-12-09T16:11Z')
   await page.reload()
   await expect(page.getByText(/Ближайшее занятие.*09.12.*19:00/)).toBeVisible()
@@ -411,7 +435,7 @@ test('legacy profile can train before opting into its first schedule and keep hi
   await page.getByLabel('Занятий в неделю').selectOption('2')
   await page.getByLabel('Время занятия 2').fill('16:00')
   await button(page, 'Сохранить расписание').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   await page.reload()
   await expect(page.getByText(/Ближайшее занятие.*09.12.*16:00.*UTC/)).toBeVisible()
   const saved = await read(page)
@@ -448,7 +472,7 @@ test('calendar during pain moves the same slot without clearing the restriction'
   await button(page, 'Перенести занятие').click()
   await page.getByLabel('Новая дата').fill('2026-12-08')
   await button(page, 'Сохранить перенос').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   await page.reload()
   await expect(warning).toBeVisible()
   await expect(button(page, 'Снять отметку')).toBeVisible()
@@ -496,7 +520,7 @@ test('calendar during minimum pause allows cancellation and keeps the pause', as
   await expect(button(page, 'Перенести занятие')).toBeVisible()
   await button(page, 'Перенести занятие').click()
   await button(page, 'Отменить это занятие').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   await page.reload()
   await expect(warning).toBeVisible()
   await expectNoStart(page)
@@ -524,7 +548,7 @@ test('pain during recovery preserves the draft and removes start advice while ed
   await button(page, 'Изменить расписание').click()
   await page.getByLabel('Время занятия 3').fill('20:00')
   await button(page, 'Сохранить расписание').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   await page.reload()
   await expect(page.getByText('До подтверждения списка нагрузка приостановлена.')).toBeVisible()
   await page.getByRole('checkbox', { name: 'Подтягивания', exact: true }).click()
@@ -561,7 +585,7 @@ for (const [date, offset] of [['2027-01-26', 7], ['2027-02-02', 8]] as const) {
     async function move(target: string) {
       await page.getByLabel('Новая дата').fill(target)
       await button(page, 'Сохранить перенос').click()
-      await expect(button(page, 'Изменить расписание')).toBeVisible()
+      await ready(page)
     }
 
     async function reopen(target: string, weeks: number) {
@@ -591,7 +615,7 @@ for (const [date, offset] of [['2027-01-26', 7], ['2027-02-02', 8]] as const) {
     await move(repeat)
     await reopen(repeat, offset === 7 ? 7 : 10)
     await button(page, 'Отменить это занятие').click()
-    await expect(button(page, 'Изменить расписание')).toBeVisible()
+    await ready(page)
     await page.reload()
     await page.getByText('Расписание по неделям').click()
     const { slots } = await read(page)
@@ -697,7 +721,7 @@ test('corrections recompute the linked result and daily award, a missed day chan
   expect(after.slots[0]).toEqual({ ...slot, status: 'partial' })
 })
 
-async function retainMonday(page: Page, timezone: string, tuesday = false) {
+const retainMonday = prepared(async (page: Page, timezone: string, tuesday: boolean = false) => {
   await setup(page, '2026-12-07T08:00Z')
   await save(page)
   const { slots: [original] } = await read(page)
@@ -709,9 +733,9 @@ async function retainMonday(page: Page, timezone: string, tuesday = false) {
   if (tuesday) await page.getByLabel('День занятия 2').selectOption('2')
   await page.getByLabel('Часовой пояс').fill(timezone)
   await button(page, 'Сохранить расписание').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   return { original, url }
-}
+})
 
 async function releaseMonday(page: Page, timezone: string, tuesday = false) {
   const { original, url } = await retainMonday(page, timezone, tuesday)
@@ -726,7 +750,7 @@ async function removeResult(page: Page, url: string) {
   await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
   await page.goto('/')
   await page.reload()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
 }
 
 async function startReleased(page: Page, original: ScheduleSlot, timezone: string, start: string, date: string) {
@@ -776,7 +800,7 @@ for (const [timezone, date, time] of [
     await button(page, 'Сохранить перенос').click()
     await expect.soft(page.getByRole('alert')).toHaveText('На этот день уже назначено занятие')
     await page.reload()
-    await expect(button(page, 'Изменить расписание')).toBeVisible()
+    await ready(page)
     expect.soft((await read(page)).slots).toEqual(before.slots)
     await startReleased(page, original, timezone, '2026-12-07T16:00Z', date)
   })
@@ -795,7 +819,7 @@ test('a retained result keeps its original date and protects the new day before 
   await button(page, 'Сохранить перенос').click()
   await expect(page.getByRole('alert')).toHaveText('На этот день уже назначено занятие')
   await page.reload()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   expect(await read(page)).toEqual(before)
 })
 
@@ -824,7 +848,7 @@ for (const [timezone, time, start] of [
     await page.getByLabel('Новая дата').fill('2026-12-08')
     await page.getByLabel('Новое время').fill(time)
     await button(page, 'Сохранить перенос').click()
-    await expect(button(page, 'Изменить расписание')).toBeVisible()
+    await ready(page)
     await page.reload()
     await page.getByText('Расписание по неделям').click()
     expect.soft(await page.getByText(/Ближайшее занятие/).textContent()).toContain(`08.12.2026, ${time}`)
@@ -865,7 +889,7 @@ test('late release still uses the calendar in effect at the scheduled instant af
   await button(page, 'Изменить расписание').click()
   await page.getByLabel('День занятия 2').selectOption('2')
   await button(page, 'Сохранить расписание').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   const after = await read(page)
   expect(after.sessions).toEqual(before.sessions)
   expect(after.slots.find(slot => slot.id === original.id)).toEqual(before.slots[0])
@@ -888,7 +912,7 @@ test('late release does not carry the slot across local midnight', async ({ page
   expect(slots.find(slot => slot.id === original.id)).toMatchObject({ status: 'missed', linkedSessionId: null })
 })
 
-async function retainTokyoMonday(page: Page, changeAt = '2026-12-06T15:30Z') {
+const retainTokyoMonday = prepared(async (page: Page, changeAt: string = '2026-12-06T15:30Z') => {
   const manual = '2026-12-06T15:30Z'
   await setup(page, manual)
   await page.getByLabel('Часовой пояс').fill('Asia/Tokyo')
@@ -906,12 +930,12 @@ async function retainTokyoMonday(page: Page, changeAt = '2026-12-06T15:30Z') {
   await button(page, 'Изменить расписание').click()
   await page.getByLabel('Часовой пояс').fill('Europe/Moscow')
   await button(page, 'Сохранить расписание').click()
-  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  await ready(page)
   const after = await read(page)
   expect(after.sessions).toEqual(before.sessions)
   expect(after.slots.find(slot => slot.id === original.id)).toEqual(before.slots[0])
   return { original, url }
-}
+})
 
 for (const release of ['2026-12-06T20:59Z', '2026-12-06T21:00Z', '2026-12-06T21:01Z']) {
   test(`Tokyo Monday stays on Moscow Sunday after release at ${release}`, async ({ page }) => {
@@ -989,7 +1013,7 @@ for (const [fromTokyo, shorter] of [[true, false], [true, true], [false, false]]
       await page.getByLabel('День занятия 2').selectOption('5')
     }
     await button(page, 'Сохранить расписание').click()
-    await expect(button(page, 'Изменить расписание')).toBeVisible()
+    await ready(page)
     await at(page, '2026-12-07T16:02Z')
     const times = shorter ? ['14:59', '15:00', '14:59'] : fromTokyo ? ['16:02', '14:59'] : ['14:59']
     for (const [i, time] of times.entries()) {

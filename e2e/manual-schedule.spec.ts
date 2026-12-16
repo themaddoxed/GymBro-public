@@ -152,12 +152,45 @@ for (const before of [true, false]) {
   })
 }
 
+// Snapshot only the shared UI setup. Every test keeps its own fresh browser context.
+function prepared<T>(ready: string, setup: (page: Page) => Promise<T>) {
+  type State = Awaited<ReturnType<import('@playwright/test').BrowserContext['storageState']>>
+  let saved: { state: State, time: number, url: string, value: T } | undefined
+  return async (page: Page) => {
+    if (saved) {
+      await page.context().setStorageState(saved.state)
+      await page.clock.setFixedTime(new Date(saved.time))
+      await page.goto(saved.url)
+      await expect(page.getByRole('button', { name: ready })).toBeVisible()
+      return structuredClone(saved.value)
+    }
+    const value = await setup(page)
+    const state = await page.context().storageState({ indexedDB: true })
+    const time = await page.evaluate(() => Date.now())
+    saved = { state, time, url: page.url(), value: structuredClone(value) }
+    return value
+  }
+}
+
+const earlyResult = prepared('Исправить запись', async (page: Page) => {
+  const { setup, at, record } = calendar(page)
+  const original = await setup('09:00')
+  await at('10:05')
+  const url = await record('10:00')
+  return { original, url }
+})
+
+const untilEntry = prepared('Изменить расписание', async (page: Page) => {
+  const { setup, at } = calendar(page)
+  const original = await setup('09:00')
+  await at('10:05')
+  return { original, url: undefined }
+})
+
 for (const zone of ['Europe/Moscow', 'Asia/Tokyo']) {
   test(`returning an early workout restores its original slot after a revision in ${zone}`, async ({ page }) => {
-    const { at, activate, record, setup, revise } = calendar(page)
-    const original = await setup('09:00')
-    await at('10:05')
-    const url = await record('10:00')
+    const { at, activate, record, revise } = calendar(page)
+    const { original, url } = await earlyResult(page)
     const id = (await history(page)).sessions[0].id
     await revise('11:00', zone)
     await record('10:00', url, '2026-12-06')
@@ -202,10 +235,8 @@ async function verifyResult(page: Page, expected: ScheduleSlot, time: string, co
 
 for (const early of [true, false]) {
   test(`early result entered ${early ? 'before' : 'after'} replacing a future time`, async ({ page }) => {
-    const { at, activate, record, setup, revise } = calendar(page)
-    const original = await setup('09:00')
-    await at('10:05')
-    const entry = early ? await record('10:00') : undefined
+    const { at, activate, record, revise } = calendar(page)
+    const { original, url: entry } = await (early ? earlyResult : untilEntry)(page)
     await revise('11:00')
     await at('11:05')
     const url = entry ?? await record('10:00')
@@ -282,10 +313,8 @@ test('explicit cancellation stays cancelled across a schedule replacement', asyn
 
 for (const scenario of ['before revision', 'after revision', 'second before edit', 'second after edit']) {
   test('correct to revision boundary: ' + scenario, async ({ page }) => {
-    const { at, activate, record, setup, revise } = calendar(page)
-    const original = await setup('09:00')
-    await at('10:05')
-    const early = scenario === 'before revision' ? await record('10:00') : undefined
+    const { at, activate, record, revise } = calendar(page)
+    const { original, url: early } = await (scenario === 'before revision' ? earlyResult : untilEntry)(page)
     await revise('11:00')
     await at('11:05')
     const url = early ?? await record('10:00')
@@ -350,10 +379,8 @@ for (const scenario of ['before revision', 'after revision', 'second before edit
 for (const removed of [false, true]) {
   for (const route of ['direct', 'another date', 'reenter', 'late entry']) {
     test(`revisit schedule boundary via ${route}, weekday removed: ${removed}`, async ({ page }) => {
-      const { at, activate, record, setup, revise } = calendar(page)
-      const original = await setup('09:00')
-      await at('10:05')
-      const early = route === 'late entry' ? undefined : await record('10:00')
+      const { at, activate, record, revise } = calendar(page)
+      const { original, url: early } = await (route !== 'late entry' ? earlyResult : untilEntry)(page)
       await revise('11:00', 'Europe/Moscow', '21:00', removed ? '2' : '1')
       await at('11:05')
       let url = early ?? await record('10:00')
@@ -402,10 +429,8 @@ for (const removed of [false, true]) {
 
 for (const early of [true, false]) {
   test(`replay several calendars with ${early ? 'retained' : 'retrospective'} result`, async ({ page }) => {
-    const { at, record, setup, revise } = calendar(page)
-    const original = await setup('09:00')
-    await at('10:05')
-    const entry = early ? await record('10:00') : undefined
+    const { at, record, revise } = calendar(page)
+    const { original, url: entry } = await (early ? earlyResult : untilEntry)(page)
     await revise('11:00', 'Europe/Moscow', '21:00', '2')
     await revise('12:00', 'Asia/Tokyo')
     await revise('13:00', 'Europe/Moscow', '22:00')
@@ -442,10 +467,8 @@ for (const early of [true, false]) {
 }
 
 test('reentering a result never reopens an explicitly cancelled released slot', async ({ page }) => {
-  const { at, activate, record, setup, revise } = calendar(page)
-  const original = await setup('09:00')
-  await at('10:05')
-  const url = await record('10:00')
+  const { at, activate, record, revise } = calendar(page)
+  const { original, url } = await earlyResult(page)
   await revise('11:00')
   await at('11:05')
   await record('10:00', url, '2026-12-06')
@@ -467,10 +490,8 @@ test('reentering a result never reopens an explicitly cancelled released slot', 
 
 for (const route of ['directly', 'via boundary', 'by deletion']) {
   test('move workout off removed Monday ' + route, async ({ page }) => {
-    const { at, activate, record, setup, revise } = calendar(page)
-    const original = await setup('09:00')
-    await at('10:05')
-    const url = await record('10:00')
+    const { at, activate, record, revise } = calendar(page)
+    const { original, url } = await earlyResult(page)
     const { sessions: [first] } = await history(page)
     expect(first.slotId).toBe(original.id)
     await revise('11:00', 'Europe/Moscow', '21:00', '2')
@@ -519,10 +540,8 @@ for (const route of ['directly', 'via boundary', 'by deletion']) {
 
 for (const bounce of [false, true]) {
   test('release retained time after date edit, cross boundary first: ' + bounce, async ({ page }) => {
-    const { at, activate, record, setup, revise } = calendar(page)
-    const original = await setup('09:00')
-    await at('10:05')
-    const url = await record('10:00')
+    const { at, activate, record, revise } = calendar(page)
+    const { original, url } = await earlyResult(page)
     const { sessions: [first] } = await history(page)
     await revise('11:00')
     await at('11:10')
@@ -568,10 +587,8 @@ for (const bounce of [false, true]) {
 
 for (const route of ['direct', 'boundary', 'delete', 'late entry']) {
   test('release Tuesday in Tokyo after removing Monday: ' + route, async ({ page }) => {
-    const { at, activate, record, setup, revise } = calendar(page)
-    const original = await setup('09:00')
-    await at('10:05')
-    const entry = route === 'late entry' ? undefined : await record('10:00')
+    const { at, activate, record, revise } = calendar(page)
+    const { original, url: entry } = await (route !== 'late entry' ? earlyResult : untilEntry)(page)
     await revise('11:00', 'Asia/Tokyo', '21:00', '2')
     await at('11:10')
     const url = entry ?? await record('10:00')
@@ -605,10 +622,8 @@ for (const route of ['direct', 'boundary', 'delete', 'late entry']) {
 }
 
 test('cancelling after a round trip also keeps the generated alternative inactive', async ({ page }) => {
-  const { at, activate, record, setup, revise } = calendar(page)
-  const original = await setup('09:00')
-  await at('10:05')
-  const url = await record('10:00')
+  const { at, activate, record, revise } = calendar(page)
+  const { original, url } = await earlyResult(page)
   await revise('11:00')
   await at('11:10')
   await record('11:00', url)
@@ -633,10 +648,8 @@ test('cancelling after a round trip also keeps the generated alternative inactiv
 for (const [firstTime, change, release] of [['09:00', '12:00', '12:10'], ['12:00', '13:00', '13:10']]) {
   for (const bounce of [false, true]) {
     test('release retained schedule across ' + firstTime + ' revision, cross boundary first: ' + bounce, async ({ page }) => {
-      const { at, activate, record, setup, revise } = calendar(page)
-      const original = await setup('09:00')
-      await at('10:05')
-      const url = await record('10:00')
+      const { at, activate, record, revise } = calendar(page)
+      const { original, url } = await earlyResult(page)
       await revise('11:00', 'Europe/Moscow', firstTime)
       await at('11:10')
       if (bounce) {
@@ -691,10 +704,8 @@ for (const [change, ...times] of [
 ]) {
   for (const bounce of [false, true]) {
     test('release retained schedule at ' + change + ' ' + times.join('/') + ', cross boundary first: ' + bounce, async ({ page }) => {
-      const { at, activate, record, setup, revise } = calendar(page)
-      const original = await setup('09:00')
-      await at('10:05')
-      const url = await record('10:00')
+      const { at, activate, record, revise } = calendar(page)
+      const { original, url } = await earlyResult(page)
       if (change === '20:00') await revise('11:00')
       await reviseMonday(page, times, change)
       const extra = times.includes('17:00') ? '17:00' : '22:00'
@@ -782,10 +793,8 @@ for (const [change, ...times] of [
 for (const change of ['18:59', '19:00', '20:00', '20:05', '20:06']) {
   for (const bounce of [false, true]) {
     test('return Monday at ' + change + ', intermediate correction: ' + bounce, async ({ page }) => {
-      const { at, record, setup, revise } = calendar(page)
-      const original = await setup('09:00')
-      await at('10:05')
-      const url = await record('10:00')
+      const { at, record, revise } = calendar(page)
+      const { original, url } = await earlyResult(page)
       const { sessions: [first] } = await history(page)
       await revise('11:00', 'Europe/Moscow', '21:00', '2')
       if (bounce) {
@@ -833,26 +842,32 @@ for (const change of ['18:59', '19:00', '20:00', '20:05', '20:06']) {
   }
 }
 
+const recovery = prepared('Изменить расписание', async (page: Page) => {
+  const { at, activate, setup } = calendar(page)
+  const mondaySlot = await setup('18:00')
+  const { slots: [original] } = await history(page, '2026-12-09')
+  for (const name of ['Начать', 'Готов', 'Разминка выполнена']) await activate(name)
+  await at('19:10')
+  await page.getByRole('spinbutton').fill('0')
+  await activate('Подтвердить подход')
+  await expect(page.getByRole('timer')).toBeVisible()
+  await at('21:00')
+  await activate('Завершить досрочно')
+  await activate('Сохранить итог')
+  await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
+  await expect(page.getByText(/19:00.*19:10/)).toBeVisible()
+  const { sessions: [first] } = await history(page)
+  expect(first.slotId).toBe(mondaySlot.id)
+  return { mondaySlot, original, first }
+})
+
 for (const change of ['18:59', '19:00', '19:05', '19:10', '19:11', 'repeat', 'unchanged', 'start', 'reverse']) {
   test('two Wednesday times across recovery: ' + change, async ({ page }) => {
-    const { at, activate, setup } = calendar(page)
-    const mondaySlot = await setup('18:00')
+    const { activate } = calendar(page)
+    const { mondaySlot, original, first } = await recovery(page)
     const date = '2026-12-09'
     const instant = (time: string) => Date.parse(date + 'T' + time + ':00+03:00')
     const wednesday = () => history(page, date)
-    const { slots: [original] } = await wednesday()
-    for (const name of ['Начать', 'Готов', 'Разминка выполнена']) await activate(name)
-    await at('19:10')
-    await page.getByRole('spinbutton').fill('0')
-    await activate('Подтвердить подход')
-    await expect(page.getByRole('timer')).toBeVisible()
-    await at('21:00')
-    await activate('Завершить досрочно')
-    await activate('Сохранить итог')
-    await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
-    await expect(page.getByText(/19:00.*19:10/)).toBeVisible()
-    const { sessions: [first] } = await history(page)
-    expect(first.slotId).toBe(mondaySlot.id)
     async function revise(time: string, a: string, b: string) {
       await page.clock.setFixedTime(new Date(instant(time)))
       await activate('Изменить расписание')
