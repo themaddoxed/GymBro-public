@@ -173,11 +173,11 @@ export async function materialize(
   }
   // Only a later schedule's automatic replacement is covered. Never hide
   // a second time from the same revision or revive an explicit cancellation.
-  const results = new Map<string, { startedAt: number; plannedAt: number }>()
+  const results = new Map<string, { startedAt: number; slot: ScheduleSlot }>()
   for (const slot of slots) {
     const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
     if (session && !session.openProfileId) {
-      results.set(slotDate(slot), { startedAt: session.startedAt, plannedAt: slot.plannedAt })
+      results.set(slotDate(slot), { startedAt: session.startedAt, slot })
     }
   }
   const revisions = new Map(versions.map(version => [version.id, version]))
@@ -187,7 +187,14 @@ export async function materialize(
     // A released time still occupies the place it held in its own revision.
     const version = revisions.get(slot.retainedRevisionId ?? slot.scheduleRevisionId)!
     const covered = performed !== undefined && performed.startedAt < version.effectiveFrom &&
-      slot.plannedAt === replacementTime(version, slotDate(slot), performed.plannedAt)
+      slot.plannedAt === replacementTime(version, slotDate(slot), performed.slot.plannedAt)
+    // A replacement may already be covered by an intermediate result
+    // when a correction returns to the retained original. Transfer its
+    // reservation even if the visible status did not change.
+    if (covered && performed.slot.retainedFor && slot.restoredFor !== performed.slot.id) {
+      slot.restoredFor = performed.slot.id
+      changed.add(slot)
+    }
     if (covered === !!slot.covered) continue
     slot.covered = covered
     slot.status = covered ? 'cancelled' : expired(slot, now, eligibleAfter)
@@ -377,21 +384,25 @@ export async function attachManual(
   // Releasing a retained occurrence updates its calendar for new starts.
   // A correction back to an earlier instant still uses its original calendar.
   const effective = state.versions.filter(version => version.effectiveFrom <= session.startedAt)
-  const slots = state.slots.filter(slot => {
-    // Explicit cancellations never participate. An automatic replacement
-    // closes the old occurrence's interval precisely at effectiveFrom.
-    if (slot.supersededAt !== undefined) return session.startedAt < slot.supersededAt
-    return slot.status !== 'cancelled' || slot.covered
-  }).map(slot => {
+  // An automatic replacement closes the old interval at effectiveFrom.
+  // An explicit cancellation still identifies the applicable revision,
+  // just as it does for an ordinary start, but cannot take the result.
+  const daySlots = state.slots.filter(slot =>
+    slot.supersededAt === undefined || session.startedAt < slot.supersededAt,
+  ).map(slot => {
     if (!slot.retainedRevisionId) return slot
     const origin = state.versions.find(version => version.id === slot.retainedRevisionId)!
     if (origin.effectiveFrom > session.startedAt) return slot
     const prior = releaseRevision({ ...slot, scheduleRevisionId: origin.id }, effective) ?? origin
     return { ...slot, scheduleRevisionId: prior.id, timezone: prior.timezone }
   }).filter(slot => matchesSlotDay(slot, session.startedAt, session.timezoneAtStart, session.localDate))
-  // A retained occurrence still counts if no later revision had an
-  // occurrence on this day when the workout actually started.
-  const revision = effective.reverse().find(version => slots.some(slot => slot.scheduleRevisionId === version.id))
+  const slots = daySlots.filter(slot => slot.status !== 'cancelled' || slot.covered || slot.supersededAt !== undefined)
+  // Only the revision in force at the start can block fallback with a
+  // cancellation. Older revisions contribute surviving occurrences only.
+  const current = effective.at(-1)
+  const revision = effective.reverse().find(version =>
+    (version === current ? daySlots : slots).some(slot => slot.scheduleRevisionId === version.id),
+  )
   // The workout may be entered long after it happened. Use the deadline
   // at its recorded start, before this entry could reset the recovery clock.
   const recovered = deadline !== null && deadline <= session.startedAt ? deadline : null

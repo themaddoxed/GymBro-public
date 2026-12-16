@@ -6,6 +6,9 @@ test.use({ timezoneId: 'Europe/Moscow' })
 const monday = '2026-12-07'
 const instant = (time: string) => Date.parse(monday + 'T' + time + ':00+03:00')
 
+const weekText = (page: Page) => page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+const ordered = (slots: ScheduleSlot[]) => slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt)
+
 async function history(page: Page, day = monday) {
   return page.evaluate(async date => {
     const read = <T>(request: IDBRequest<T>) => new Promise<T>((resolve, reject) => {
@@ -309,6 +312,32 @@ test('explicit cancellation stays cancelled across a schedule replacement', asyn
   expect(slots.find(slot => slot.id === original.id)).toMatchObject({ status: 'cancelled', linkedSessionId: null })
 })
 
+for (const removed of [false, true]) {
+  test('manual entry after cancelling a replacement, weekday then removed: ' + removed, async ({ page }) => {
+    const { at, activate, setup, revise, record } = calendar(page)
+    const original = await setup('09:00')
+    await revise('20:00')
+    await at('20:03')
+    await activate('Перенести занятие')
+    await activate('Отменить это занятие')
+    await expect(page.getByText(/Ближайшее занятие.*09.12/)).toBeVisible()
+    const cancelled = (await history(page)).slots.find(slot => slot.plannedAt === instant('21:00'))!
+    if (removed) await revise('20:04', 'Europe/Moscow', '21:00', '2')
+    await at('20:06')
+    await record('20:05')
+    await openTab(page, '/progress')
+    for (const reload of [false, true]) {
+      if (reload) await page.reload()
+      await expect(weekText(page)).toHaveText('Начато по расписанию — ' + (removed ? 1 : 0) + ' из 1')
+      const { slots, sessions } = await history(page)
+      expect(sessions).toMatchObject([{ slotId: removed ? original.id : null }])
+      expect(slots).toHaveLength(2)
+      expect(ordered(slots)).toMatchObject([{ id: original.id, status: removed ? 'completed' : 'missed', linkedSessionId: removed ? sessions[0].id : null }])
+      expect(slots.find(slot => slot.id === cancelled.id)).toMatchObject({ status: 'cancelled', linkedSessionId: null })
+    }
+  })
+}
+
 for (const scenario of ['before revision', 'after revision', 'second before edit', 'second after edit']) {
   test('correct to revision boundary: ' + scenario, async ({ page }) => {
     const { at, record, remove, revise } = calendar(page)
@@ -334,7 +363,7 @@ for (const scenario of ['before revision', 'after revision', 'second before edit
     await at(two ? '21:01' : '19:01')
     await openTab(page, '/progress')
     await page.reload()
-    const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+    const summary = weekText(page)
     await expect(summary).toBeVisible()
     const { sessions, slots } = await history(page)
     expect.soft(await summary.textContent()).toBe(two ? 'Начато по расписанию — 1 из 1' : 'Пока нет прошедших тренировок')
@@ -403,7 +432,7 @@ for (const removed of [false, true]) {
       await page.reload()
       url = await record('11:00', route === 'reenter' ? undefined : url)
       await at('19:01')
-      const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+      const summary = weekText(page)
       let replacement: string | undefined
       for (const time of ['11:00', '10:59', '11:01']) {
         if (time !== '11:00') await record(time, url)
@@ -503,7 +532,7 @@ for (const route of ['directly', 'via boundary', 'by deletion']) {
     const revised = await history(page)
     expect(revised.revisions.find(item => item.revision === 2)?.effectiveFrom).toBe(instant('11:00'))
     expect(revised.slots).toMatchObject([{ id: original.id, status: 'completed', linkedSessionId: first.id }])
-    const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+    const summary = weekText(page)
     async function checkReleased(deleted: boolean) {
       await expect(summary).toHaveText('Пока нет прошедших тренировок')
       const { slots, sessions, revisions } = await history(page)
@@ -564,7 +593,7 @@ for (const bounce of [false, true]) {
     async function released(deleted: boolean) {
       await openTab(page, '/progress')
       await page.reload()
-      const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+      const summary = weekText(page)
       await expect(summary).toBeVisible()
       expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 1')
       const { slots, sessions } = await history(page)
@@ -658,7 +687,7 @@ for (const [firstTime, change, release] of [['09:00', '12:00', '12:10'], ['12:00
       await at('19:01')
       await openTab(page, '/progress')
       await page.reload()
-      const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+      const summary = weekText(page)
       await expect(summary).toBeVisible()
       expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 1')
       const { slots } = await history(page)
@@ -701,16 +730,23 @@ for (const [change, ...times] of [
     await reviseMonday(page, times, change)
     return entry
   })
-  for (const bounce of [false, true]) {
+  for (const bounce of [false, true, ...(change === '20:00' ? ['via noon'] : [])]) {
     test('release retained schedule at ' + change + ' ' + times.join('/') + ', cross boundary first: ' + bounce, async ({ page }) => {
-      const { at, record, remove } = calendar(page)
-      const { original, url } = await retained(page)
+      const { at, record, remove, revise } = calendar(page)
+      const noon = bounce === 'via noon'
+      const { original, url } = await (noon ? earlyResult : retained)(page)
+      if (noon) {
+        await revise('11:00', 'Europe/Moscow', '12:00')
+        await at('11:15')
+        await record('11:00', url)
+        await reviseMonday(page, times, change)
+      }
       const extra = times.includes('17:00') ? '17:00' : '22:00'
       const independent = (await history(page)).slots.find(slot => slot.plannedAt === instant(extra))
       if (times.length > 1) expect(independent).toMatchObject({ status: 'planned', linkedSessionId: null })
       await at(change === '20:00' ? '20:05' : '11:10')
       if (bounce) {
-        await record('11:00', url)
+        if (!noon) await record('11:00', url)
         await record('10:00', url)
         expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
       }
@@ -719,13 +755,13 @@ for (const [change, ...times] of [
       await at(times.length === 1 ? '19:01' : '22:01')
       await openTab(page, '/progress')
       await page.reload()
-      const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+      const summary = weekText(page)
       await expect(summary).toBeVisible()
       expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из ' + times.length)
       const { slots, sessions } = await history(page)
       expect(sessions).toMatchObject([{ slotId: null }])
       expect(slots.every(slot => !slot.linkedSessionId)).toBe(true)
-      const active = slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt)
+      const active = ordered(slots)
       const expected = [original, ...(independent ? [independent] : [])].sort((a, b) => a.plannedAt - b.plannedAt)
       expect(active).toMatchObject(expected.map(({ id, plannedAt }) => ({ id, plannedAt, status: 'missed' })))
       await record('10:00', url)
@@ -774,7 +810,7 @@ for (const [change, ...times] of [
     expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из ' + (change === '20:00' ? 3 : 2))
     const deleted = await history(page)
     expect(deleted.sessions).toEqual([])
-    expect(deleted.slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
+    expect(ordered(deleted.slots))
       .toMatchObject([
         { id: original.id, plannedAt: instant('19:00'), status: 'missed', linkedSessionId: null },
         ...(change === '20:00' ? [
@@ -831,11 +867,11 @@ for (const bounce of [false, true, 'date']) {
         await openTab(page, '/progress')
         for (const reload of [false, true]) {
           if (reload) await page.reload()
-          const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+          const summary = weekText(page)
           expect.soft(await summary.textContent()).toBe(retained ? 'Начато по расписанию — 0 из 1' : 'Пока нет прошедших тренировок')
           const { slots, sessions } = await history(page)
           expect.soft(sessions).toMatchObject([{ id: first.id, slotId: null }])
-          expect.soft(slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
+          expect.soft(ordered(slots))
             .toMatchObject([start, extra].map(({ id, plannedAt }) => ({ id, plannedAt, linkedSessionId: null })))
         }
       }
@@ -851,7 +887,7 @@ for (const bounce of [false, true, 'date']) {
         expect(sessions).toMatchObject([{ id: first.id, slotId: null, startedAt: Date.parse('2026-12-06T10:00+03:00') }])
         expect(slots.every(slot => slot.linkedSessionId === null)).toBe(true)
         expect(slots.find(slot => slot.id === original.id)?.status).toBe(retained ? 'missed' : 'cancelled')
-        expect(slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
+        expect(ordered(slots))
           .toMatchObject([start, extra].map(({ id, plannedAt }) => ({ id, plannedAt, status: 'missed' })))
       }
     })
@@ -903,7 +939,7 @@ for (const change of [
     else if (change === 'reverse') await revise('19:05', '22:00', '21:00')
     else await revise(change.includes(':') ? change : '19:05', change === 'unchanged' ? '19:00' : '21:00', '22:00')
     const revised = await wednesday()
-    const active = revised.slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt)
+    const active = ordered(revised.slots)
     const early = change === '18:59'
     const late = change === '19:11'
     const times = early ? ['21:00', '22:00'] : late ? ['19:00', '21:00', '22:00'] : ['19:00', '22:00']
@@ -953,7 +989,7 @@ for (const change of [
           expect.soft(sessions.filter(item => item.id !== first.id)).toMatchObject([
             { id: second.id, startedAt: instant(time), slotId: original.id },
           ])
-          expect.soft(slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
+          expect.soft(ordered(slots))
             .toMatchObject([{ id: original.id, linkedSessionId: second.id }, { id: active[1].id, linkedSessionId: null }])
         }
       }
@@ -967,7 +1003,7 @@ for (const change of [
       const { slots, sessions } = await wednesday()
       expect(sessions).toMatchObject([{ id: first.id, slotId: mondaySlot.id, status: 'partial' }])
       expect((await history(page)).slots).toMatchObject([{ id: mondaySlot.id, linkedSessionId: first.id }])
-      expect(slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
+      expect(ordered(slots))
         .toMatchObject(active.map(({ id, plannedAt }) => ({ id, plannedAt, status: 'missed', linkedSessionId: null })))
     }
   })

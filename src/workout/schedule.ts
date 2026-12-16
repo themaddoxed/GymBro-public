@@ -49,6 +49,7 @@ export function occurrences(schedule: ScheduleRevision, through: string, from?: 
   const start = schedule.through ? Date.parse(schedule.through) + day :
     Date.parse(workoutLocalDate(schedule.effectiveFrom, schedule.timezone))
   const result: Pick<ScheduleSlot, 'originalLocalDate' | 'plannedAt'>[] = []
+  const instants = new Set<number>()
   const end = Date.parse(through)
   for (let clock = from ? Math.max(start, Date.parse(from)) : start; clock <= end; clock += day) {
     const weekday = new Date(clock).getUTCDay() || 7
@@ -57,6 +58,9 @@ export function occurrences(schedule: ScheduleRevision, through: string, from?: 
       const [hour, minute] = schedule.localTime[i].split(':').map(Number)
       const plannedAt = toInstant(formatter, clock + (hour * 60 + minute) * 60_000)
       if (plannedAt > schedule.effectiveFrom || (schedule.revision === 1 && plannedAt === schedule.effectiveFrom)) {
+        // A skipped wall time can shift onto another start during a clock change.
+        if (instants.has(plannedAt)) return
+        instants.add(plannedAt)
         result.push({ originalLocalDate: dateKey(clock), plannedAt })
       }
     })

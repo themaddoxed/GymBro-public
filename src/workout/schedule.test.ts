@@ -90,3 +90,17 @@ test('a later timezone edit cannot extend the day of a retained occurrence', () 
   expect(availableSlot([retained], moscow, midnight - 1, null)?.slot).toEqual(retained)
   expect(availableSlot([retained], moscow, midnight, null)).toBeUndefined()
 })
+
+test('a clock gap merges coincident starts only on the affected Sunday', () => {
+  const berlin = {
+    ...schedule, timezone: 'Europe/Berlin', effectiveFrom: Date.parse('2027-03-26T10:00Z'),
+    weekdays: [7, 7], localTime: ['02:30', '03:30'],
+  }
+  for (const localTime of [berlin.localTime, [...berlin.localTime].reverse()]) {
+    expect(occurrences({ ...berlin, localTime }, '2027-04-04').sort((a, b) => a.plannedAt - b.plannedAt)).toEqual([
+      { originalLocalDate: '2027-03-28', plannedAt: Date.parse('2027-03-28T01:30Z') },
+      { originalLocalDate: '2027-04-04', plannedAt: Date.parse('2027-04-04T00:30Z') },
+      { originalLocalDate: '2027-04-04', plannedAt: Date.parse('2027-04-04T01:30Z') },
+    ])
+  }
+})
