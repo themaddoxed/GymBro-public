@@ -129,29 +129,28 @@ export async function materialize(
   }
   const through = horizon(now, current.timezone)
   if (!current.through || current.through < through) {
-    // A retained start (including one delayed by recovery) still occupies its date.
+    // A free start delayed by recovery still occupies its day.
     const filledDates = new Set<string>()
     const filledTimes = new Set<number>()
     for (const slot of slots) {
-      // Keep later alternatives for past manual results so a time correction
-      // can cross the revision boundary, regardless of entry order.
       const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
-      // Returning to a retained result restores its reservation for the
-      // next revision too. A late entry on a retired slot has no reservation.
+      // A late entry on an already superseded slot has no reservation.
       if (slot.supersededAt !== undefined && !(slot.retainedFor && session)) continue
-      if (session && session.mode === 'manual' && slot.plannedAt <= current.effectiveFrom &&
-          !releaseRevision(slot, versions) && matchesSlotDay(slot, session.startedAt, current.timezone, slotDate(slot))) {
-        continue
-      }
-      if (!slot.linkedSessionId && slot.status !== 'planned') continue
-      const retain = session && slot.plannedAt > current.effectiveFrom &&
-        slot.scheduleRevisionId !== current.id
-      if (retain && slot.retainedFor && slot.retainedFor !== current.id) {
-        slot.retainedFor = current.id
+      if (!session && slot.status !== 'planned') continue
+      // An earlier revision can still hold this result's place after the
+      // original start has passed. Reserve one time, never the whole day.
+      const retain = session && releaseRevision(slot, versions)
+      if (retain && slot.retainedFor && slot.retainedFor !== retain.id) {
+        slot.retainedFor = retain.id
         changed.add(slot)
       }
+      // A first change after the start leaves the historical occurrence
+      // intact. Generate its alternatives so deletion can uncover them.
+      // A time that crosses midnight between zones still holds its place
+      // on the recorded date, without blocking other times that day.
+      if (session && !retain && matchesSlotDay(slot, session.startedAt, current.timezone, slotDate(slot))) continue
       for (const date of reservedDates(slot, versions)) {
-        if (retain) filledTimes.add(replacementTime(current, date, slot.plannedAt))
+        if (session) filledTimes.add(replacementTime(current, date, slot.plannedAt))
         else filledDates.add(date)
       }
     }
@@ -166,17 +165,17 @@ export async function materialize(
   }
   // Only a later schedule's automatic replacement is covered. Never hide
   // a second time from the same revision or revive an explicit cancellation.
-  const manual = new Map<string, { startedAt: number; plannedAt: number }>()
+  const results = new Map<string, { startedAt: number; plannedAt: number }>()
   for (const slot of slots) {
     const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
-    if (session && session.mode === 'manual') {
-      manual.set(slotDate(slot), { startedAt: session.startedAt, plannedAt: slot.plannedAt })
+    if (session && !session.openProfileId) {
+      results.set(slotDate(slot), { startedAt: session.startedAt, plannedAt: slot.plannedAt })
     }
   }
   const revisions = new Map(versions.map(version => [version.id, version]))
   for (const slot of slots) {
     if (slot.linkedSessionId || slot.movedFrom !== null || (slot.status === 'cancelled' && !slot.covered)) continue
-    const performed = manual.get(slotDate(slot))
+    const performed = results.get(slotDate(slot))
     // A released time still occupies the place it held in its own revision.
     const version = revisions.get(slot.retainedRevisionId ?? slot.scheduleRevisionId)!
     const covered = performed !== undefined && performed.startedAt < version.effectiveFrom &&

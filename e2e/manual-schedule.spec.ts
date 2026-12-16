@@ -659,9 +659,9 @@ for (const [firstTime, change, release] of [['09:00', '12:00', '12:10'], ['12:00
   }
 }
 
-async function reviseMonday(page: Page, times: string[]) {
+async function reviseMonday(page: Page, times: string[], change = '11:00') {
   const { at, click } = calendar(page)
-  await at('11:00')
+  await at(change)
   await page.goto('/')
   await click('Изменить расписание')
   await page.getByLabel('Занятий в неделю').selectOption(String(times.length + 1))
@@ -673,23 +673,28 @@ async function reviseMonday(page: Page, times: string[]) {
   await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
 }
 
-for (const times of [['09:00'], ['21:00', '22:00'], ['22:00', '21:00'], ['17:00', '19:00']]) {
+for (const [change, ...times] of [
+  ['11:00', '09:00'], ['11:00', '21:00', '22:00'], ['11:00', '22:00', '21:00'],
+  ['11:00', '17:00', '19:00'], ['20:00', '21:00', '22:00'],
+]) {
   for (const bounce of [false, true]) {
-    test('release retained schedule ' + times.join('/') + ', cross boundary first: ' + bounce, async ({ page }) => {
-      const { at, click, record, setup } = calendar(page)
+    test('release retained schedule at ' + change + ' ' + times.join('/') + ', cross boundary first: ' + bounce, async ({ page }) => {
+      const { at, click, record, setup, revise } = calendar(page)
       const original = await setup('09:00')
       await at('10:05')
       const url = await record('10:00')
-      await reviseMonday(page, times)
+      if (change === '20:00') await revise('11:00')
+      await reviseMonday(page, times, change)
       const extra = times.includes('17:00') ? '17:00' : '22:00'
       const independent = (await history(page)).slots.find(slot => slot.plannedAt === instant(extra))
       if (times.length > 1) expect(independent).toMatchObject({ status: 'planned', linkedSessionId: null })
-      await at('11:10')
+      await at(change === '20:00' ? '20:05' : '11:10')
       if (bounce) {
         await record('11:00', url)
         await record('10:00', url)
         expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
       }
+      if (change === '20:00') await at('20:10')
       await record('10:00', url, '2026-12-06')
       await at(times.length === 1 ? '19:01' : '22:01')
       await page.goto('/progress')
@@ -719,8 +724,10 @@ for (const times of [['09:00'], ['21:00', '22:00'], ['22:00', '21:00'], ['17:00'
   }
 }
 
-for (const times of [['21:00', '22:00'], ['22:00', '21:00']]) {
-  test('partial workout keeps independent Monday time ' + times.join('/'), async ({ page }) => {
+for (const [change, ...times] of [
+  ['11:00', '21:00', '22:00'], ['11:00', '22:00', '21:00'], ['20:00', '21:00', '22:00'],
+]) {
+  test('partial workout keeps independent Monday time at ' + change + ' ' + times.join('/'), async ({ page }) => {
     const { at, click, setup } = calendar(page)
     const original = await setup('10:00')
     for (const name of ['Начать', 'Готов', 'Разминка выполнена']) await click(name)
@@ -730,11 +737,13 @@ for (const times of [['21:00', '22:00'], ['22:00', '21:00']]) {
     await click('Завершить досрочно')
     await click('Сохранить итог')
     await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
-    await reviseMonday(page, times)
+    await reviseMonday(page, times, change)
     const { slots, sessions } = await history(page)
     expect(sessions).toMatchObject([{ slotId: original.id, status: 'partial' }])
     const extra = slots.find(slot => slot.plannedAt === instant('22:00'))
     expect.soft(extra).toMatchObject({ status: 'planned', linkedSessionId: null })
+    const replacement = slots.find(slot => slot.plannedAt === instant('21:00'))
+    if (change === '20:00') expect.soft(replacement).toMatchObject({ status: 'cancelled', covered: true })
     await page.goto('/progress')
     await page.getByRole('list', { name: 'История тренировок' }).getByRole('link').click()
     await click('Удалить тренировку')
@@ -744,12 +753,15 @@ for (const times of [['21:00', '22:00'], ['22:00', '21:00']]) {
     await page.reload()
     const summary = page.getByText(/Начато по расписанию/)
     await expect(summary).toBeVisible()
-    expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 2')
+    expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из ' + (change === '20:00' ? 3 : 2))
     const deleted = await history(page)
     expect(deleted.sessions).toEqual([])
     expect(deleted.slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
       .toMatchObject([
         { id: original.id, plannedAt: instant('19:00'), status: 'missed', linkedSessionId: null },
+        ...(change === '20:00' ? [
+          { id: replacement?.id, plannedAt: instant('21:00'), status: 'missed', linkedSessionId: null },
+        ] : []),
         { id: extra?.id, plannedAt: instant('22:00'), status: 'missed', linkedSessionId: null },
       ])
   })
