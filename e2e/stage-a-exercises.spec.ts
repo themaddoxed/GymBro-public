@@ -366,6 +366,36 @@ test.describe('exercise changes at 360×800', () => {
     }])
   }
 
+  // Only the default layout shares this prefix. Wrapped and zoomed pages
+  // still run the full sequence with their own initialization scripts.
+  async function prepareExtras(page: Page) {
+    const seed = await page.context().browser()!.newPage()
+    try {
+      await completePullUpsWithExtras(seed)
+      await expect(extrasStep(seed, 6)).toBeVisible()
+      return {
+        records: await readDatabase(seed),
+        state: await seed.context().storageState({ indexedDB: true }),
+      }
+    } finally {
+      await seed.close()
+    }
+  }
+
+  let extras: Awaited<ReturnType<typeof prepareExtras>> | undefined
+  async function openExtras(page: Page) {
+    extras ??= await test.step('Prepare five pull-ups and snapshot', () => prepareExtras(page))
+    const { state, records } = extras
+    await test.step('Restore extras in a fresh context', async () => {
+      await page.context().setStorageState(state)
+      await page.clock.setFixedTime(new Date(time + 4 * 120_000))
+      await page.goto('/')
+      await page.getByRole('button', { name: 'Продолжить здесь', exact: true }).click()
+      await expect(page.getByRole('spinbutton')).toBeEnabled()
+      expect(await readDatabase(page)).toEqual(records)
+    })
+  }
+
   const earlyFinishTouchCases = [
     ...[false, true].flatMap(alternateMetrics =>
       [0, 13, 16].map(offset => ({ alternateMetrics, offset, nearEdge: false }))),
@@ -378,7 +408,7 @@ test.describe('exercise changes at 360×800', () => {
       const technique = page.getByText('Техника выполнения', { exact: true })
       const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
       const finish = page.getByRole('button', { name: 'Завершить досрочно', exact: true })
-      await completePullUpsWithExtras(page)
+      await openExtras(page)
       await expect(extrasStep(page, 6)).toBeVisible()
       if (alternateMetrics) {
         await page.addStyleTag({ content: '.workout-card details p { font: 17px/1.5 Arial, sans-serif; max-inline-size: 16rem }' })
@@ -481,7 +511,7 @@ test.describe('exercise changes at 360×800', () => {
 
   test('accepts a deliberate keyboard skip after a touch skip', async ({ page }) => {
     const skip = page.getByRole('button', { name: 'Пропустить подход', exact: true })
-    await completePullUpsWithExtras(page)
+    await openExtras(page)
 
     await expect(extrasStep(page, 6)).toBeVisible()
     await skip.tap()
