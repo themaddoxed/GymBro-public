@@ -602,32 +602,59 @@ test('cancelling after a round trip also keeps the generated alternative inactiv
   }
 })
 
-for (const bounce of [false, true]) {
-  test('release retained schedule across another revision, cross boundary first: ' + bounce, async ({ page }) => {
-    const { at, record, setup, revise } = calendar(page)
-    const original = await setup('09:00')
-    await at('10:05')
-    const url = await record('10:00')
-    await revise('11:00', 'Europe/Moscow', '09:00')
-    await at('11:10')
-    if (bounce) {
-      await record('11:00', url)
+for (const [firstTime, change, release] of [['09:00', '12:00', '12:10'], ['12:00', '13:00', '13:10']]) {
+  for (const bounce of [false, true]) {
+    test('release retained schedule across ' + firstTime + ' revision, cross boundary first: ' + bounce, async ({ page }) => {
+      const { at, click, record, setup, revise } = calendar(page)
+      const original = await setup('09:00')
+      await at('10:05')
+      const url = await record('10:00')
+      await revise('11:00', 'Europe/Moscow', firstTime)
+      await at('11:10')
+      if (bounce) {
+        await record('11:00', url)
+        await record('10:00', url)
+      }
+      await revise(change, 'Europe/Moscow', '21:00')
+      await at(release)
+      await record('10:00', url, '2026-12-06')
+      await at('19:01')
+      await page.goto('/progress')
+      await page.reload()
+      const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+      await expect(summary).toBeVisible()
+      expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 1')
+      const { slots } = await history(page)
+      expect(slots.filter(slot => slot.status !== 'cancelled')).toMatchObject([
+        { id: original.id, status: 'missed', plannedAt: original.plannedAt, linkedSessionId: null },
+      ])
       await record('10:00', url)
-    }
-    await revise('12:00', 'Europe/Moscow', '21:00')
-    await at('12:10')
-    await record('10:00', url, '2026-12-06')
-    await at('19:01')
-    await page.goto('/progress')
-    await page.reload()
-    const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
-    await expect(summary).toBeVisible()
-    expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 1')
-    const { slots } = await history(page)
-    expect(slots.filter(slot => slot.status !== 'cancelled')).toMatchObject([
-      { id: original.id, status: 'missed', plannedAt: original.plannedAt, linkedSessionId: null },
-    ])
-  })
+      expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
+      await page.goto(url)
+      await click('Удалить тренировку')
+      await click('Подтвердить удаление')
+      await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+      await at('22:01')
+      await page.reload()
+      await expect(summary).toHaveText('Начато по расписанию — 0 из 1')
+      expect((await history(page)).slots.filter(slot => slot.status !== 'cancelled'))
+        .toMatchObject([{ id: original.id, status: 'missed', linkedSessionId: null }])
+    })
+  }
+}
+
+async function reviseMonday(page: Page, times: string[]) {
+  const { at, click } = calendar(page)
+  await at('11:00')
+  await page.goto('/')
+  await click('Изменить расписание')
+  await page.getByLabel('Занятий в неделю').selectOption(String(times.length + 1))
+  for (const [i, time] of [...times, '19:00'].entries()) {
+    await page.getByLabel('День занятия ' + (i + 1)).selectOption(i === times.length ? '3' : '1')
+    await page.getByLabel('Время занятия ' + (i + 1)).fill(time)
+  }
+  await click('Сохранить расписание')
+  await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
 }
 
 for (const times of [['09:00'], ['21:00', '22:00'], ['22:00', '21:00'], ['17:00', '19:00']]) {
@@ -637,16 +664,7 @@ for (const times of [['09:00'], ['21:00', '22:00'], ['22:00', '21:00'], ['17:00'
       const original = await setup('09:00')
       await at('10:05')
       const url = await record('10:00')
-      await at('11:00')
-      await page.goto('/')
-      await click('Изменить расписание')
-      await page.getByLabel('Занятий в неделю').selectOption(String(times.length + 1))
-      for (const [i, time] of [...times, '19:00'].entries()) {
-        await page.getByLabel('День занятия ' + (i + 1)).selectOption(i === times.length ? '3' : '1')
-        await page.getByLabel('Время занятия ' + (i + 1)).fill(time)
-      }
-      await click('Сохранить расписание')
-      await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
+      await reviseMonday(page, times)
       const extra = times.includes('17:00') ? '17:00' : '22:00'
       const independent = (await history(page)).slots.find(slot => slot.plannedAt === instant(extra))
       if (times.length > 1) expect(independent).toMatchObject({ status: 'planned', linkedSessionId: null })
@@ -683,4 +701,40 @@ for (const times of [['09:00'], ['21:00', '22:00'], ['22:00', '21:00'], ['17:00'
         .toEqual(expected.map(slot => slot.id).sort())
     })
   }
+}
+
+for (const times of [['21:00', '22:00'], ['22:00', '21:00']]) {
+  test('partial workout keeps independent Monday time ' + times.join('/'), async ({ page }) => {
+    const { at, click, setup } = calendar(page)
+    const original = await setup('10:00')
+    for (const name of ['Начать', 'Готов', 'Разминка выполнена']) await click(name)
+    await page.getByRole('spinbutton').fill('1')
+    await click('Подтвердить подход')
+    await expect(page.getByRole('timer')).toBeVisible()
+    await click('Завершить досрочно')
+    await click('Сохранить итог')
+    await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
+    await reviseMonday(page, times)
+    const { slots, sessions } = await history(page)
+    expect(sessions).toMatchObject([{ slotId: original.id, status: 'partial' }])
+    const extra = slots.find(slot => slot.plannedAt === instant('22:00'))
+    expect.soft(extra).toMatchObject({ status: 'planned', linkedSessionId: null })
+    await page.goto('/progress')
+    await page.getByRole('list', { name: 'История тренировок' }).getByRole('link').click()
+    await click('Удалить тренировку')
+    await click('Подтвердить удаление')
+    await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+    await at('22:01')
+    await page.reload()
+    const summary = page.getByText(/Начато по расписанию/)
+    await expect(summary).toBeVisible()
+    expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 2')
+    const deleted = await history(page)
+    expect(deleted.sessions).toEqual([])
+    expect(deleted.slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt))
+      .toMatchObject([
+        { id: original.id, plannedAt: instant('19:00'), status: 'missed', linkedSessionId: null },
+        { id: extra?.id, plannedAt: instant('22:00'), status: 'missed', linkedSessionId: null },
+      ])
+  })
 }

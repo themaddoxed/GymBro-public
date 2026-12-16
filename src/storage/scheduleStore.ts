@@ -90,12 +90,13 @@ export async function materialize(
     if (released && slot.supersededAt === undefined && !keepsWeekday(released, slot)) {
       restoreDay(slots, versions, slot, slotDate(slot), now, changed)
     }
-    // Returning across a revision boundary can leave a generated alternative
-    // under the original result. Releasing it must match a direct date edit.
+    // A round trip may have filled gaps in several revisions. Even if a
+    // replacement has already elapsed, it was reserved by this same result.
+    // Keep those alternatives cancelled when the original takes its place.
     if (released && slot.id === releasedDaySlotId && slot.retainedFor === released.id && keepsWeekday(released, slot)) {
       slot.supersededAt = undefined
       for (const item of slots) {
-        if (item.restoredFor !== slot.id || !item.covered || item.scheduleRevisionId !== released.id) continue
+        if (item.restoredFor !== slot.id || !item.covered) continue
         item.covered = false
         changed.add(item)
       }
@@ -143,7 +144,7 @@ export async function materialize(
         continue
       }
       if (!slot.linkedSessionId && slot.status !== 'planned') continue
-      const retain = session && session.mode === 'manual' && slot.plannedAt > current.effectiveFrom &&
+      const retain = session && slot.plannedAt > current.effectiveFrom &&
         slot.scheduleRevisionId !== current.id
       if (retain && slot.retainedFor && slot.retainedFor !== current.id) {
         slot.retainedFor = current.id
