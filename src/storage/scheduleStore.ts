@@ -49,6 +49,13 @@ function reservedDates(slot: ScheduleSlot, versions: ScheduleRevision[]) {
   return dates
 }
 
+// A retained result takes one place in the new day's schedule. Match its
+// time if possible, otherwise use the earliest start, just as attachManual does.
+function replacementTime(version: ScheduleRevision, date: string, plannedAt: number) {
+  const times = occurrences({ ...version, through: null }, date, date).map(item => item.plannedAt)
+  return times.includes(plannedAt) ? plannedAt : Math.min(...times)
+}
+
 function scheduledSlot(version: ScheduleRevision, occurrence: Pick<ScheduleSlot, 'originalLocalDate' | 'plannedAt'>): ScheduleSlot {
   return {
     ...occurrence, id: crypto.randomUUID(), scheduleId: version.scheduleId, scheduleRevisionId: version.id,
@@ -85,13 +92,12 @@ export async function materialize(
     }
     // Returning across a revision boundary can leave a generated alternative
     // under the original result. Releasing it must match a direct date edit.
-    if (released && slot.id === releasedDaySlotId && slot.supersededAt !== undefined && keepsWeekday(released, slot)) {
-      const replacement = slots.find(item => item.restoredFor === slot.id && item.covered &&
-        item.scheduleRevisionId === released.id)
-      if (replacement) {
-        replacement.covered = false
-        changed.add(replacement)
-        slot.supersededAt = undefined
+    if (released && slot.id === releasedDaySlotId && slot.retainedFor === released.id && keepsWeekday(released, slot)) {
+      slot.supersededAt = undefined
+      for (const item of slots) {
+        if (item.restoredFor !== slot.id || !item.covered || item.scheduleRevisionId !== released.id) continue
+        item.covered = false
+        changed.add(item)
       }
     }
     // A retrospective link temporarily reopens an automatic cancellation.
@@ -123,20 +129,33 @@ export async function materialize(
   const through = horizon(now, current.timezone)
   if (!current.through || current.through < through) {
     // A retained start (including one delayed by recovery) still occupies its date.
-    const filledDates = new Set(slots.filter(slot => {
+    const filledDates = new Set<string>()
+    const filledTimes = new Set<number>()
+    for (const slot of slots) {
       // Keep later alternatives for past manual results so a time correction
       // can cross the revision boundary, regardless of entry order.
       const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
-      if (slot.supersededAt !== undefined) return false
+      // Returning to a retained result restores its reservation for the
+      // next revision too. A late entry on a retired slot has no reservation.
+      if (slot.supersededAt !== undefined && !(slot.retainedFor && session)) continue
       if (session && session.mode === 'manual' && slot.plannedAt <= current.effectiveFrom &&
           !releaseRevision(slot, versions) && matchesSlotDay(slot, session.startedAt, current.timezone, slotDate(slot))) {
-        return false
+        continue
       }
-      return slot.linkedSessionId || slot.status === 'planned'
-    })
-      .flatMap(slot => reservedDates(slot, versions)))
+      if (!slot.linkedSessionId && slot.status !== 'planned') continue
+      const retain = session && session.mode === 'manual' && slot.plannedAt > current.effectiveFrom &&
+        slot.scheduleRevisionId !== current.id
+      if (retain && slot.retainedFor && slot.retainedFor !== current.id) {
+        slot.retainedFor = current.id
+        changed.add(slot)
+      }
+      for (const date of reservedDates(slot, versions)) {
+        if (retain) filledTimes.add(replacementTime(current, date, slot.plannedAt))
+        else filledDates.add(date)
+      }
+    }
     for (const occurrence of occurrences(current, through)) {
-      if (filledDates.has(occurrence.originalLocalDate)) continue
+      if (filledDates.has(occurrence.originalLocalDate) || filledTimes.has(occurrence.plannedAt)) continue
       const slot = scheduledSlot(current, occurrence)
       slot.status = expired(slot, now, eligibleAfter)
       slots.push(slot)
@@ -146,16 +165,21 @@ export async function materialize(
   }
   // Only a later schedule's automatic replacement is covered. Never hide
   // a second time from the same revision or revive an explicit cancellation.
-  const manual = new Map<string, number>()
+  const manual = new Map<string, { startedAt: number; plannedAt: number }>()
   for (const slot of slots) {
     const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
-    if (session && session.mode === 'manual') manual.set(slotDate(slot), session.startedAt)
+    if (session && session.mode === 'manual') {
+      manual.set(slotDate(slot), { startedAt: session.startedAt, plannedAt: slot.plannedAt })
+    }
   }
-  const starts = new Map(versions.map(version => [version.id, version.effectiveFrom]))
+  const revisions = new Map(versions.map(version => [version.id, version]))
   for (const slot of slots) {
     if (slot.linkedSessionId || slot.movedFrom !== null || (slot.status === 'cancelled' && !slot.covered)) continue
     const performed = manual.get(slotDate(slot))
-    const covered = performed !== undefined && performed < starts.get(slot.scheduleRevisionId)!
+    // A released time still occupies the place it held in its own revision.
+    const version = revisions.get(slot.retainedRevisionId ?? slot.scheduleRevisionId)!
+    const covered = performed !== undefined && performed.startedAt < version.effectiveFrom &&
+      slot.plannedAt === replacementTime(version, slotDate(slot), performed.plannedAt)
     if (covered === !!slot.covered) continue
     slot.covered = covered
     slot.status = covered ? 'cancelled' : expired(slot, now, eligibleAfter)
@@ -217,7 +241,8 @@ export async function editSchedule(
   // Confirming the new wall time can be an explicit move to the same instant.
   if (slot.plannedAt === plannedAt && (slot.movedFrom !== null || !slot.movedFromTimezone)) return
   await db.scheduleSlots.put({
-    ...slot, plannedAt, timezone: current.timezone, scheduleRevisionId: current.id, retainedRevisionId: undefined,
+    ...slot, plannedAt, timezone: current.timezone, scheduleRevisionId: current.id,
+    retainedRevisionId: undefined, retainedFor: undefined,
     movedFrom: slot.movedFrom ?? slot.plannedAt,
   })
 }
@@ -276,6 +301,12 @@ function restoreDay(
 
   // Removing a weekday also closes the old interval, even when there
   // is no replacement. An earlier correction can still use its ID.
+  // Only a correction can temporarily close a retained result. Remember
+  // its reservation even if the new time predates the revision. A late
+  // entry on an already superseded slot must not acquire that reservation.
+  if (original.supersededAt === undefined && original.linkedSessionId) {
+    original.retainedFor = releaseRevision(prior, versions)?.id
+  }
   original.scheduleRevisionId = origin.id
   original.timezone = origin.timezone
   original.retainedRevisionId = undefined
@@ -284,19 +315,21 @@ function restoreDay(
   for (let i = index + 1; i < versions.length; i++) {
     const version = versions[i]
     if (workoutLocalDate(version.effectiveFrom, version.timezone) !== date) continue
-    // An existing occurrence may have been explicitly cancelled or moved.
-    const existing = slots.find(slot => slot.scheduleRevisionId === version.id && slot.originalLocalDate === date)
-    if (existing) {
-      if (existing.restoredFor === original.id && !existing.covered &&
-          existing.status === 'cancelled' && existing.supersededAt === undefined) {
-        existing.status = 'planned'
-        changes.add(existing)
-      }
-      continue
-    }
     for (const occurrence of occurrences({ ...version, through: null }, date)) {
+      // Match the particular time even if a different start on this day
+      // already exists or this occurrence was explicitly cancelled or moved.
+      const existing = slots.find(slot => slot.scheduleRevisionId === version.id && slot.originalLocalDate === date &&
+        (slot.movedFrom ?? slot.plannedAt) === occurrence.plannedAt)
+      if (existing) {
+        if (existing.restoredFor === original.id && !existing.covered &&
+            existing.status === 'cancelled' && existing.supersededAt === undefined) {
+          existing.status = 'planned'
+          changes.add(existing)
+        }
+        continue
+      }
       const slot = scheduledSlot(version, occurrence)
-      slot.restoredFor = original.id
+      if (slot.plannedAt === replacementTime(version, date, original.plannedAt)) slot.restoredFor = original.id
       const next = versions[i + 1]
       if (next && next.effectiveFrom < slot.plannedAt) {
         slot.supersededAt = next.effectiveFrom

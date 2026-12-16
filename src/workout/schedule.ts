@@ -17,6 +17,7 @@ export type ScheduleSlot = {
   scheduleId: string
   scheduleRevisionId: string
   retainedRevisionId?: string
+  retainedFor?: string
   restoredFor?: string
   covered?: boolean
   supersededAt?: number
@@ -43,13 +44,13 @@ export function localInstant(date: string, time: string, timezone: string) {
 
 // Iterate civil days, not elapsed 24-hour intervals across a clock change.
 // The cursor follows the original calendar, even after moving or cancelling.
-export function occurrences(schedule: ScheduleRevision, through: string) {
+export function occurrences(schedule: ScheduleRevision, through: string, from?: string) {
   const formatter = scheduleFormatter(schedule.timezone)
   const start = schedule.through ? Date.parse(schedule.through) + day :
     Date.parse(workoutLocalDate(schedule.effectiveFrom, schedule.timezone))
   const result: Pick<ScheduleSlot, 'originalLocalDate' | 'plannedAt'>[] = []
   const end = Date.parse(through)
-  for (let clock = start; clock <= end; clock += day) {
+  for (let clock = from ? Math.max(start, Date.parse(from)) : start; clock <= end; clock += day) {
     const weekday = new Date(clock).getUTCDay() || 7
     schedule.weekdays.forEach((value, i) => {
       if (value !== weekday) return

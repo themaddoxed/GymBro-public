@@ -601,3 +601,86 @@ test('cancelling after a round trip also keeps the generated alternative inactiv
     expect(slots.every(slot => slot.status === 'cancelled' && !slot.linkedSessionId)).toBe(true)
   }
 })
+
+for (const bounce of [false, true]) {
+  test('release retained schedule across another revision, cross boundary first: ' + bounce, async ({ page }) => {
+    const { at, record, setup, revise } = calendar(page)
+    const original = await setup('09:00')
+    await at('10:05')
+    const url = await record('10:00')
+    await revise('11:00', 'Europe/Moscow', '09:00')
+    await at('11:10')
+    if (bounce) {
+      await record('11:00', url)
+      await record('10:00', url)
+    }
+    await revise('12:00', 'Europe/Moscow', '21:00')
+    await at('12:10')
+    await record('10:00', url, '2026-12-06')
+    await at('19:01')
+    await page.goto('/progress')
+    await page.reload()
+    const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+    await expect(summary).toBeVisible()
+    expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 1')
+    const { slots } = await history(page)
+    expect(slots.filter(slot => slot.status !== 'cancelled')).toMatchObject([
+      { id: original.id, status: 'missed', plannedAt: original.plannedAt, linkedSessionId: null },
+    ])
+  })
+}
+
+for (const times of [['09:00'], ['21:00', '22:00'], ['22:00', '21:00'], ['17:00', '19:00']]) {
+  for (const bounce of [false, true]) {
+    test('release retained schedule ' + times.join('/') + ', cross boundary first: ' + bounce, async ({ page }) => {
+      const { at, click, record, setup } = calendar(page)
+      const original = await setup('09:00')
+      await at('10:05')
+      const url = await record('10:00')
+      await at('11:00')
+      await page.goto('/')
+      await click('Изменить расписание')
+      await page.getByLabel('Занятий в неделю').selectOption(String(times.length + 1))
+      for (const [i, time] of [...times, '19:00'].entries()) {
+        await page.getByLabel('День занятия ' + (i + 1)).selectOption(i === times.length ? '3' : '1')
+        await page.getByLabel('Время занятия ' + (i + 1)).fill(time)
+      }
+      await click('Сохранить расписание')
+      await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
+      const extra = times.includes('17:00') ? '17:00' : '22:00'
+      const independent = (await history(page)).slots.find(slot => slot.plannedAt === instant(extra))
+      if (times.length > 1) expect(independent).toMatchObject({ status: 'planned', linkedSessionId: null })
+      await at('11:10')
+      if (bounce) {
+        await record('11:00', url)
+        await record('10:00', url)
+        expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
+      }
+      await record('10:00', url, '2026-12-06')
+      await at(times.length === 1 ? '19:01' : '22:01')
+      await page.goto('/progress')
+      await page.reload()
+      const summary = page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
+      await expect(summary).toBeVisible()
+      expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из ' + times.length)
+      const { slots, sessions } = await history(page)
+      expect(sessions).toMatchObject([{ slotId: null }])
+      expect(slots.every(slot => !slot.linkedSessionId)).toBe(true)
+      const active = slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt)
+      const expected = [original, ...(independent ? [independent] : [])].sort((a, b) => a.plannedAt - b.plannedAt)
+      expect(active).toMatchObject(expected.map(({ id, plannedAt }) => ({ id, plannedAt, status: 'missed' })))
+      await record('10:00', url)
+      expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
+      await page.goto(url)
+      await click('Удалить тренировку')
+      await click('Подтвердить удаление')
+      await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+      await page.reload()
+      await expect(summary).toHaveText('Начато по расписанию — 0 из ' + times.length)
+      const deleted = await history(page)
+      expect(deleted.sessions).toEqual([])
+      expect(deleted.slots.filter(slot => slot.status !== 'cancelled').map(slot => slot.id).sort())
+        .toEqual(expected.map(slot => slot.id).sort())
+    })
+  }
+}
