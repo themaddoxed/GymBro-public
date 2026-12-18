@@ -1,3 +1,4 @@
+import { BackupSettings } from './BackupSettings'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router'
 import {
@@ -76,7 +77,12 @@ export function Today() {
     }
   }, [attempt])
 
-  if (data) return <TodayFlow {...data} />
+  if (data) return (
+    <>
+      <TodayFlow {...data} />
+      <BackupSettings repository={data.repository} />
+    </>
+  )
   if (status === 'failed') {
     return (
       <section className="workout-card">
