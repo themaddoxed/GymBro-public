@@ -315,7 +315,8 @@ function restoreDay(
   // Only a correction can temporarily close a retained result. Remember
   // its reservation even if the new time predates the revision. A late
   // entry on an already superseded slot must not acquire that reservation.
-  if (original.supersededAt === undefined && (original.linkedSessionId || justReleased)) {
+  // A prior date edit may already have released it into a later revision.
+  if (original.supersededAt === undefined && (original.linkedSessionId || justReleased || original.retainedRevisionId)) {
     original.retainedFor = releaseRevision(prior, versions)?.id
   }
   original.scheduleRevisionId = origin.id
@@ -371,11 +372,11 @@ export async function attachManual(
       (!slot.linkedSessionId && slot.retainedRevisionId))
     for (const slot of retained) {
       if (slot.status === 'cancelled' && slot.supersededAt === undefined) continue
-      // Moving back before the intermediate revision releases the place
-      // its linked occurrence reserved in subsequent revisions. Restore
-      // those gaps through now, but select the new link at the recorded start.
-      const returning = slot.linkedSessionId === session.id &&
-        state.versions.some(version => version.id === slot.scheduleRevisionId && session.startedAt < version.effectiveFrom)
+      // A date detour can already have detached the intermediate occurrence
+      // and advanced it to a later revision. Returning before its origin
+      // still frees its reservation through now, just as a direct edit does.
+      const originId = slot.retainedRevisionId ?? slot.scheduleRevisionId
+      const returning = state.versions.some(version => version.id === originId && session.startedAt < version.effectiveFrom)
       restoreDay(state.slots, state.versions, slot, session.localDate, returning ? now : session.startedAt, changes)
     }
     if (changes.size) await db.scheduleSlots.bulkPut([...changes])

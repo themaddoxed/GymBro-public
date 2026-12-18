@@ -108,7 +108,10 @@ test('a clock gap merges coincident starts only on the affected Sunday', () => {
   }
 })
 
-test.each([true, false])('returning frees the intermediate reservation, shared 19:00 time: %s', async shared => {
+test.each([
+  [true, false, false], [false, false, false], [true, true, false], [false, true, false],
+  [true, true, true], [false, true, true],
+])('returning frees the intermediate reservation, shared: %s, detour: %s, reverse: %s', async (shared, detour, reverse) => {
   const localDate = '2026-12-07'
   const at = (time: string) => localInstant(localDate, time, timezone)
   const versions = [
@@ -144,7 +147,17 @@ test.each([true, false])('returning frees the intermediate reservation, shared 1
     },
   } as unknown as WorkoutDatabase
 
-  const corrected = { ...session, startedAt: at('10:00'), slotId: null }
+  if (detour) {
+    const away = { ...session, localDate: '2026-12-06', startedAt: at('11:00') - 86_400_000, slotId: null }
+    await attachManual(db, profile, away, at('13:03'), null, session)
+    session = away
+    await materialize(db, profile, at('13:03'), null, intermediate.id)
+    expect(session.slotId).toBeNull()
+    expect(rows.get(intermediate.id)).toMatchObject({
+      status: 'planned', linkedSessionId: null, retainedRevisionId: 'middle', plannedAt: at('14:00'),
+    })
+  }
+  const corrected = { ...session, localDate, startedAt: at('10:00'), slotId: null }
   await attachManual(db, profile, corrected, at('13:05'), null, session)
   session = corrected
   await materialize(db, profile, at('13:05'), null)
@@ -157,13 +170,29 @@ test.each([true, false])('returning frees the intermediate reservation, shared 1
   await attachManual(db, profile, moved, at('13:10'), null, session)
   session = moved
   await materialize(db, profile, at('13:10'), null, original.id)
+  if (reverse) {
+    // Revisit the intermediate revision via another date. Releasing it
+    // should restore its own time and the independent evening occurrence.
+    const revisited = { ...session, localDate, startedAt: at('11:00'), slotId: null }
+    await attachManual(db, profile, revisited, at('13:11'), null, session)
+    session = revisited
+    await materialize(db, profile, at('13:11'), null)
+    expect(session.slotId).toBe(intermediate.id)
+    expect(rows.get(intermediate.id)?.linkedSessionId).toBe(session.id)
+    const away = { ...session, localDate: '2026-12-06', startedAt: at('11:00') - 86_400_000, slotId: null }
+    await attachManual(db, profile, away, at('13:12'), null, session)
+    session = away
+    await materialize(db, profile, at('13:12'), null, intermediate.id)
+  }
   await materialize(db, profile, at('19:01'), null)
   expect(session.slotId).toBeNull()
-  expect(rows.get(intermediate.id)?.status).toBe('cancelled')
-  expect(rows.get(independent!.id)).toMatchObject({ plannedAt: at('15:00'), status: 'missed' })
-  expect(rows.get(original.id)).toMatchObject({ plannedAt: at('19:00'), status: 'missed' })
+  const first = reverse ? intermediate : independent!
+  const evening = reverse ? alternative : original
+  expect(rows.get(reverse ? original.id : intermediate.id)?.status).toBe('cancelled')
+  expect(rows.get(first.id)).toMatchObject({ plannedAt: at(reverse ? '14:00' : '15:00'), status: 'missed' })
+  expect(rows.get(evening.id)).toMatchObject({ plannedAt: at('19:00'), status: 'missed' })
   expect([...rows.values()].every(item => item.linkedSessionId === null)).toBe(true)
   expect([...rows.values()].filter(item => item.status !== 'cancelled').map(item => item.id).sort())
-    .toEqual([original.id, independent!.id].sort())
+    .toEqual([evening.id, first.id].sort())
   expect(weekSummary([...rows.values()], localDate, at('19:01'), 0)).toMatchObject({ started: 0, passed: 2 })
 })
