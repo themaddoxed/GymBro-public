@@ -14,7 +14,7 @@ const sections = [
 export function App() {
   return (
     <div className="shell">
-      <header className="brand" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>GymBro<OfflineStatus /></header>
+      <header className="brand">GymBro</header>
       <main>
         <Routes>
           {sections.map(({ path, title, content }) => (
@@ -32,6 +32,7 @@ export function App() {
           <Route path="/workouts/:sessionId" element={<SavedWorkout />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        <OfflineStatus />
       </main>
       <nav className="tabs" aria-label="Основные разделы">
         {sections.map(({ path, title }) => (

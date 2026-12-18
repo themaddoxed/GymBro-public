@@ -52,7 +52,9 @@ export function OfflineStatus() {
   return (
     <>
       <link rel="manifest" href="/manifest.webmanifest" />
-      <small aria-live="polite" style={{ fontWeight: 400, fontSize: '0.75em', lineHeight: 1.15, overflowWrap: 'anywhere' }}>
+      <small aria-live="polite" style={{
+        display: 'block', marginTop: '1rem', minHeight: '2lh', overflowWrap: 'anywhere',
+      }}>
         {message}
       </small>
     </>

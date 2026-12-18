@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test'
+import { chromium, expect, test } from '@playwright/test'
 
 const ready = 'Готово к работе без сети'
 
@@ -12,7 +12,21 @@ test('does not claim offline readiness when icon preparation fails', async ({ pa
   await expect(page.getByText(ready)).toBeVisible()
 })
 
-test('cold start, installation, offline exercises, workout and persistent history', async ({ page, context, baseURL }) => {
+test('is installable in a regular browser profile', async ({ baseURL, channel }, testInfo) => {
+  const context = await chromium.launchPersistentContext(testInfo.outputPath('profile'), { baseURL, channel })
+  try {
+    const page = await context.newPage()
+    await page.goto('/')
+    await expect(page.getByText(ready)).toBeVisible()
+    const cdp = await context.newCDPSession(page)
+    await cdp.send('Page.enable')
+    expect((await cdp.send('Page.getInstallabilityErrors')).installabilityErrors).toEqual([])
+  } finally {
+    await context.close()
+  }
+})
+
+test('cold start, offline exercises, workout and persistent history', async ({ page, context, baseURL }) => {
   await context.setOffline(true)
   await expect(page.goto('/')).rejects.toThrow(/ERR_INTERNET_DISCONNECTED/)
   await context.setOffline(false)
@@ -24,9 +38,6 @@ test('cold start, installation, offline exercises, workout and persistent histor
     name: 'GymBro', start_url: '/', scope: '/', display: 'standalone',
     icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }],
   })
-  const cdp = await context.newCDPSession(page)
-  await cdp.send('Page.enable')
-  expect((await cdp.send('Page.getInstallabilityErrors')).installabilityErrors).toEqual([])
   expect(await page.evaluate(async () => {
     const registration = await navigator.serviceWorker.ready
     return [registration.scope, registration.active?.state, new URL(registration.active!.scriptURL).pathname]
