@@ -36,6 +36,25 @@ export class WorkoutRepository {
     this.db = new WorkoutDatabase(databaseName)
   }
 
+  readBackupData() {
+    const { profiles, calibrations, readinessChecks, sessions, setLogs, timers, feedback,
+      recommendations, scheduleRevisions, scheduleSlots } = this.db
+    // Ownership tokens belong to the current tabs, never to a portable snapshot.
+    return this.db.transaction('r', [profiles, calibrations, readinessChecks, sessions, setLogs,
+      timers, feedback, recommendations, scheduleRevisions, scheduleSlots], async () => ({
+      profiles: await profiles.toArray(),
+      calibrations: await calibrations.toArray(),
+      readinessChecks: await readinessChecks.toArray(),
+      sessions: (await sessions.toArray()).map(toSession),
+      setLogs: await setLogs.toArray(),
+      timers: await timers.toArray(),
+      feedback: await feedback.toArray(),
+      recommendations: await recommendations.toArray(),
+      scheduleRevisions: await scheduleRevisions.toArray(),
+      scheduleSlots: await scheduleSlots.toArray(),
+    }))
+  }
+
   async open(): Promise<void> {
     await this.db.open()
   }
