@@ -71,7 +71,7 @@ export function scheduleFormatter(timezone: string) {
 }
 
 // Use a UTC timestamp as a sortable representation of local date and time fields.
-function localClock(formatter: Intl.DateTimeFormat, instant: number) {
+export function localClock(formatter: Intl.DateTimeFormat, instant: number) {
   const parts = Object.fromEntries(formatter.formatToParts(instant).map(({ type, value }) => [type, Number(value)]))
   const { year, month, day, hour, minute, second } = parts
   return Date.UTC(year, month - 1, day, hour, minute, second)
