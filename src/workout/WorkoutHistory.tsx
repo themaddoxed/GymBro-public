@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router'
 import { HistoryEditor } from './HistoryEditor'
 import { WeeklyProgress } from './Calendar'
+import { controlResults } from './history'
+import { supportsPullUps } from './stageA'
 import { campaign } from './campaign'
 import { WorkoutRepository, type Profile, type Session, type SetLog } from '../storage/workoutRepository'
 import { outcomeLabel, sessionLabel } from './WorkoutResult'
@@ -9,6 +11,7 @@ import { outcomeLabel, sessionLabel } from './WorkoutResult'
 export function WorkoutHistory() {
   const [history, setHistory] = useState<{
     repository: WorkoutRepository
+    plan?: { sets: number[]; restSeconds: number }
     profile?: Profile; workouts: { session: Session; sets: SetLog[] }[]
   }>()
   const [failed, setFailed] = useState(false)
@@ -37,7 +40,10 @@ export function WorkoutHistory() {
     </section>
   )
   if (!history) return <p role="status">Загружаем историю…</p>
-  const { profile, workouts } = history
+  const { profile, workouts, plan } = history
+  const results = controlResults(workouts).reverse()
+  const scale = results.reduce((max, result) => Math.max(max, result.actualReps), 1)
+  const zones = new Map(workouts.map(({ session }) => [session.id, session.timezoneAtStart]))
   const { best, total, totalXp, level, achievements } = campaign(workouts)
   const milestones = [
     ['Первая сохранённая тренировка', achievements.first],
@@ -49,10 +55,30 @@ export function WorkoutHistory() {
     <section className="workout-card">
       {profile ? <HistoryEditor profileId={profile.id} /> : <Link to="/">Настроить профиль</Link>}
       {profile && <>
-        <WeeklyProgress repository={history.repository} profileId={profile.id} />
-        <h2>Уровень {level} · {totalXp} XP</h2>
+        <h2>Подтягивания</h2>
         <p>Всего подтягиваний: {total}</p>
         <p>Рекорд за один подход с подтверждённой техникой: {best ?? '—'}</p>
+        {plan && supportsPullUps(profile) ? <>
+          <p>Текущий план — <strong>{plan.sets.join(' · ')}</strong></p>
+          <p>Отдых между подходами — {plan.restSeconds} с. Готовность к тренировке проверяется на экране «Сегодня».</p>
+        </> : <p>Сейчас нет автоматического плана.</p>}
+        <WeeklyProgress repository={history.repository} profile={profile} workouts={workouts} />
+        <h2>Контрольные тесты</h2>
+        <p>Исходная оценка — {profile.initialBaseline}</p>
+        {!results.length ? <p>Результатов тестов пока нет.</p> :
+          <ol className="workout-result" role="list" aria-label="Динамика тестов">
+            {results.map(({ sessionId, performedAt, actualReps }) => (
+              <li key={sessionId}>
+                <Link to={`/workouts/${sessionId}`} className="test-result">
+                  <span>{new Date(performedAt).toLocaleDateString('ru-RU', {
+                    timeZone: zones.get(sessionId),
+                  })} — <strong>{actualReps}</strong></span>
+                  <span aria-hidden="true" style={{ width: (100 * actualReps / scale) + '%' }} />
+                </Link>
+              </li>
+            ))}
+          </ol>}
+        <h2>Уровень {level} · {totalXp} XP</h2>
         <h2>Достижения</h2>
         <ul className="workout-result" role="list" aria-label="Достижения">
           {milestones.map(([title, unlocked]) => (

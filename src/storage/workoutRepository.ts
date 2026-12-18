@@ -481,14 +481,17 @@ export class WorkoutRepository {
   }
 
   observeHistory() {
-    const { profiles, sessions, setLogs, feedback, recommendations } = this.db
-    return liveQuery(() => this.db.transaction('r', [profiles, sessions, setLogs, feedback, recommendations], async () => {
+    const { profiles, calibrations, sessions, setLogs, feedback, recommendations } = this.db
+    const tables = [profiles, calibrations, sessions, setLogs, feedback, recommendations]
+    return liveQuery(() => this.db.transaction('r', tables, async () => {
       const profile = await this.getProfile()
       if (!profile) return { profile, workouts: [] }
-      const { history } = await this.readProgram(profile.id)
-      const workouts = history.map(({ session, sets }) => ({ session: toSession(session), sets }))
+      const program = await this.readProgram(profile.id)
+      const calibration = await calibrations.get(profile.currentCalibrationId)
+      const plan = calibration && currentPlan(profile, calibration, program)?.current
+      const workouts = program.history.map(({ session, sets }) => ({ session: toSession(session), sets }))
         .sort((a, b) => b.session.startedAt - a.session.startedAt || b.session.id.localeCompare(a.session.id))
-      return { profile, workouts }
+      return { profile, workouts, plan }
     }))
   }
 

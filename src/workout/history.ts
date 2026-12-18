@@ -70,11 +70,15 @@ export function correctedSets(session: Session, sets: SetLog[], changes: Correct
   return result
 }
 
-export function recalibrate(profile: Profile, history: Program['history'], calibrations: Calibration[]): Calibration {
-  const [last] = history
+export function controlResults(history: Program['history']) {
+  return history
     .filter(({ session }) => session.mode === 'test' && session.status === 'completed')
     .flatMap(({ session, sets }) => sets.filter(set => set.sessionId === session.id).filter(isControlResult))
     .sort((a, b) => b.performedAt - a.performedAt || (a.sessionId > b.sessionId ? -1 : a.sessionId < b.sessionId ? 1 : 0))
+}
+
+export function recalibrate(profile: Profile, history: Program['history'], calibrations: Calibration[]): Calibration {
+  const [last] = controlResults(history)
   if (last) return testCalibration(last, profile.goalReps)
   const [initial] = calibrations.filter(item => item.source === 'initial').sort((a, b) => a.recordedAt - b.recordedAt)
   if (!initial) throw new RangeError('Не найдена исходная оценка')

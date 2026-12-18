@@ -180,5 +180,5 @@ export function weekSummary(
     slot.status === 'completed' || slot.status === 'partial' ||
     hasSlotAttempt(slot, openSets)
   ))
-  return { from, week, hasLaterMove, passed: passed.length, started: started.length }
+  return { from, until, week, hasLaterMove, passedSlots: passed, passed: passed.length, started: started.length }
 }
