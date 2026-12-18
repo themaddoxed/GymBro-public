@@ -1,4 +1,6 @@
 import { expect, test } from 'vitest'
+import { attachManual, materialize } from '../storage/scheduleStore'
+import type { Profile, Session, WorkoutDatabase } from '../storage/workoutDatabase'
 import { availableSlot, horizon, localInstant, occurrences, weekSummary, type ScheduleRevision, type ScheduleSlot } from './schedule'
 
 const timezone = 'Europe/Moscow'
@@ -104,4 +106,64 @@ test('a clock gap merges coincident starts only on the affected Sunday', () => {
       { originalLocalDate: '2027-04-04', plannedAt: Date.parse('2027-04-04T01:30Z') },
     ])
   }
+})
+
+test.each([true, false])('returning frees the intermediate reservation, shared 19:00 time: %s', async shared => {
+  const localDate = '2026-12-07'
+  const at = (time: string) => localInstant(localDate, time, timezone)
+  const versions = [
+    { ...schedule, localTime: ['19:00', '19:00'] },
+    { ...schedule, id: 'middle', revision: 2, effectiveFrom: at('11:00'),
+      weekdays: shared ? [1, 1, 3] : [1, 3], localTime: shared ? ['14:00', '19:00', '19:00'] : ['14:00', '19:00'] },
+    { ...schedule, id: 'latest', revision: 3, effectiveFrom: at('13:00'), weekdays: [1, 1, 3],
+      localTime: ['15:00', '19:00', '19:00'], through: horizon(at('13:00'), timezone) },
+  ]
+  // A result corrected to 11:00 held the 14:00 slot when the latest revision was generated.
+  const original = { ...slots[0], id: 'original', plannedAt: at('19:00'), status: 'cancelled' as const,
+    supersededAt: at('11:00'), retainedFor: 'middle' }
+  const intermediate = { ...slots[0], id: 'intermediate', scheduleRevisionId: 'middle', plannedAt: at('14:00'),
+    status: 'completed' as const, linkedSessionId: 'workout', restoredFor: shared ? undefined : original.id }
+  const alternative = { ...slots[0], id: 'alternative', scheduleRevisionId: 'latest', plannedAt: at('19:00') }
+  const rows = new Map<string, ScheduleSlot>()
+  const put = (slot: ScheduleSlot) => rows.set(slot.id, structuredClone(slot))
+  for (const slot of [original, intermediate, alternative]) put(slot)
+  if (shared) put({ ...original, id: 'middle-evening', scheduleRevisionId: 'middle', retainedFor: undefined,
+    restoredFor: original.id, supersededAt: at('13:00') })
+  let session = { id: 'workout', localDate, timezoneAtStart: timezone, startedAt: at('11:00'),
+    slotId: intermediate.id, status: 'completed' } as Session
+  const profile = { id: schedule.scheduleId, timezone } as Profile
+  const db = {
+    scheduleRevisions: { where: () => ({ equals: () => ({ sortBy: () => versions }) }) },
+    scheduleSlots: {
+      where: () => ({ equals: () => ({ toArray: () => structuredClone([...rows.values()]) }) }),
+      get: (id: string) => structuredClone(rows.get(id)), put, bulkPut: (items: ScheduleSlot[]) => items.forEach(put),
+    },
+    sessions: {
+      bulkGet: (ids: string[]) => ids.map(id => id === session.id ? session : undefined),
+      where: () => ({ equals: () => ({ filter: () => ({ first: () => undefined }) }) }),
+    },
+  } as unknown as WorkoutDatabase
+
+  const corrected = { ...session, startedAt: at('10:00'), slotId: null }
+  await attachManual(db, profile, corrected, at('13:05'), null, session)
+  session = corrected
+  await materialize(db, profile, at('13:05'), null)
+  expect(session.slotId).toBe(original.id)
+  expect(rows.get(original.id)?.linkedSessionId).toBe(session.id)
+  const independent = [...rows.values()].find(item => item.plannedAt === at('15:00'))
+  expect(independent).toMatchObject({ status: 'planned', linkedSessionId: null })
+
+  const moved = { ...session, localDate: '2026-12-06', startedAt: at('10:00') - 86_400_000, slotId: null }
+  await attachManual(db, profile, moved, at('13:10'), null, session)
+  session = moved
+  await materialize(db, profile, at('13:10'), null, original.id)
+  await materialize(db, profile, at('19:01'), null)
+  expect(session.slotId).toBeNull()
+  expect(rows.get(intermediate.id)?.status).toBe('cancelled')
+  expect(rows.get(independent!.id)).toMatchObject({ plannedAt: at('15:00'), status: 'missed' })
+  expect(rows.get(original.id)).toMatchObject({ plannedAt: at('19:00'), status: 'missed' })
+  expect([...rows.values()].every(item => item.linkedSessionId === null)).toBe(true)
+  expect([...rows.values()].filter(item => item.status !== 'cancelled').map(item => item.id).sort())
+    .toEqual([original.id, independent!.id].sort())
+  expect(weekSummary([...rows.values()], localDate, at('19:01'), 0)).toMatchObject({ started: 0, passed: 2 })
 })

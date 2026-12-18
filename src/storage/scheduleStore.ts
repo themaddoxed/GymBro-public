@@ -371,7 +371,12 @@ export async function attachManual(
       (!slot.linkedSessionId && slot.retainedRevisionId))
     for (const slot of retained) {
       if (slot.status === 'cancelled' && slot.supersededAt === undefined) continue
-      restoreDay(state.slots, state.versions, slot, session.localDate, session.startedAt, changes)
+      // Moving back before the intermediate revision releases the place
+      // its linked occurrence reserved in subsequent revisions. Restore
+      // those gaps through now, but select the new link at the recorded start.
+      const returning = slot.linkedSessionId === session.id &&
+        state.versions.some(version => version.id === slot.scheduleRevisionId && session.startedAt < version.effectiveFrom)
+      restoreDay(state.slots, state.versions, slot, session.localDate, returning ? now : session.startedAt, changes)
     }
     if (changes.size) await db.scheduleSlots.bulkPut([...changes])
   }
