@@ -19,6 +19,7 @@ export type ScheduleSlot = {
   firstRevisionId?: string
   retainedRevisionId?: string
   retainedSessionId?: string | null
+  releasedAt?: number
   retainedFor?: string
   restoredFor?: string
   covered?: boolean

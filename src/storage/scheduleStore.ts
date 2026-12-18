@@ -97,6 +97,7 @@ export async function materialize(
       slot.firstRevisionId ??= slot.retainedRevisionId
       slot.retainedRevisionId = undefined
       slot.retainedSessionId = undefined
+      slot.releasedAt = undefined
       slot.retainedFor = undefined
       changed.add(slot)
     }
@@ -109,10 +110,9 @@ export async function materialize(
     }
     if (session && !session.openProfileId) continue
     const released = !session && releaseRevision(slot, versions)
-    // Only a deletion that releases the original revision permits
-    // re-entry against its replacement. Deleting a later borrower
-    // leaves the already released occurrence available as before.
-    if (released && !slot.retainedRevisionId && slot.linkedSessionId) slot.retainedSessionId = null
+    // Record when the occurrence first became free, on both deletion
+    // and a move to another date. Later borrowers do not move this boundary.
+    if (released && !slot.retainedRevisionId) slot.releasedAt = now
     // A date edit and a deletion both free the original day. If that
     // weekday disappeared, there is no new calendar time to retain.
     // An earlier correction may have closed the original interval before
@@ -276,7 +276,8 @@ export async function editSchedule(
   if (slot.plannedAt === plannedAt && (slot.movedFrom !== null || !slot.movedFromTimezone)) return
   await db.scheduleSlots.put({
     ...slot, plannedAt, timezone: current.timezone, scheduleRevisionId: current.id,
-    firstRevisionId: undefined, retainedRevisionId: undefined, retainedSessionId: undefined, retainedFor: undefined,
+    firstRevisionId: undefined, retainedRevisionId: undefined, retainedSessionId: undefined,
+    releasedAt: undefined, retainedFor: undefined,
     movedFrom: slot.movedFrom ?? slot.plannedAt,
   })
 }
@@ -358,6 +359,7 @@ function restoreDay(
   original.timezone = origin.timezone
   original.retainedRevisionId = undefined
   original.retainedSessionId = undefined
+  original.releasedAt = undefined
   original.supersededAt = first.effectiveFrom
   changes.add(original)
   for (let i = index + 1; i < versions.length; i++) {
@@ -402,6 +404,15 @@ export async function attachManual(
   // longer eligible. A second unplanned entry cannot displace it.
   const ownsDay = previous?.slotId && previous.localDate === session.localDate
   const occupied = !ownsDay && await hasOtherSession(db, session)
+  // A new entry predating a deleted workout's release can replay the
+  // schedule at its recorded start. From the release minute onwards,
+  // both entry paths see the free occurrence. Manual times omit seconds.
+  // Never infer a historical reservation from a missing owner alone.
+  // A return from another date is still the same workout. Only an
+  // actual new entry can take over a deleted workout’s reservation.
+  const reentering = (slot: ScheduleSlot) => !previous &&
+    !slot.retainedSessionId && slot.releasedAt !== undefined &&
+    session.startedAt < Math.floor(slot.releasedAt / 60_000) * 60_000
   if (!occupied && previous?.startedAt !== session.startedAt) {
     const changes = new Set<ScheduleSlot>()
     const retained = state.slots.filter(slot => slot.linkedSessionId === session.id ||
@@ -410,8 +421,7 @@ export async function attachManual(
       if (slot.status === 'cancelled' && slot.supersededAt === undefined) continue
       // A different workout sees the same free occurrence as a regular
       // start, including when its time or date is subsequently corrected.
-      if (slot.retainedRevisionId && slot.retainedSessionId !== null &&
-          slot.retainedSessionId !== session.id) continue
+      if (slot.retainedRevisionId && slot.retainedSessionId !== session.id && !reentering(slot)) continue
       // A date detour can already have detached the intermediate occurrence
       // and advanced it to a later revision. Returning before its origin
       // still frees its reservation through now, just as a direct edit does.
@@ -431,7 +441,7 @@ export async function attachManual(
   // Borrowing a released time must not persist that projection over the
   // revision that actually released it, even on a return from another date.
   const preserveRevision = (slot: ScheduleSlot) => slot.firstRevisionId ||
-    (slot.retainedRevisionId && slot.retainedSessionId !== null && slot.retainedSessionId !== session.id)
+    (slot.retainedRevisionId && slot.retainedSessionId !== session.id)
   const match = candidates[0]
   const candidate = match && preserveRevision(match) ? state.slots.find(slot => slot.id === match.id) : match
   const previousOnDay = previous?.slotId && candidates.find(slot => slot.id === previous.slotId)
@@ -449,6 +459,10 @@ export async function attachManual(
   if (occupied || day.some(slot => slot.linkedSessionId && slot.id !== previous?.slotId)) return
   if (!candidate) return
   session.slotId = candidate.id
+  // A re-entry before the schedule change still matches the original.
+  // Remember whose reservation to replay on a later correction, even
+  // across a date detour. A live start never inherits this reservation.
+  if (candidate.retainedRevisionId && reentering(candidate)) candidate.retainedSessionId = session.id
   if (candidate.covered) candidate.covered = false
   await db.scheduleSlots.put({ ...candidate, linkedSessionId: session.id, status: 'completed' })
 }

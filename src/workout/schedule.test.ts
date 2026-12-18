@@ -1,5 +1,5 @@
 import { expect, test } from 'vitest'
-import { attachManual, materialize } from '../storage/scheduleStore'
+import { attachManual, attachSlot, finishSlot, materialize } from '../storage/scheduleStore'
 import type { Profile, Session, WorkoutDatabase } from '../storage/workoutDatabase'
 import { availableSlot, horizon, localInstant, occurrences, weekSummary, type ScheduleRevision, type ScheduleSlot } from './schedule'
 
@@ -197,6 +197,36 @@ test.each([
   expect(weekSummary([...rows.values()], localDate, at('19:01'), 0)).toMatchObject({ started: 0, passed: 2 })
 })
 
+function releasedFixture() {
+  const localDate = '2026-12-07'
+  const at = (clock: string) => localInstant(localDate, clock, timezone)
+  const versions = [
+    { ...schedule, localTime: ['19:00', '19:00'] },
+    { ...schedule, id: 'later', revision: 2, effectiveFrom: at('11:00'),
+      localTime: ['21:00', '19:00'], through: horizon(at('11:00'), timezone) },
+  ]
+  const original = { ...slots[0], plannedAt: at('19:00'), status: 'completed' as const, linkedSessionId: 'early' }
+  const rows = new Map<string, ScheduleSlot>([[original.id, original]])
+  const put = (slot: ScheduleSlot) => rows.set(slot.id, structuredClone(slot))
+  const profile = { id: schedule.scheduleId, timezone } as Profile
+  const early = { id: 'early', localDate, timezoneAtStart: timezone, startedAt: at('10:00'),
+    slotId: original.id, status: 'completed' } as Session
+  const sessions = new Map([[early.id, early]])
+  const db = {
+    scheduleRevisions: { where: () => ({ equals: () => ({ sortBy: () => versions }) }) },
+    scheduleSlots: {
+      where: () => ({ equals: () => ({ toArray: () => structuredClone([...rows.values()]) }) }),
+      get: (id: string) => structuredClone(rows.get(id)), put, bulkPut: (items: ScheduleSlot[]) => items.forEach(put),
+    },
+    sessions: {
+      bulkGet: (ids: string[]) => ids.map(id => sessions.get(id)),
+      where: () => ({ equals: () => ({ filter: (matches: (item: Session) => boolean) =>
+        ({ first: () => [...sessions.values()].find(matches) }) }) }),
+    },
+  } as unknown as WorkoutDatabase
+  return { db, profile, early, sessions, rows, localDate, at, original, versions }
+}
+
 test.each([
   ...['11:10', '18:59', '19:00', '19:05', '21:05'].map(time => [time, 'edit']),
   ['11:15', 'remove directly'], ['11:15', 'remove via detour'],
@@ -207,32 +237,7 @@ test.each([
   ['19:05', 'delete borrower'], ['19:05', 'delete owner'], ['19:05', 'delete both'],
 ])('a new manual workout at %s uses the same released occurrence as a regular start: %s',
   async (time, action) => {
-    const localDate = '2026-12-07'
-    const at = (clock: string) => localInstant(localDate, clock, timezone)
-    const versions = [
-      { ...schedule, localTime: ['19:00', '19:00'] },
-      { ...schedule, id: 'later', revision: 2, effectiveFrom: at('11:00'),
-        localTime: ['21:00', '19:00'], through: horizon(at('11:00'), timezone) },
-    ]
-    const original = { ...slots[0], plannedAt: at('19:00'), status: 'completed' as const, linkedSessionId: 'early' }
-    const rows = new Map<string, ScheduleSlot>([[original.id, original]])
-    const put = (slot: ScheduleSlot) => rows.set(slot.id, structuredClone(slot))
-    const profile = { id: schedule.scheduleId, timezone } as Profile
-    const early = { id: 'early', localDate, timezoneAtStart: timezone, startedAt: at('10:00'),
-      slotId: original.id, status: 'completed' } as Session
-    const sessions = new Map([[early.id, early]])
-    const db = {
-      scheduleRevisions: { where: () => ({ equals: () => ({ sortBy: () => versions }) }) },
-      scheduleSlots: {
-        where: () => ({ equals: () => ({ toArray: () => structuredClone([...rows.values()]) }) }),
-        get: (id: string) => structuredClone(rows.get(id)), put, bulkPut: (items: ScheduleSlot[]) => items.forEach(put),
-      },
-      sessions: {
-        bulkGet: (ids: string[]) => ids.map(id => sessions.get(id)),
-        where: () => ({ equals: () => ({ filter: (matches: (item: Session) => boolean) =>
-          ({ first: () => [...sessions.values()].find(matches) }) }) }),
-      },
-    } as unknown as WorkoutDatabase
+    const { db, profile, early, sessions, rows, localDate, at, original, versions } = releasedFixture()
     async function save(id: string, startedAt: number, away = false, savedAt = at(time)) {
       const previous = sessions.get(id)
       const session = { ...early, id, localDate: away ? '2026-12-04' : localDate,
@@ -311,3 +316,146 @@ test.each([
     expect(weekSummary([...rows.values()], localDate, at('21:06'), 0)).toMatchObject({ started: 1, passed: 1 })
   },
 )
+
+test.each(['direct', 'detour'].flatMap(route =>
+  ['10:59', '11:00', '11:01', '11:08', '11:09', '11:10', '18:59', '19:00', '19:05', '21:05'].flatMap(time =>
+    (time < '11:10' ? ['manual'] : ['normal', 'manual']).map(mode => [route, time, mode]))),
+)('after %s deletion, a %s %s result uses the occurrence available at its start', async (route, time, mode) => {
+  const { db, profile, early, sessions, rows, localDate, at, original } = releasedFixture()
+  if (route === 'detour') {
+    const away = { ...early, startedAt: early.startedAt - 3 * 86_400_000, localDate: '2026-12-04', slotId: null }
+    await attachManual(db, profile, away, at('11:08'), null, early)
+    sessions.set(early.id, away)
+    await materialize(db, profile, at('11:08'), null, original.id)
+  }
+  sessions.delete(early.id)
+  await materialize(db, profile, at('11:10'), null, route === 'direct' ? original.id : null)
+  const now = Math.max(at('11:10'), at(time))
+  await materialize(db, profile, now, null)
+  const second: Session = { ...early, id: 'second', startedAt: at(time), slotId: null }
+  if (mode === 'manual') await attachManual(db, profile, second, now, null)
+  else {
+    await attachSlot(db, profile, second, null)
+    await finishSlot(db, second, true, null)
+  }
+  sessions.set(second.id, second)
+  const checkAt = Math.max(now, at('19:01'))
+  const replacement = time >= '11:00' && time < (route === 'direct' ? '11:10' : '11:08')
+  const expected = replacement ? [...rows.values()].find(item => item.plannedAt === at('21:00'))?.id : original.id
+  expect(expected).toBeDefined()
+  expect(second.slotId).toBe(expected)
+  for (const deleted of [false, true]) {
+    if (deleted) sessions.delete(second.id)
+    await materialize(db, profile, checkAt, null, deleted ? expected : null)
+    await materialize(db, profile, checkAt, null)
+    const active = [...rows.values()].filter(item => item.status !== 'cancelled')
+    expect(active).toMatchObject([{
+      id: expected, plannedAt: at(replacement ? '21:00' : '19:00'), linkedSessionId: deleted ? null : second.id,
+      status: deleted ? replacement ? 'planned' : 'missed' : 'completed',
+    }])
+    expect(weekSummary([...rows.values()], localDate, checkAt, 0))
+      .toMatchObject({ passed: replacement ? 0 : 1, started: replacement || deleted ? 0 : 1 })
+  }
+})
+
+test.each([null, undefined])('a legacy release with owner %s has no implicit reservation', async owner => {
+  const { db, profile, early, sessions, rows, at, original } = releasedFixture()
+  sessions.clear()
+  rows.set(original.id, { ...original, status: 'missed', linkedSessionId: null, retainedSessionId: owner,
+    scheduleRevisionId: 'later', retainedRevisionId: schedule.id })
+  const second = { ...early, id: 'second', startedAt: at('19:05'), slotId: null }
+  await attachManual(db, profile, second, at('19:06'), null)
+  expect(second.slotId).toBe(original.id)
+  expect(rows.get(original.id)).toMatchObject({ linkedSessionId: second.id, scheduleRevisionId: 'later' })
+})
+
+test('re-entry before a change does not overwrite the release revision on a historical match', async () => {
+  const { db, profile, early, sessions, rows, at, original } = releasedFixture()
+  sessions.clear()
+  await materialize(db, profile, at('11:10'), null, original.id)
+  const second = { ...early, id: 'second', startedAt: at('10:59'), slotId: null }
+  await attachManual(db, profile, second, at('11:11'), null)
+  sessions.set(second.id, second)
+  await materialize(db, profile, at('11:11'), null)
+  expect(rows.get(original.id)).toMatchObject({ linkedSessionId: second.id, scheduleRevisionId: 'later' })
+})
+
+test.each(['direct', 'detour'].flatMap(route =>
+  ['correct', 'return', 'repeat', 'reverse'].map(edit => [route, edit])),
+)('historical re-entry after %s deletion follows a time correction: %s', async (route, edit) => {
+  const { db, profile, early, sessions, rows, localDate, at, original } = releasedFixture()
+  async function save(id: string, time: string, now: string, away = false) {
+    const previous = sessions.get(id)
+    const result = { ...early, id, localDate: away ? '2026-12-04' : localDate,
+      startedAt: at(time) - (away ? 3 * 86_400_000 : 0), slotId: null }
+    await attachManual(db, profile, result, at(now), null, previous)
+    sessions.set(id, result)
+    await materialize(db, profile, at(now), null, previous?.localDate !== result.localDate ? previous?.slotId : null)
+    if (away) expect(result.slotId).toBeNull()
+  }
+  if (route === 'detour') await save(early.id, '10:00', '11:08', true)
+  sessions.clear()
+  await materialize(db, profile, at('11:10'), null, route === 'direct' ? original.id : null)
+  const reverse = edit === 'reverse'
+  await save('second', reverse ? '11:00' : '10:59', '11:11')
+  if (edit === 'return' || edit === 'repeat') await save('second', '10:59', '11:12', true)
+  if (edit === 'repeat') {
+    await save('second', '10:59', '11:12')
+    await save('second', '10:59', '11:12', true)
+  }
+  await save('second', reverse ? '10:59' : '11:00', '11:12')
+  const id = sessions.get('second')!.slotId
+  if (reverse) expect(id).toBe(original.id)
+  else expect(id).not.toBe(original.id)
+  for (const deleted of [false, true]) {
+    const now = at(deleted ? '19:02' : '19:01')
+    if (deleted) sessions.clear()
+    await materialize(db, profile, now, null, deleted ? id : null)
+    await materialize(db, profile, now, null)
+    expect([...rows.values()].filter(item => item.status !== 'cancelled')).toMatchObject([{
+      id, plannedAt: at(reverse ? '19:00' : '21:00'), linkedSessionId: deleted ? null : 'second',
+    }])
+    expect(weekSummary([...rows.values()], localDate, now, 0))
+      .toMatchObject({ passed: reverse ? 1 : 0, started: reverse && !deleted ? 1 : 0 })
+  }
+})
+
+test.each([false, true].flatMap(moved =>
+  [false, true].flatMap(reverse => [0, 1, 2].map(trips => ({ moved, reverse, trips })))),
+)('a time edit retains the same occurrence across date changes: %o', async ({ moved, reverse, trips }) => {
+  const { db, profile, early, sessions, rows, localDate, at, original } = releasedFixture()
+  async function save(id: string, time: string, now: string, away = false) {
+    const previous = sessions.get(id)
+    const result = { ...early, id, localDate: away ? '2026-12-04' : localDate,
+      startedAt: at(time) - (away ? 3 * 86_400_000 : 0), slotId: null }
+    await attachManual(db, profile, result, at(now), null, previous)
+    sessions.set(id, result)
+    await materialize(db, profile, at(now), null, previous?.localDate !== result.localDate ? previous?.slotId : null)
+    if (away) expect(result.slotId).toBeNull()
+  }
+  if (moved) await save(early.id, '10:00', '11:08', true)
+  sessions.clear()
+  await materialize(db, profile, at('11:10'), null, moved ? null : original.id)
+  const initial = reverse ? '11:00' : '19:01'
+  await save('second', initial, '19:01')
+  const id = sessions.get('second')!.slotId
+  if (!reverse) expect(id).toBe(original.id)
+  else expect(id).not.toBe(original.id)
+  for (let i = 0; i < trips; i++) {
+    await save('second', initial, '19:03', true)
+    if (i + 1 < trips) await save('second', initial, '19:04')
+  }
+  await save('second', reverse ? '19:01' : '11:00', '19:05')
+  expect(sessions.get('second')!.slotId).toBe(id)
+  for (const deleted of [false, true]) {
+    const now = at(deleted ? '19:07' : '19:06')
+    if (deleted) sessions.clear()
+    await materialize(db, profile, now, null, deleted ? id : null)
+    await materialize(db, profile, now, null)
+    expect([...rows.values()].filter(item => item.status !== 'cancelled')).toMatchObject([{
+      id, plannedAt: at(reverse ? '21:00' : '19:00'), linkedSessionId: deleted ? null : 'second',
+    }])
+    expect(weekSummary([...rows.values()], localDate, now, 0))
+      .toMatchObject({ passed: reverse ? 0 : 1, started: reverse || deleted ? 0 : 1 })
+  }
+})
