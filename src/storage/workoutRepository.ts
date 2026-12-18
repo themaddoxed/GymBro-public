@@ -134,9 +134,9 @@ export class WorkoutRepository {
   }
 
   async refreshSchedule(profileId: string, now: number) {
-    await this.db.transaction('rw', this.calendarTables, async () => {
+    return this.db.transaction('rw', this.calendarTables, async () => {
       const profile = await this.db.profiles.get(profileId)
-      if (profile) await materialize(this.db, profile, now, await this.readDeadline(profileId))
+      if (profile) return materialize(this.db, profile, now, await this.readDeadline(profileId))
     })
   }
 

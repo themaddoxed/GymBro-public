@@ -1,3 +1,4 @@
+import { downloadCalendar } from './calendarExport'
 import { weeklyMetrics } from './campaign'
 import { useEffect, useState } from 'react'
 import type { Profile, SetLog, WorkoutRepository } from '../storage/workoutRepository'
@@ -156,6 +157,39 @@ export function WeeklyProgress({ repository, profile, workouts }: {
   </section>
 }
 
+function CalendarExport({ repository, profileId }: { repository: WorkoutRepository; profileId: string }) {
+  const [message, setMessage] = useState('')
+  const [busy, setBusy] = useState(false)
+  async function save() {
+    setBusy(true)
+    setMessage('')
+    try {
+      const now = Date.now()
+      const schedule = await repository.refreshSchedule(profileId, now)
+      if (!schedule) throw new Error()
+      const downloaded = downloadCalendar(schedule.slots, schedule.current.timezone, now)
+      setMessage(downloaded ? 'Добавь события в календарь и проверь его уведомления' :
+        'В ближайшие 8 недель нет занятий для экспорта.')
+    } catch {
+      setMessage('Не удалось подготовить календарь. Попробуйте ещё раз.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <details>
+    <summary style={{ minHeight: 44 }}>Экспорт в календарь</summary>
+    <div className="workout-form">
+      <p>В файле занятия на 8 недель по 25 минут с запросом напоминания за 10 минут.
+        Скачивание само по себе не включает уведомления.</p>
+      <p>Импортируйте файл в отдельный календарь GymBro. Для Google Календаря используйте компьютер.
+        После импорта изменения расписания не синхронизируются. Перед повторным импортом
+        очистите этот календарь, чтобы избежать дублей.</p>
+      <button type="button" className="secondary" disabled={busy} onClick={save}>Скачать .ics</button>
+      {message && <p role="status">{message}</p>}
+    </div>
+  </details>
+}
+
 export function TrainingCalendar({ repository, profile, now, showRestHint }: {
   repository: WorkoutRepository
   profile: Profile
@@ -202,6 +236,7 @@ export function TrainingCalendar({ repository, profile, now, showRestHint }: {
         <summary style={{ minHeight: 44 }}>Расписание по неделям</summary>
         <div className="workout-form"><Week calendar={calendar} now={now} onSelect={select} /></div>
       </details>}
+      {calendar && <CalendarExport repository={repository} profileId={profile.id} />}
       <button type="button" className="secondary" onClick={() => select('schedule')}>
         {calendar ? 'Изменить расписание' : 'Настроить расписание'}
       </button>
