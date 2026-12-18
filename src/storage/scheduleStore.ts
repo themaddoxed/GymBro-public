@@ -74,11 +74,32 @@ export async function materialize(
   }
   const slots = await db.scheduleSlots.where('scheduleId').equals(profile.id).toArray()
   const changed = new Set<ScheduleSlot>()
-  const linked = slots.flatMap(slot => slot.linkedSessionId ? [slot.linkedSessionId] : [])
-  const existing = new Map((await db.sessions.bulkGet(linked)).map(session => [session?.id, session]))
+  const linked = new Set<string>()
   for (const slot of slots) {
+    if (slot.linkedSessionId) linked.add(slot.linkedSessionId)
+    if (slot.retainedSessionId) linked.add(slot.retainedSessionId)
+  }
+  const existing = new Map((await db.sessions.bulkGet([...linked])).map(session => [session?.id, session]))
+  for (const slot of slots) {
+    // A displaced workout can be deleted on another day. Forget only
+    // that reservation, even when someone else is using the occurrence.
+    if (slot.retainedSessionId && !existing.has(slot.retainedSessionId)) {
+      slot.retainedSessionId = undefined
+      changed.add(slot)
+    }
     if (slot.status === 'cancelled') continue
     const session = slot.linkedSessionId && existing.get(slot.linkedSessionId)
+    // A later edit can reserve the released time again, this time for
+    // its new occupant. Replay from the revision it actually occupied,
+    // keeping the earliest revision for entries predating both edits.
+    if (session && slot.retainedRevisionId && slot.retainedSessionId !== session.id &&
+        slot.scheduleRevisionId !== slot.retainedRevisionId && releaseRevision(slot, versions)) {
+      slot.firstRevisionId ??= slot.retainedRevisionId
+      slot.retainedRevisionId = undefined
+      slot.retainedSessionId = undefined
+      slot.retainedFor = undefined
+      changed.add(slot)
+    }
     // A correction can reattach a retained result after a later revision's
     // slots were generated. Advance its reservation even inside that horizon.
     const retains = session && slot.retainedFor && releaseRevision(slot, versions)
@@ -88,6 +109,10 @@ export async function materialize(
     }
     if (session && !session.openProfileId) continue
     const released = !session && releaseRevision(slot, versions)
+    // Only a deletion that releases the original revision permits
+    // re-entry against its replacement. Deleting a later borrower
+    // leaves the already released occurrence available as before.
+    if (released && !slot.retainedRevisionId && slot.linkedSessionId) slot.retainedSessionId = null
     // A date edit and a deletion both free the original day. If that
     // weekday disappeared, there is no new calendar time to retain.
     // An earlier correction may have closed the original interval before
@@ -251,7 +276,7 @@ export async function editSchedule(
   if (slot.plannedAt === plannedAt && (slot.movedFrom !== null || !slot.movedFromTimezone)) return
   await db.scheduleSlots.put({
     ...slot, plannedAt, timezone: current.timezone, scheduleRevisionId: current.id,
-    retainedRevisionId: undefined, retainedFor: undefined,
+    firstRevisionId: undefined, retainedRevisionId: undefined, retainedSessionId: undefined, retainedFor: undefined,
     movedFrom: slot.movedFrom ?? slot.plannedAt,
   })
 }
@@ -281,13 +306,19 @@ export async function attachSlot(db: WorkoutDatabase, profile: Profile, session:
   if (candidate) await db.scheduleSlots.put({ ...candidate, linkedSessionId: session.id })
 }
 
-export async function finishSlot(db: WorkoutDatabase, session: Session, attempted: boolean, eligibleAfter: number | null) {
+export async function finishSlot(
+  db: WorkoutDatabase, session: Session, attempted: boolean, eligibleAfter: number | null,
+  movedFrom?: ScheduleRevision[],
+) {
   if (!session.slotId) return
   const slot = await db.scheduleSlots.get(session.slotId)
   if (!slot || slot.linkedSessionId !== session.id) throw new RangeError('Связь с расписанием изменилась')
   if (attempted) {
     slot.status = session.status === 'completed' ? 'completed' : 'partial'
   } else {
+    // Only the displaced workout can replay its old reservation. Borrowing
+    // the released time and moving away again must not transfer ownership.
+    if (movedFrom && !slot.retainedRevisionId && releaseRevision(slot, movedFrom)) slot.retainedSessionId = session.id
     slot.status = expired(slot, session.endedAt!, eligibleAfter)
     slot.linkedSessionId = null
     session.slotId = null
@@ -303,7 +334,11 @@ function restoreDay(
   date: string, asOf: number, changes: Set<ScheduleSlot>, justReleased = false,
 ) {
   const originId = original.retainedRevisionId ?? original.scheduleRevisionId
-  const index = versions.findIndex(version => version.id === originId)
+  // A retrospective correction can display an earlier revision without
+  // moving the boundary at which this occurrence was actually replaced.
+  const boundary = original.firstRevisionId && original.supersededAt !== undefined
+    ? versions.findIndex(version => version.effectiveFrom === original.supersededAt) : -1
+  const index = boundary > 0 ? boundary - 1 : versions.findIndex(version => version.id === originId)
   const origin = versions[index]
   const first = versions[index + 1]
   if (!first || first.effectiveFrom >= original.plannedAt || first.effectiveFrom > asOf) return
@@ -322,6 +357,7 @@ function restoreDay(
   original.scheduleRevisionId = origin.id
   original.timezone = origin.timezone
   original.retainedRevisionId = undefined
+  original.retainedSessionId = undefined
   original.supersededAt = first.effectiveFrom
   changes.add(original)
   for (let i = index + 1; i < versions.length; i++) {
@@ -372,6 +408,10 @@ export async function attachManual(
       (!slot.linkedSessionId && slot.retainedRevisionId))
     for (const slot of retained) {
       if (slot.status === 'cancelled' && slot.supersededAt === undefined) continue
+      // A different workout sees the same free occurrence as a regular
+      // start, including when its time or date is subsequently corrected.
+      if (slot.retainedRevisionId && slot.retainedSessionId !== null &&
+          slot.retainedSessionId !== session.id) continue
       // A date detour can already have detached the intermediate occurrence
       // and advanced it to a later revision. Returning before its origin
       // still frees its reservation through now, just as a direct edit does.
@@ -387,17 +427,24 @@ export async function attachManual(
   const { day, candidates } = slotsForSessionStart(
     state.slots, state.versions, session.startedAt, session.timezoneAtStart, session.localDate, recovered, true,
   )
-  const candidate = candidates[0]
+  // A retrospective match projects the occurrence into the recorded calendar.
+  // Borrowing a released time must not persist that projection over the
+  // revision that actually released it, even on a return from another date.
+  const preserveRevision = (slot: ScheduleSlot) => slot.firstRevisionId ||
+    (slot.retainedRevisionId && slot.retainedSessionId !== null && slot.retainedSessionId !== session.id)
+  const match = candidates[0]
+  const candidate = match && preserveRevision(match) ? state.slots.find(slot => slot.id === match.id) : match
   const previousOnDay = previous?.slotId && candidates.find(slot => slot.id === previous.slotId)
   // Correcting the time across recovery can change the earliest eligible
   // occurrence even though the day and the schedule revision did not change.
   if (previousOnDay && (previous?.startedAt === session.startedAt || previousOnDay.id === candidate?.id)) {
     session.slotId = previousOnDay.id
-    if (previousOnDay.retainedRevisionId) await db.scheduleSlots.put(previousOnDay)
+    if (previousOnDay.retainedRevisionId && !preserveRevision(previousOnDay)) await db.scheduleSlots.put(previousOnDay)
     return
   }
   if (previous?.slotId) {
-    await finishSlot(db, { ...previous, endedAt: now }, false, null)
+    const movedFrom = previous.localDate !== session.localDate ? state.versions : undefined
+    await finishSlot(db, { ...previous, endedAt: now }, false, null, movedFrom)
   }
   if (occupied || day.some(slot => slot.linkedSessionId && slot.id !== previous?.slotId)) return
   if (!candidate) return

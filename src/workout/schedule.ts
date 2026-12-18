@@ -16,7 +16,9 @@ export type ScheduleSlot = {
   id: string
   scheduleId: string
   scheduleRevisionId: string
+  firstRevisionId?: string
   retainedRevisionId?: string
+  retainedSessionId?: string | null
   retainedFor?: string
   restoredFor?: string
   covered?: boolean
@@ -115,8 +117,9 @@ export function slotsForSessionStart(
   const daySlots = slots.filter(slot =>
     slot.supersededAt === undefined || startedAt < slot.supersededAt,
   ).map(slot => {
-    if (!retrospective || !slot.retainedRevisionId) return slot
-    const origin = effective.find(version => version.id === slot.retainedRevisionId)
+    const first = slot.firstRevisionId ?? slot.retainedRevisionId
+    if (!retrospective || !first) return slot
+    const origin = effective.find(version => version.id === first)
     if (!origin) return slot
     const prior = releaseRevision({ ...slot, scheduleRevisionId: origin.id }, effective) ?? origin
     return { ...slot, scheduleRevisionId: prior.id, timezone: prior.timezone }
