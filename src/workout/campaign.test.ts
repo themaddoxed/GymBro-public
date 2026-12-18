@@ -1,7 +1,8 @@
 import { expect, test } from 'vitest'
 import type { Session } from '../storage/workoutRepository'
 import { manualWorkout } from './history'
-import { campaign } from './campaign'
+import { campaign, weeklyMetrics } from './campaign'
+import { weekSummary, type ScheduleSlot } from './schedule'
 import { createInitialProfile, pullUpId } from './stageA'
 
 const { profile, calibration } = createInitialProfile({
@@ -75,4 +76,29 @@ test('five distinct completions and the level boundary follow corrected history'
   expect(campaign([...days, ...days])).toMatchObject({ totalXp: 500, level: 2, achievements: { fiveWorkouts: true } })
   days[4].session.status = 'partial'
   expect(campaign([...days, ...days])).toMatchObject({ totalXp: 420, level: 1, achievements: { fiveWorkouts: false } })
+})
+
+test('only unique elapsed, non-cancelled slots with completed standard sessions count as full', () => {
+  const full = workout('standard', [1, 1, 1, 1, 1])
+  const quick = workout('quick', [2])
+  const partial = workout('standard', [1], 'partial')
+  const manual = workout('manual', [4])
+  const earlier = workout('quick', [6], 'completed', start - 7 * 86400000)
+  function linked({ session }: typeof full, id: string, status: ScheduleSlot['status'], plannedAt = start): ScheduleSlot {
+    session.slotId = id
+    return {
+      id, status, plannedAt, originalLocalDate: session.localDate, timezone: session.timezoneAtStart,
+      scheduleId: 'schedule', scheduleRevisionId: 'revision', linkedSessionId: session.id, movedFrom: null,
+    }
+  }
+  const elapsed = linked(full, 'full', 'completed')
+  const future = workout('standard', [3])
+  const cancelled = { ...elapsed, id: 'cancelled', linkedSessionId: null, status: 'cancelled' } as const
+  const slots = [elapsed, elapsed, cancelled, linked(quick, 'quick', 'completed'),
+    linked(partial, 'partial', 'partial'), linked(future, 'future', 'completed', start + 30000)]
+  const history = [full, full, quick, quick, partial, manual, earlier, future]
+  const summary = weekSummary(slots, full.session.localDate, start, 0)
+  expect(summary).toMatchObject({ passed: 3, started: 3 })
+  expect(weeklyMetrics(summary, history)).toEqual({ full: 1, quick: 1, unscheduled: 1, volume: 15 })
+  expect(weeklyMetrics(weekSummary(slots, full.session.localDate, start + 30000, 0), history).full).toBe(2)
 })

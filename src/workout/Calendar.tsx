@@ -1,3 +1,4 @@
+import { weeklyMetrics } from './campaign'
 import { useEffect, useState } from 'react'
 import type { Profile, SetLog, WorkoutRepository } from '../storage/workoutRepository'
 import type { ScheduleEdit } from '../storage/scheduleStore'
@@ -93,19 +94,28 @@ function useCalendar(repository: WorkoutRepository, profileId: string, now: numb
   return { calendar, failed }
 }
 
-function Week({ calendar, now, onSelect }: {
-  calendar: Calendar
+function Week({ calendar, now, onSelect, workouts }: {
+  calendar: Pick<Calendar, 'slots' | 'eligibleAfter' | 'openSets'> & { current: { timezone: string } }
+  workouts?: Parameters<typeof weeklyMetrics>[1]
   now: number
   onSelect?: (slot: Occurrence) => void
 }) {
   const [offset, setOffset] = useState(0)
   const today = workoutLocalDate(now, calendar.current.timezone)
-  const { from, week, hasLaterMove, passed, started } = weekSummary(
+  const summary = weekSummary(
     calendar.slots, today, now, offset, calendar.eligibleAfter, calendar.openSets,
   )
+  const { from, week, hasLaterMove, passed, started } = summary
+  const metrics = workouts && weeklyMetrics(summary, workouts)
   return <>
     <h3 style={{ margin: 0 }}>Неделя с {from}</h3>
     <p>{passed ? `Начато по расписанию — ${started} из ${passed}` : 'Пока нет прошедших тренировок'}</p>
+    {metrics && <>
+      {passed > 0 && <p>Полное выполнение — {metrics.full} из {passed}</p>}
+      <p>Завершено коротких — {metrics.quick}</p>
+      <p>Вне расписания — {metrics.unscheduled}</p>
+      <p>Подтягивания за неделю — {metrics.volume}</p>
+    </>}
     {week.map(slot => <div key={slot.id} className="workout-form">
       <p>{format(slot.plannedAt, slot.timezone)} · {slot.timezone} · {labels[slot.status]}
         {slot.movedFrom !== null && ` · перенесено с ${format(slot.movedFrom, slot.movedFromTimezone ?? slot.timezone)}`}
@@ -121,7 +131,11 @@ function Week({ calendar, now, onSelect }: {
   </>
 }
 
-export function WeeklyProgress({ repository, profileId }: { repository: WorkoutRepository; profileId: string }) {
+export function WeeklyProgress({ repository, profile, workouts }: {
+  repository: WorkoutRepository
+  profile: Profile
+  workouts: Parameters<typeof weeklyMetrics>[1]
+}) {
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     const refresh = () => setNow(Date.now())
@@ -132,9 +146,14 @@ export function WeeklyProgress({ repository, profileId }: { repository: WorkoutR
       document.removeEventListener('visibilitychange', refresh)
     }
   }, [])
-  const { calendar, failed } = useCalendar(repository, profileId, now)
+  const { calendar, failed } = useCalendar(repository, profile.id, now)
   if (failed) return <p role="alert">Не удалось загрузить расписание.</p>
-  return calendar && <section className="workout-card"><Week calendar={calendar} now={now} /></section>
+  if (!calendar && readInitialSchedule(profile).length) return null
+  return <section className="workout-card">
+    <h2>Регулярность</h2>
+    <Week calendar={calendar ?? { current: profile, slots: [], eligibleAfter: null, openSets: [] }}
+      now={now} workouts={workouts} />
+  </section>
 }
 
 export function TrainingCalendar({ repository, profile, now, showRestHint }: {

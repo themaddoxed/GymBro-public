@@ -1,4 +1,5 @@
 import type { Session, SetLog } from '../storage/workoutRepository'
+import type { weekSummary } from './schedule'
 import { bestObservedSet } from './controlTest'
 import { readinessExerciseId } from './readiness'
 import { pullUpId } from './stageA'
@@ -58,4 +59,18 @@ export function campaign(history: readonly Workout[]) {
       tenReps: (best ?? 0) >= 10,
     },
   }
+}
+
+// Slot ratios follow scheduled time. Actual work belongs to the session's local day.
+export function weeklyMetrics({ from, until, passedSlots }: ReturnType<typeof weekSummary>, history: readonly Workout[]) {
+  const saved = new Map(history.filter(({ session }) => session.phase === 'summary' &&
+    (session.status === 'completed' || session.status === 'partial')).map(item => [item.session.id, item]))
+  const full = passedSlots.filter(slot => {
+    const session = slot.linkedSessionId && saved.get(slot.linkedSessionId)?.session
+    return session && session.mode === 'standard' && session.status === 'completed' && session.slotId === slot.id
+  }).length
+  const week = [...saved.values()].filter(({ session }) => session.localDate >= from && session.localDate < until)
+  const quick = week.filter(({ session }) => session.mode === 'quick' && session.status === 'completed').length
+  const unscheduled = week.filter(({ session }) => !session.slotId).length
+  return { full, quick, unscheduled, volume: campaign(week).total }
 }
