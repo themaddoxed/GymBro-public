@@ -1,3 +1,4 @@
+import { OfflineStatus } from './OfflineStatus'
 import { NavLink, Navigate, Route, Routes } from 'react-router'
 import { ExerciseCatalog } from './ExerciseCatalog'
 import { SavedWorkout } from './workout/SavedWorkout'
@@ -13,7 +14,7 @@ const sections = [
 export function App() {
   return (
     <div className="shell">
-      <header className="brand">GymBro</header>
+      <header className="brand" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem' }}>GymBro<OfflineStatus /></header>
       <main>
         <Routes>
           {sections.map(({ path, title, content }) => (

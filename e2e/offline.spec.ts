@@ -1,0 +1,81 @@
+import { expect, test } from '@playwright/test'
+
+const ready = 'Готово к работе без сети'
+
+test('does not claim offline readiness when icon preparation fails', async ({ page }) => {
+  await page.route('**/icon.svg', route => route.abort())
+  await page.goto('/')
+  await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+  await expect(page.getByText(ready)).toHaveCount(0)
+  await page.unroute('**/icon.svg')
+  await page.reload()
+  await expect(page.getByText(ready)).toBeVisible()
+})
+
+test('cold start, installation, offline exercises, workout and persistent history', async ({ page, context, baseURL }) => {
+  await context.setOffline(true)
+  await expect(page.goto('/')).rejects.toThrow(/ERR_INTERNET_DISCONNECTED/)
+  await context.setOffline(false)
+  await page.goto('/')
+  await expect(page.getByText(ready)).toBeVisible()
+  await expect(page.locator('head link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest')
+  const manifest = await page.evaluate(async () => (await fetch('/manifest.webmanifest')).json())
+  expect(manifest).toMatchObject({
+    name: 'GymBro', start_url: '/', scope: '/', display: 'standalone',
+    icons: [{ src: '/icon.svg', sizes: 'any', type: 'image/svg+xml' }],
+  })
+  const cdp = await context.newCDPSession(page)
+  await cdp.send('Page.enable')
+  expect((await cdp.send('Page.getInstallabilityErrors')).installabilityErrors).toEqual([])
+  expect(await page.evaluate(async () => {
+    const registration = await navigator.serviceWorker.ready
+    return [registration.scope, registration.active?.state, new URL(registration.active!.scriptURL).pathname]
+  })).toEqual([baseURL + '/', 'activated', '/sw.js'])
+  await page.close()
+  await context.setOffline(true)
+
+  const workout = await context.newPage()
+  const start = Date.UTC(2026, 11, 2, 12)
+  await workout.clock.setFixedTime(start)
+  expect((await workout.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+  expect(await workout.evaluate(() => navigator.onLine)).toBe(false)
+  await expect(workout.getByText(ready)).toBeVisible()
+  const cards = workout.locator('main details').filter({ has: workout.locator('svg') })
+  await expect(cards).toHaveCount(8)
+  for (const card of await cards.all()) {
+    await card.locator('summary').click()
+    await expect(card.getByRole('img')).toBeVisible()
+    await expect(card.locator('p').first()).toBeVisible()
+  }
+  await workout.getByRole('link', { name: 'Сегодня' }).click()
+  const click = (name: string) => workout.getByRole('button', { name, exact: true }).click()
+  for (const name of ['Настроить профиль', 'Сохранить профиль', 'Начать', 'Готов', 'Разминка выполнена']) {
+    await click(name)
+  }
+  await workout.getByText('Техника выполнения', { exact: true }).click()
+  await expect(workout.getByText(/Возьмитесь за перекладину прямым хватом/)).toBeVisible()
+  for (let set = 1; set <= 5; set++) {
+    await workout.getByRole('spinbutton').fill('1')
+    await click('Подтвердить подход')
+    if (set < 5) {
+      await expect(workout.getByRole('timer')).toHaveText('2:00')
+      await workout.clock.setFixedTime(start + set * 120_000)
+      await click('Можно начинать')
+    }
+  }
+  await click('Сохранить итог')
+  await expect(workout).toHaveURL(/\/workouts\/[^/]+$/)
+  await expect(workout.getByRole('status')).toHaveText('Результат сохранён на этом устройстве.')
+  await expect(workout.getByText('Всего повторений: 5')).toBeVisible()
+  const result = workout.url()
+  await workout.close()
+
+  const history = await context.newPage()
+  await history.clock.setFixedTime(start + 600_000)
+  expect((await history.goto('/progress'))?.fromServiceWorker()).toBe(true)
+  await history.getByRole('list', { name: 'История тренировок' }).getByRole('link').click()
+  await expect(history).toHaveURL(result)
+  expect((await history.reload())?.fromServiceWorker()).toBe(true)
+  await expect(history.getByRole('list', { name: 'Результаты подходов' }).locator('strong'))
+    .toHaveText(['1', '1', '1', '1', '1'])
+})
