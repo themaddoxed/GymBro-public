@@ -31,7 +31,7 @@ function verifyAsset(path: string, digest: string) {
   })
 }
 
-async function prepare() {
+async function prepare(signal: AbortSignal, invalidate: () => void) {
   // The catalog and its inline illustrations ship in the production entry.
   const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src^="/assets/"]')
   if (!entry || !('serviceWorker' in navigator) || !('caches' in window)) return false
@@ -124,16 +124,33 @@ async function prepare() {
       const response = await fetch('/?offline-probe=' + challenge, {
         cache: 'no-store', signal: AbortSignal.timeout(1000),
       })
-      return response.headers.get('X-GymBro-Probe') === challenge
-        && await validate(response, 0) === pinned[0]
-        && registration.active === worker && workers.controller === worker
+      if (response.headers.get('X-GymBro-Probe') !== challenge
+        || await validate(response, 0) !== pinned[0]) return false
+
+      // A working controller says nothing about the worker that will take
+      // over once the last tab closes. Never force it past a healthy client.
+      return () => {
+        const stillCurrent = () => {
+          return !registration.installing && !registration.waiting
+            && registration.active === worker && workers.controller === worker
+            && worker.state === 'activated'
+        }
+        function recheck() {
+          if (!stillCurrent()) invalidate()
+        }
+        registration.addEventListener('updatefound', recheck, { signal })
+        workers.addEventListener('controllerchange', recheck, { signal })
+        worker.addEventListener('statechange', recheck, { signal })
+        window.addEventListener('pageshow', recheck, { signal })
+        return stillCurrent()
+      }
     }
 
     async function waitForActivation(previous?: ServiceWorker) {
       let requested: ServiceWorker | undefined
       for (let i = 0; i < 60; i++) {
         const worker = registration.active
-        if (worker && worker !== previous && worker.state === 'activated') return probe().catch(() => false)
+        if (worker && worker !== previous && worker.state === 'activated') return probe().catch(() => false as const)
         const replacement = registration.waiting
         if (previous && replacement?.scriptURL === script && replacement !== requested
           && registration.active === previous) {
@@ -145,7 +162,8 @@ async function prepare() {
       return false
     }
 
-    if (await waitForActivation()) return true
+    const monitor = await waitForActivation()
+    if (monitor) return monitor
     // A valid but truncated script can activate without handling requests.
     // Retry on a subsequent online visit, never displacing a different build.
     const broken = registration.active
@@ -160,7 +178,7 @@ async function prepare() {
       confirmWorker(),
       new Promise<false>(resolve => { timer = window.setTimeout(() => resolve(false), 4000) }),
     ])
-    return confirmed && await complete()
+    return confirmed && await complete() && confirmed()
   } finally {
     clearTimeout(timer)
   }
@@ -169,11 +187,14 @@ async function prepare() {
 export function OfflineStatus() {
   const [message, setMessage] = useState('')
   useEffect(() => {
-    let mounted = true
-    prepare().catch(() => false).then(ready => {
-      if (mounted) setMessage(ready ? 'Готово к работе без сети' : 'Офлайн-режим пока недоступен')
+    const lifecycle = new AbortController()
+    const unavailable = () => setMessage('Офлайн-режим пока недоступен')
+    prepare(lifecycle.signal, unavailable).catch(() => false).then(ready => {
+      if (lifecycle.signal.aborted) return
+      if (ready) setMessage('Готово к работе без сети')
+      else unavailable()
     })
-    return () => { mounted = false }
+    return () => lifecycle.abort()
   }, [])
 
   return (

@@ -3,52 +3,101 @@ import { chromium, expect, test } from '@playwright/test'
 
 const ready = 'Готово к работе без сети'
 
-for (const mode of ['prefix', 'comment']) {
-  test('recovers from a ' + mode + ' worker without a fetch handler', async ({ page, context, baseURL }) => {
-    // Serve the worker itself over HTTP, including browser-managed update requests.
-    const full = await (await fetch(baseURL + '/sw.js')).text()
-    const cut = full.indexOf("self.addEventListener('fetch'")
-    expect(cut).toBeGreaterThan(0)
-    let damaged = true
-    let served = 0
-    const server = createServer((request, response) => {
-      if (request.url?.startsWith('/sw.js?')) {
-        response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' })
-        served++
-        response.end(!damaged ? full : mode === 'prefix' ? full.slice(0, cut) : '/* incomplete */')
-        return
+for (const mode of ['prefix', 'comment', 'installing']) {
+  const cases = mode === 'installing' ? ['update'] : ['initial', 'update']
+  for (const phase of cases) {
+    const title = phase === 'initial'
+      ? 'recovers from a ' + mode + ' worker without a fetch handler'
+      : 'withdraws readiness for a broken ' + mode + ' update and recovers online'
+    test(title, async ({ page, context, baseURL }) => {
+      // Serve the worker itself over HTTP, including browser-managed update requests.
+      const full = await (await fetch(baseURL + '/sw.js')).text()
+      const cut = full.indexOf("self.addEventListener('fetch'")
+      expect(cut).toBeGreaterThan(0)
+      const broken = mode === 'prefix' ? full.slice(0, cut) : mode === 'comment' ? '/* incomplete */'
+        : "self.addEventListener('install', event => event.waitUntil(fetch('/install-gate')))"
+      let release!: () => void
+      const gate = new Promise<void>(resolve => { release = resolve })
+      let damaged = phase === 'initial'
+      let served = 0
+      const server = createServer((request, response) => {
+        if (request.url === '/install-gate') {
+          void gate.then(() => response.end('ok'))
+          return
+        }
+        if (request.url?.startsWith('/sw.js?')) {
+          response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' })
+          served++
+          response.end(damaged ? broken : full)
+          return
+        }
+        get(baseURL + request.url!, upstream => {
+          response.writeHead(upstream.statusCode!, upstream.headers)
+          upstream.pipe(response)
+        }).on('error', () => response.destroy())
+      })
+      await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+      try {
+        const address = server.address()
+        if (!address || typeof address === 'string') throw Error('Missing test port')
+        const origin = 'http://127.0.0.1:' + address.port
+        const unavailable = 'Офлайн-режим пока недоступен'
+        let retry = page
+        if (phase === 'initial') {
+          await page.goto(origin)
+          await expect(page.getByText(unavailable)).toBeVisible()
+          await expect(page.getByText(ready)).toHaveCount(0)
+          expect(served).toBeGreaterThan(0)
+          expect(await page.evaluate(async () =>
+            (await navigator.serviceWorker.getRegistration('/'))?.active?.state
+          )).toBe('activated')
+          damaged = false
+          await page.reload()
+        } else {
+          await page.goto(origin + '/exercises')
+          await expectShell(page)
+          const previous = await page.evaluateHandle(() => navigator.serviceWorker.controller)
+          const before = served
+          damaged = true
+          await page.evaluate(async () => { await (await navigator.serviceWorker.ready).update() })
+          expect(served).toBeGreaterThan(before)
+          const state = () => page.evaluate(async () => {
+            const registration = await navigator.serviceWorker.ready
+            return registration.installing?.state ?? registration.waiting?.state
+          })
+          await expect.poll(state).toBe(mode === 'installing' ? 'installing' : 'installed')
+          await expect(page.getByText(unavailable)).toBeVisible()
+          const other = await context.newPage()
+          await other.goto(origin + '/exercises')
+          await expect(other.getByText(unavailable)).toBeVisible()
+          await expect(other.getByText(ready)).toHaveCount(0)
+          release()
+          await expect.poll(state).toBe('installed')
+          expect(await page.evaluate(old => navigator.serviceWorker.controller === old, previous)).toBe(true)
+          await expect(page.locator('main details svg')).toHaveCount(8)
+          await other.close()
+          await expect(page.getByText(unavailable)).toBeVisible()
+          await page.close()
+          await context.setOffline(true)
+          retry = await context.newPage()
+          await expect(retry.goto(origin + '/exercises')).rejects.toThrow(/ERR_INTERNET_DISCONNECTED/)
+          damaged = false
+          await context.setOffline(false)
+          await retry.goto(origin + '/exercises')
+        }
+        await expect(retry.getByText(ready)).toBeVisible()
+        await retry.close()
+        await context.setOffline(true)
+        const reopened = await context.newPage()
+        expect((await reopened.goto(origin + '/exercises'))?.fromServiceWorker()).toBe(true)
+        await expectShell(reopened)
+      } finally {
+        release()
+        server.close()
+        server.closeAllConnections()
       }
-      get(baseURL + request.url!, upstream => {
-        response.writeHead(upstream.statusCode!, upstream.headers)
-        upstream.pipe(response)
-      }).on('error', () => response.destroy())
     })
-    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
-    try {
-      const address = server.address()
-      if (!address || typeof address === 'string') throw Error('Missing test port')
-      const origin = 'http://127.0.0.1:' + address.port
-      await page.goto(origin)
-      await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
-      await expect(page.getByText(ready)).toHaveCount(0)
-      expect(served).toBeGreaterThan(0)
-      expect(await page.evaluate(async () =>
-        (await navigator.serviceWorker.getRegistration('/'))?.active?.state
-      )).toBe('activated')
-
-      damaged = false
-      await page.reload()
-      await expect(page.getByText(ready)).toBeVisible()
-      await page.close()
-      await context.setOffline(true)
-      const reopened = await context.newPage()
-      expect((await reopened.goto(origin + '/exercises'))?.fromServiceWorker()).toBe(true)
-      await expectShell(reopened)
-    } finally {
-      server.close()
-      server.closeAllConnections()
-    }
-  })
+  }
 }
 
 test('does not claim offline readiness when icon preparation fails', async ({ page }) => {
