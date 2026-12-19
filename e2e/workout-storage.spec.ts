@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import type { SessionStart } from '../src/storage/workoutRepository'
+import { buildInitialSnapshot } from '../src/workout/stageA'
 
 const modulePath = '/__playwright__/workout-storage.js'
 let browserModule: string
@@ -406,3 +407,77 @@ test('five strict singles, replayed completion and edits derive one campaign bal
   await expect(page.getByRole('listitem').filter({ hasText: 'Первая сохранённая тренировка' }))
     .toContainText('Пока закрыто')
 })
+
+for (const replacement of ['reset', 'same IDs', 'other profile']) {
+  test('rejects delayed workout and profile writes after ' + replacement, async ({ page, context }) => {
+    await openHarness(page)
+    const other = await context.newPage()
+    await openHarness(other)
+    const calibration = {
+      id: crypto.randomUUID(), source: 'initial' as const, maxReps: 4, movementStandardId: 'pull-up-standard',
+      recordedAt: sample.time, sourceSessionId: null,
+    }
+    const sessionId = crypto.randomUUID()
+    const planSnapshot = buildInitialSnapshot(calibration, {
+      kind: 'plan', sets: [2, 2, 2, 2, 2], restSeconds: 120,
+    }, sessionId, 'quick')
+    const profileId = await page.evaluate(async ({ modulePath, time, sessionId, planSnapshot }) => {
+      const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+      const db = new api.WorkoutRepository('replacement')
+      const { calibration, sets: [set] } = planSnapshot
+      const profile = {
+        id: crypto.randomUUID(), name: 'Профиль', timezone: 'UTC', equipment: ['pull-up-bar'], capabilities: [],
+        goalReps: 10, initialBaseline: calibration.maxReps, currentCalibrationId: calibration.id, preferences: {},
+      }
+      await db.saveProfile(profile, calibration)
+      await db.startSession({
+        id: sessionId, mode: 'quick', profileId: profile.id, slotId: null, readinessCheckId: null,
+        startedAt: time, localDate: new Date(time).toISOString().slice(0, 10), timezoneAtStart: 'UTC',
+        planSnapshot,
+      })
+      const token = db.getWriteToken(profile.id)
+      const current = await db.enterSet(sessionId, 0, time, token)
+      Object.assign(window, {
+        delayed: async () => {
+          const before = await db.readBackupData()
+          const errors = []
+          for (const command of [
+            () => db.recordSet({ sessionId, expectedRevision: current.revision, setId: set.id, actual: 2, formConfirmed: true }, time, token),
+            () => db.saveProfile(profile, calibration),
+            () => db.beginPainDraft(profile.id, time),
+          ]) {
+            try { await command() } catch (error) { errors.push((error as Error).message) }
+          }
+          return { errors, before, after: await db.readBackupData() }
+        },
+      })
+      window.dispatchEvent(new PageTransitionEvent('pagehide'))
+      return profile.id
+    }, { modulePath, time: sample.time, sessionId, planSnapshot })
+    const { buildBackup } = await import('../src/storage/backup')
+    const records = await other.evaluate(async modulePath => {
+      const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+      return new api.WorkoutRepository('replacement').readBackupData()
+    }, modulePath)
+    if (replacement === 'other profile') {
+      records.profiles[0].id = crypto.randomUUID()
+      records.sessions = []
+    }
+    const backup = replacement === 'reset' ? null : buildBackup(records)
+    await other.evaluate(async ({ modulePath, backup, profileId }) => {
+      const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+      const repository = new api.WorkoutRepository('replacement')
+      await repository.open()
+      await repository.replaceData(backup, profileId)
+    }, { modulePath, backup, profileId })
+    const result = await page.evaluate(() => (window as Window & typeof globalThis & {
+      delayed: () => Promise<{ errors: string[]; before: unknown; after: unknown }>
+    }).delayed())
+    expect(result.errors).toEqual(Array(3).fill('Данные заменены. Обновите страницу'))
+    expect(result.after).toEqual(result.before)
+    expect(result.after).toMatchObject({
+      profiles: backup?.profiles ?? [], sessions: replacement === 'same IDs' ?
+        [expect.objectContaining({ id: records.sessions[0].id, status: 'paused' })] : [],
+    })
+  })
+}
