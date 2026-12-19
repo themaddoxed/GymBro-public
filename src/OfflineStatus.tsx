@@ -16,14 +16,17 @@ async function prepare() {
   async function complete() {
     const [shell, ...files] = await Promise.all(resources.map(path => cache.match(path)))
     const html = await shell?.text()
-    return paths.every(path => html?.includes('"' + path + '"')) && files.every((file, i) => {
-      const type = file?.headers.get('Content-Type') ?? ''
+    if (!paths.every(path => html?.includes('"' + path + '"'))) return false
+    const valid = await Promise.all(files.map(async (file, i) => {
+      if (!file || !(await file.blob()).size) return false
+      const type = file.headers.get('Content-Type') ?? ''
       const path = resources[i + 1]
       if (path.endsWith('.js')) return type.includes('javascript')
       if (path.endsWith('.css')) return type.startsWith('text/css')
       if (path.endsWith('.svg')) return type.startsWith('image/svg+xml')
       return type.includes('json')
-    })
+    }))
+    return valid.every(Boolean)
   }
   if (!(await complete())) {
     await cache.addAll(resources.map(path => new Request(path, { cache: 'reload' })))

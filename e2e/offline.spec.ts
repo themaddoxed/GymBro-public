@@ -12,6 +12,26 @@ test('does not claim offline readiness when icon preparation fails', async ({ pa
   await expect(page.getByText(ready)).toBeVisible()
 })
 
+test('retries an empty cached module before reporting offline readiness', async ({ page, context }) => {
+  const moduleURL = '**/assets/index-*.js'
+  await page.route(moduleURL, route => route.request().resourceType() === 'fetch'
+    ? route.fulfill({ status: 200, contentType: 'text/javascript', body: '' })
+    : route.continue())
+  await page.goto('/')
+  await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+  await expect(page.getByText(ready)).toHaveCount(0)
+
+  await page.unroute(moduleURL)
+  await page.reload()
+  await expect(page.getByText(ready)).toBeVisible()
+  await page.close()
+  await context.setOffline(true)
+  const reopened = await context.newPage()
+  expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+  await expect(reopened.getByText(ready)).toBeVisible()
+  await expect(reopened.locator('main details svg')).toHaveCount(8)
+})
+
 test('is installable in a regular browser profile', async ({ baseURL, channel }, testInfo) => {
   const context = await chromium.launchPersistentContext(testInfo.outputPath('profile'), { baseURL, channel })
   try {
