@@ -4,7 +4,7 @@ import { summarizeReadiness } from '../workout/readiness'
 import { recommendToday } from '../workout/recommendation'
 import { testCalibration, testSnapshot } from '../workout/controlTest'
 import { manualWorkout } from '../workout/history'
-import { createInitialProfile, pullUpId } from '../workout/stageA'
+import { buildInitialSnapshot, createInitialProfile, pullUpId, type WorkoutTemplate } from '../workout/stageA'
 import { buildBackup, exportWarning, prepareExport } from './backup'
 import { BackupError, maxBackupBytes, readBackup, restoredBackup, validateBackup, type Backup } from './validateBackup'
 import { WorkoutDatabase, WorkoutRepository } from './workoutRepository'
@@ -80,15 +80,44 @@ test('allows deleted test provenance only for historical calibrations and snapsh
   expect(() => validateBackup(buildBackup(backup))).toThrow(BackupError)
 })
 
-test('validates an active timer and rejects two open sessions even with distinct set IDs', () => {
+function openWorkout(template: WorkoutTemplate = 'main') {
   const data = sample()
   const session = data.sessions[0]
+  session.mode = template === 'quick' ? 'quick' : 'standard'
+  session.planSnapshot = buildInitialSnapshot(data.calibrations[0], {
+    kind: 'plan', sets: data.plans[0].mainSets, restSeconds: 120,
+  }, session.id, template)
   session.status = 'active'
-  session.phase = 'rest'
+  session.phase = 'set'
   session.endedAt = null
+  session.currentSetId = session.planSnapshot.sets[0].id
+  data.setLogs = []
+  return data
+}
+
+function logAt(data: Backup, index: number, status: 'done' | 'skipped' | 'pending' = 'done') {
+  const session = data.sessions[0]
+  const { restAfter, ...set } = session.planSnapshot.sets[index]
+  const attempted = status === 'done'
+  data.setLogs.push({
+    ...set, sessionId: session.id, actualReps: attempted ? 0 : null, actualSeconds: null,
+    status, attempted, performedAt: attempted ? 100 : null, savedAt: 100, formConfirmed: false,
+  })
+}
+
+function restingWorkout(now: number) {
+  const data = openWorkout('quick')
+  const session = data.sessions[0]
+  session.phase = 'rest'
   session.currentSetId = session.planSnapshot.sets[1].id
-  data.setLogs = data.setLogs.slice(0, 1)
-  data.timers = [{ sessionId: session.id, restStartedAt: 100, restEndsAt: 120100, extensionSeconds: 0 }]
+  logAt(data, 0)
+  data.timers = [{ sessionId: session.id, restStartedAt: now, restEndsAt: now + 120_000, extensionSeconds: 0 }]
+  return data
+}
+
+test('validates an active timer and rejects two open sessions even with distinct set IDs', () => {
+  const data = restingWorkout(100)
+  const session = data.sessions[0]
   expect(validateBackup(data)).toEqual(data)
   const second = structuredClone(session)
   second.id = crypto.randomUUID()
@@ -300,12 +329,9 @@ test.each([-1, 0, 1])('counts UTF-8 bytes after restoring an active test at the 
 })
 
 test('a pause and frozen timer that bring the serialized file exactly to the limit round trip', async () => {
-  const data = sample()
-  const session = data.sessions[0]
-  Object.assign(session, { status: 'active', phase: 'rest', endedAt: null, currentSetId: session.planSnapshot.sets[1].id })
-  data.setLogs = data.setLogs.slice(0, 1)
-  const now = Date.parse(data.exportedAt)
-  data.timers = [{ sessionId: session.id, restStartedAt: now, restEndsAt: now + 120_000, extensionSeconds: 0 }]
+  const now = Date.now()
+  const data = restingWorkout(now)
+  data.exportedAt = new Date(now).toISOString()
   data.profiles[0].preferences.note = 'Тест'
   const size = new Blob([JSON.stringify(restoredBackup(data, now))]).size
   data.profiles[0].preferences.note += 'x'.repeat(maxBackupBytes - size)
@@ -318,4 +344,154 @@ test('a pause and frozen timer that bring the serialized file exactly to the lim
   expect(again.sessions).toEqual(paused.sessions)
   expect(again.timers).toEqual(paused.timers)
   expect(again.profiles[0].preferences.note).toBe(data.profiles[0].preferences.note)
+})
+
+test.each(['done', 'skipped', 'pending'] as const)('rejects future %s before starting replacement', async status => {
+  const repository = new WorkoutRepository()
+  const transaction = vi.spyOn(WorkoutDatabase.prototype, 'transaction')
+  try {
+    for (const template of ['main', 'quick', 'withExtras'] as const) {
+      const active = openWorkout(template)
+      for (const data of [active, restoredBackup(active, 100)]) {
+        logAt(data, template === 'withExtras' ? 6 : 1, status)
+        await expect(repository.replaceData(data, data.profiles[0].id)).rejects.toThrow(BackupError)
+        expect(transaction).not.toHaveBeenCalled()
+      }
+    }
+  } finally {
+    transaction.mockRestore()
+    repository.close()
+  }
+})
+
+test('warmup, current set, rest and feedback require the corresponding prefix in plan order', () => {
+  const data = openWorkout('quick')
+  const session = data.sessions[0]
+  session.phase = 'warmup'
+  expect(validateBackup(data)).toEqual(data)
+  session.currentSetId = session.planSnapshot.sets[1].id
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  session.phase = 'set'
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  logAt(data, 0, 'pending')
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  data.setLogs = []
+  logAt(data, 0)
+  expect(validateBackup(data)).toEqual(data)
+  session.phase = 'warmup'
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  session.phase = 'set'
+  logAt(data, 1, 'pending')
+  expect(validateBackup(data)).toEqual(data)
+  session.phase = 'feedback'
+  session.currentSetId = null
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  data.setLogs = []
+  logAt(data, 1)
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  logAt(data, 0)
+  expect(validateBackup(data)).toEqual(data)
+})
+
+test('a rest needs a completed set with restAfter, including when paused or expired', () => {
+  const active = restingWorkout(100)
+  const paused = restoredBackup(active, Date.parse(active.exportedAt))
+  expect(paused.timers[0].frozenRemainingMs).toBe(0)
+  for (const data of [active, paused]) {
+    const sets = data.sessions[0].planSnapshot.sets
+    sets[0].restAfter = false
+    expect(() => validateBackup(data)).toThrow(BackupError)
+    sets[0].restAfter = true
+    data.setLogs = []
+    logAt(data, 0, 'skipped')
+    expect(() => validateBackup(data)).toThrow(BackupError)
+    data.setLogs = []
+    data.sessions[0].currentSetId = sets[0].id
+    expect(() => validateBackup(data)).toThrow(BackupError)
+  }
+})
+
+test('pain can bypass sets during rest and an optional skip advances beyond the gap after resolution', async () => {
+  const data = openWorkout('withExtras')
+  const session = data.sessions[0]
+  const { sets } = session.planSnapshot
+  logAt(data, 0)
+  session.phase = 'rest'
+  session.currentSetId = sets[5].id
+  data.timers = [{ sessionId: session.id, restStartedAt: 100, restEndsAt: 120100, extensionSeconds: 0 }]
+  const pain = {
+    id: crypto.randomUUID(), sessionId: session.id, checkedAt: 101, readiness: 'pain' as const,
+    painExerciseIds: [pullUpId], resolvedPainEventIds: [],
+  }
+  data.feedback.push({
+    sessionId: session.id, pain: true, painExerciseIds: [pullUpId], mainBlockEffort: 'unknown',
+    earlyFinishReason: 'pain', userNote: '',
+  })
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  data.readinessChecks.push(pain)
+  const paused = restoredBackup(data, 102)
+  const exported = prepareExport(paused)
+  expect(await readBackup(exported.file)).toEqual(exported.backup)
+  data.readinessChecks.push({
+    id: crypto.randomUUID(), checkedAt: 100, readiness: 'ready', painExerciseIds: [], resolvedPainEventIds: [pain.id],
+  })
+  data.timers = []
+  session.phase = 'set'
+  session.currentSetId = sets[6].id
+  logAt(data, 5, 'skipped')
+  expect(validateBackup(data)).toEqual(data)
+  logAt(data, 3)
+  expect(() => validateBackup(data)).toThrow(BackupError)
+})
+
+test.each([-1, 0])('explicit pain resolution survives export and restore at offset %i ms', async offset => {
+  const data = sample()
+  const pain = {
+    id: crypto.randomUUID(), checkedAt: 100, readiness: 'pain' as const,
+    painExerciseIds: [pullUpId], resolvedPainEventIds: [],
+  }
+  const resolution: Backup['readinessChecks'][number] = {
+    id: crypto.randomUUID(), checkedAt: 100 + offset, readiness: 'ready' as const,
+    painExerciseIds: [], resolvedPainEventIds: [pain.id],
+  }
+  const other = { ...pain, id: crypto.randomUUID() }
+  data.readinessChecks = [resolution, other, pain]
+  const before = structuredClone(data.readinessChecks)
+  const restored = restoredBackup(await readBackup(prepareExport(data).file), 200)
+  expect(restored.readinessChecks).toEqual(before)
+  expect(summarizeReadiness(restored.readinessChecks).restrictions).toEqual([other])
+  for (const id of ['missing', resolution.id]) {
+    resolution.resolvedPainEventIds = [id]
+    expect(() => validateBackup(data)).toThrow(BackupError)
+  }
+  resolution.resolvedPainEventIds = [pain.id]
+  pain.painExerciseIds = []
+  expect(() => validateBackup(data)).toThrow(BackupError)
+})
+
+test('a pause during warmup preserves the draft and only bypasses exercises confirmed in that workout', () => {
+  const data = restoredBackup(openWorkout('withExtras'), 100)
+  const session = data.sessions[0]
+  session.phase = 'warmup'
+  const event: Backup['readinessChecks'][number] = {
+    id: crypto.randomUUID(), sessionId: session.id, checkedAt: 100, readiness: 'pain',
+    painExerciseIds: [], draftPainExerciseIds: [pullUpId], resolvedPainEventIds: [],
+  }
+  data.readinessChecks.push(event)
+  data.feedback.push({
+    sessionId: session.id, pain: true, painExerciseIds: [], mainBlockEffort: 'unknown',
+    earlyFinishReason: null, userNote: '',
+  })
+  expect(validateBackup(data)).toEqual(data)
+  session.currentSetId = session.planSnapshot.sets[5].id
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  data.readinessChecks = [{ ...event, draftPainExerciseIds: undefined, painExerciseIds: [pullUpId] }]
+  data.feedback[0].painExerciseIds = [pullUpId]
+  expect(validateBackup(data)).toEqual(data)
+  session.currentSetId = session.planSnapshot.sets[0].id
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  data.feedback = []
+  data.readinessChecks = [{ ...event, sessionId: undefined, draftPainExerciseIds: undefined,
+    painExerciseIds: [session.planSnapshot.sets[5].exerciseId] }]
+  expect(() => validateBackup(data)).toThrow(BackupError)
 })

@@ -1,7 +1,7 @@
 import manifest from '../../package.json' with { type: 'json' }
 import { catalogVersion, exercises, getCatalog, pilotCatalogVersion } from '../catalog'
 import { isControlResult } from '../workout/controlTest'
-import { readinessExerciseId } from '../workout/readiness'
+import { readinessExerciseId, summarizeReadiness } from '../workout/readiness'
 import { getResult } from '../workout/result'
 import {
   algorithmVersion, buildInitialSnapshot, optionalBlock, movementStandardId, pullUpId, readInitialSchedule, scheduleFormatter, workoutLocalDate,
@@ -10,7 +10,7 @@ import { currentPlan } from '../workout/recommendation'
 import { changePause } from './workoutChecks'
 import type { buildBackup } from './backup'
 import type { WorkoutRepository } from './workoutRepository'
-import type { PlannedSet, SetLog } from './workoutDatabase'
+import type { Feedback, PlannedSet, ReadinessCheck, Session, SetLog } from './workoutDatabase'
 
 export type Backup = ReturnType<typeof buildBackup>
 export const maxBackupBytes = 10 * 1024 * 1024
@@ -149,6 +149,46 @@ export function buildPlans(data: Awaited<ReturnType<WorkoutRepository['readBacku
   })
 }
 
+function checkOpenPosition(session: Session, logs: Map<string, SetLog>, report: Feedback | undefined,
+  checks: ReadinessCheck[]) {
+  const { phase, currentSetId, planSnapshot: { sets } } = session
+  const position = phase === 'feedback' ? sets.length : sets.findIndex(set => set.id === currentSetId)
+  check(position >= 0)
+  if (session.mode === 'manual') check(phase !== 'warmup')
+  const readiness = summarizeReadiness(checks)
+  if (readiness.draft) check(readiness.draft.sessionId === session.id && session.status === 'paused')
+  // A pre-existing restriction would have prevented this plan from starting.
+  const exercisesInPlan = new Set(sets.map(set => set.exerciseId))
+  for (const event of readiness.restrictions) {
+    if (event.sessionId === session.id) continue
+    check(session.mode !== 'test' && !event.painExerciseIds.some(id => exercisesInPlan.has(readinessExerciseId(id))))
+  }
+
+  // Pain can advance the cursor without a log, even during warmup or rest.
+  // Resolving the event later does not reopen those sets in this workout.
+  const marked = new Set(checks.filter(item => item.sessionId === session.id && item.readiness === 'pain')
+    .flatMap(item => item.painExerciseIds.map(readinessExerciseId)))
+  const stopped = new Set(report?.painExerciseIds.map(readinessExerciseId))
+  check(!stopped.size || report?.pain)
+  check(marked.size === stopped.size && [...marked].every(id => stopped.has(id)))
+  const bypassed = new Set<string>()
+  let canRest = false
+  for (const [index, set] of sets.entries()) {
+    const log = logs.get(set.id)
+    if (index >= position) {
+      check(!log || (index === position && phase === 'set' && log.status === 'pending'))
+      if (index === position) check(!stopped.has(set.exerciseId))
+    } else if (!log) {
+      check(stopped.has(set.exerciseId))
+      bypassed.add(set.exerciseId)
+    } else {
+      check(phase !== 'warmup' && log.status !== 'pending' && !bypassed.has(set.exerciseId))
+      canRest = log.status === 'done' && set.restAfter
+    }
+  }
+  if (phase === 'rest') check(canRest)
+}
+
 function checkLinks(data: Backup) {
   const [profile] = data.profiles
   if (!profile) {
@@ -199,7 +239,8 @@ function checkLinks(data: Backup) {
     check(item.readiness === 'ready' || !item.resolvedPainEventIds.length)
     for (const eventId of item.resolvedPainEventIds) {
       const event = checks.get(eventId)
-      check(event?.readiness === 'pain' && event.painExerciseIds.length && event.checkedAt <= item.checkedAt)
+      // The explicit link survives clock changes and equal timestamps.
+      check(event?.readiness === 'pain' && event.painExerciseIds.length)
     }
   }
   for (const item of versions.values()) {
@@ -280,7 +321,7 @@ function checkLinks(data: Backup) {
       plannedIds.add(set.id)
     }
     const sets = bySession.get(session.id) ?? []
-    if (session.mode !== 'manual') {
+    if (session.mode !== 'manual' || phase !== 'summary') {
       for (const log of sets) {
         const set = planned.get(log.id)
         check(set && set.exerciseId === log.exerciseId && set.ordinal === log.ordinal &&
@@ -292,20 +333,11 @@ function checkLinks(data: Backup) {
     if (status === 'paused') check(session.pauseIntervals.at(-1)?.endedAt === null)
     check(session.pauseIntervals.filter(item => item.endedAt === null).length === Number(status === 'paused'))
     if (phase === 'summary' || phase === 'feedback') check(currentSetId === null)
-    else check(currentSetId && planned.has(currentSetId) && (!logs.has(currentSetId) || logs.get(currentSetId)?.status === 'pending'))
     if (phase !== 'summary') {
       check(!open)
       open = true
-      if (session.mode === 'test') {
-        check(phase !== 'rest')
-        if (phase === 'feedback' && !sets.length) {
-          // Pain can stop the only planned set before an attempt is recorded.
-          const report = feedback.get(session.id)
-          check(report?.pain && report.painExerciseIds.includes(pullUpId) &&
-            data.readinessChecks.some(event => event.sessionId === session.id && event.painExerciseIds.includes(pullUpId)))
-        } else if (phase === 'feedback') check(sets.length === 1 && isControlResult(sets[0]))
-        else check(!sets.length || (phase === 'set' && sets[0].status === 'pending'))
-      }
+      checkOpenPosition(session, logs, feedback.get(session.id), data.readinessChecks)
+      if (session.mode === 'test' && phase === 'feedback' && sets.length) check(isControlResult(sets[0]))
     } else if (session.mode === 'test') {
       check(status === 'completed' ? sets.length === 1 && isControlResult(sets[0]) : status === 'abandoned' && !sets.length)
     } else if (session.mode === 'manual') check(status === 'completed' && sets.length && sets.every(set => set.attempted))
