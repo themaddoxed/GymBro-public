@@ -495,3 +495,136 @@ test('a pause during warmup preserves the draft and only bypasses exercises conf
     painExerciseIds: [session.planSnapshot.sets[5].exerciseId] }]
   expect(() => validateBackup(data)).toThrow(BackupError)
 })
+
+function scheduledWorkout() {
+  const data = openWorkout()
+  const scheduleId = data.profiles[0].id
+  const scheduleRevisionId = crypto.randomUUID()
+  data.scheduleRevisions.push({
+    id: scheduleRevisionId, scheduleId, weekdays: [1, 4], localTime: ['10:00', '12:00'],
+    timezone: 'UTC', effectiveFrom: 0, revision: 1, through: '1970-01-05',
+  })
+  data.scheduleSlots.push({
+    id: crypto.randomUUID(), scheduleId, scheduleRevisionId, timezone: 'UTC', plannedAt: 46_800_000,
+    originalLocalDate: '1970-01-01', movedFrom: 43_200_000, movedFromTimezone: 'UTC',
+    status: 'planned', linkedSessionId: null,
+  })
+  return data
+}
+
+async function rejectBeforeWrite(data: Backup) {
+  const repository = new WorkoutRepository()
+  const transaction = vi.spyOn(WorkoutDatabase.prototype, 'transaction')
+  try {
+    await expect(readBackup(new Blob([JSON.stringify(data)]))).rejects.toThrow(BackupError)
+    expect(() => prepareExport(data)).toThrow(BackupError)
+    await expect(repository.replaceData(data, data.profiles[0].id)).rejects.toThrow(BackupError)
+    expect(transaction).not.toHaveBeenCalled()
+  } finally {
+    transaction.mockRestore()
+    repository.close()
+  }
+}
+
+test('checks every stored time zone without normalizing the input', async () => {
+  const valid = scheduledWorkout()
+  expect(await readBackup(prepareExport(valid).file)).toMatchObject({ scheduleSlots: valid.scheduleSlots })
+  for (const zone of [' UTC ', 'UTC\n', '\u00a0Europe/Moscow', 'Unknown/Zone']) {
+    for (const change of [
+      (b: Backup) => { b.scheduleSlots[0].timezone = zone },
+      (b: Backup) => { b.scheduleSlots[0].movedFromTimezone = zone },
+      (b: Backup) => { b.sessions[0].timezoneAtStart = zone },
+      (b: Backup) => { b.profiles[0].timezone = b.scheduleRevisions[0].timezone = zone },
+      (b: Backup) => {
+        b.scheduleRevisions.push({ ...b.scheduleRevisions[0], id: crypto.randomUUID(), revision: 2 })
+        b.scheduleRevisions[0].timezone = zone
+      },
+    ]) {
+      const bad = structuredClone(valid)
+      change(bad)
+      await rejectBeforeWrite(bad)
+    }
+  }
+})
+
+const timedExercise = {
+  exerciseId: 'dead_hang_two_hands', movementStandardId: 'dead_hang_two_hands.v1',
+  trackingUnit: 'seconds', targetReps: null, targetSeconds: 30,
+}
+
+test('rejects a timed substitution before, at and after the cursor, including matching logs', async () => {
+  for (const position of [0, 5, 6, 9]) {
+    const data = openWorkout('withExtras')
+    const session = data.sessions[0]
+    for (let i = 0; i < position; i++) logAt(data, i)
+    session.currentSetId = session.planSnapshot.sets[position]?.id ?? null
+    if (position === 9) session.phase = 'feedback'
+    const paused = restoredBackup(await readBackup(prepareExport(data).file), 100)
+    for (const copy of [data, paused]) {
+      Object.assign(copy.sessions[0].planSnapshot.sets[5], timedExercise)
+      if (position > 5) Object.assign(copy.setLogs[5], timedExercise, { actualReps: null, actualSeconds: 6 })
+      await rejectBeforeWrite(copy)
+    }
+  }
+})
+
+test('only complete templates can resume, including future targets, rest and exercise order', async () => {
+  const changes: Array<(plan: Backup['sessions'][number]['planSnapshot']) => void> = [
+    p => { p.sets.pop() },
+    p => { p.sets[8].targetReps = null },
+    p => { p.sets[5].targetReps = 7 },
+    p => { p.sets[6].ordinal = 70 },
+    p => { p.sets[7].movementStandardId += '.old' },
+    p => { p.sets[8].restAfter = true },
+    p => { p.sets[2].restAfter = false },
+    p => { p.sets.reverse() },
+    p => { Object.assign(p.sets[5], p.sets[7], { id: p.sets[5].id, ordinal: 6 }) },
+    p => { p.catalogVersion = 'unknown' },
+    p => { p.algorithmVersion = 'unknown' },
+    p => {
+      p.mainSets[1] = p.sets[1].targetReps = 3
+      p.prescriptionKey = JSON.stringify([pullUpId, p.algorithmVersion, p.calibration.id, p.mainSets, p.restSeconds])
+    },
+  ]
+  for (const change of changes) {
+    const data = openWorkout('withExtras')
+    change(data.sessions[0].planSnapshot)
+    await rejectBeforeWrite(data)
+  }
+  const quick = openWorkout('quick')
+  quick.sessions[0].planSnapshot.sets.push(openWorkout('withExtras').sessions[0].planSnapshot.sets[5])
+  await rejectBeforeWrite(quick)
+  const control = openTest()
+  control.sessions[0].planSnapshot.restSeconds = 120
+  await rejectBeforeWrite(control)
+  const active = openWorkout('withExtras')
+  for (let i = 0; i < 6; i++) logAt(active, i)
+  active.sessions[0].currentSetId = active.sessions[0].planSnapshot.sets[6].id
+  active.setLogs[5].formConfirmed = true
+  await rejectBeforeWrite(active)
+  active.setLogs[5].formConfirmed = false
+  active.setLogs[5].targetReps = 8
+  await rejectBeforeWrite(active)
+  active.setLogs[5].targetReps = 6
+  active.setLogs.shift()
+  logAt(active, 0, 'skipped')
+  await rejectBeforeWrite(active)
+})
+
+test('manual seconds round trip even after changing exercise and set count, but cannot open in the repetitions form', async () => {
+  for (const edit of [false, true]) {
+    const data = sample()
+    const { session, sets } = manualWorkout(data.profiles[0], data.calibrations[0], {
+      exerciseId: timedExercise.exerciseId, values: [35], performedAt: 1, formConfirmed: false,
+    }, 100, edit ? data.sessions[0] : undefined)
+    data.sessions = [session]
+    data.setLogs = sets
+    const copy = restoredBackup(await readBackup(prepareExport(data).file), 101)
+    expect(copy.sessions).toEqual([session])
+    expect(copy.setLogs).toEqual(sets)
+    expect(copy.setLogs[0]).toMatchObject({ actualSeconds: 35, actualReps: null })
+    Object.assign(session, { status: 'active', phase: 'set', currentSetId: session.planSnapshot.sets[0].id, endedAt: null })
+    data.setLogs = []
+    await rejectBeforeWrite(data)
+  }
+})

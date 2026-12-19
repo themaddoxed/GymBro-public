@@ -2,6 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { fileURLToPath } from 'node:url'
 import { build } from 'vite'
 import type { SessionStart } from '../src/storage/workoutRepository'
+import { buildInitialSnapshot } from '../src/workout/stageA'
 
 const modulePath = '/__playwright__/workout-storage.js'
 let browserModule: string
@@ -412,38 +413,36 @@ for (const replacement of ['reset', 'same IDs', 'other profile']) {
     await openHarness(page)
     const other = await context.newPage()
     await openHarness(other)
-    const profileId = await page.evaluate(async ({ modulePath, time }) => {
+    const calibration = {
+      id: crypto.randomUUID(), source: 'initial' as const, maxReps: 4, movementStandardId: 'pull-up-standard',
+      recordedAt: sample.time, sourceSessionId: null,
+    }
+    const sessionId = crypto.randomUUID()
+    const planSnapshot = buildInitialSnapshot(calibration, {
+      kind: 'plan', sets: [2, 2, 2, 2, 2], restSeconds: 120,
+    }, sessionId, 'quick')
+    const profileId = await page.evaluate(async ({ modulePath, time, sessionId, planSnapshot }) => {
       const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
       const db = new api.WorkoutRepository('replacement')
-      const calibration = {
-        id: crypto.randomUUID(), source: 'initial' as const, maxReps: 1, movementStandardId: 'pull-up-standard',
-        recordedAt: time, sourceSessionId: null,
-      }
+      const { calibration, sets: [set] } = planSnapshot
       const profile = {
-        id: crypto.randomUUID(), name: 'Профиль', timezone: 'UTC', equipment: [], capabilities: [],
-        goalReps: 10, initialBaseline: 1, currentCalibrationId: calibration.id, preferences: {},
+        id: crypto.randomUUID(), name: 'Профиль', timezone: 'UTC', equipment: ['pull-up-bar'], capabilities: [],
+        goalReps: 10, initialBaseline: calibration.maxReps, currentCalibrationId: calibration.id, preferences: {},
       }
       await db.saveProfile(profile, calibration)
-      const sessionId = crypto.randomUUID()
-      const set = {
-        id: sessionId + ':1', exerciseId: 'pull-up', ordinal: 1, movementStandardId: calibration.movementStandardId,
-        trackingUnit: 'reps' as const, targetReps: null, targetSeconds: null, restAfter: false,
-      }
       await db.startSession({
-        id: sessionId, mode: 'manual', profileId: profile.id, slotId: null, readinessCheckId: null,
+        id: sessionId, mode: 'quick', profileId: profile.id, slotId: null, readinessCheckId: null,
         startedAt: time, localDate: new Date(time).toISOString().slice(0, 10), timezoneAtStart: 'UTC',
-        planSnapshot: {
-          calibration, catalogVersion: 'gymbro-warmup-1', algorithmVersion: 'stage-a-1', mainSets: [],
-          prescriptionKey: null, restSeconds: 0, sets: [set],
-        },
+        planSnapshot,
       })
       const token = db.getWriteToken(profile.id)
+      const current = await db.enterSet(sessionId, 0, time, token)
       Object.assign(window, {
         delayed: async () => {
           const before = await db.readBackupData()
           const errors = []
           for (const command of [
-            () => db.recordSet({ sessionId, expectedRevision: 0, setId: set.id, actual: 2, formConfirmed: true }, time, token),
+            () => db.recordSet({ sessionId, expectedRevision: current.revision, setId: set.id, actual: 2, formConfirmed: true }, time, token),
             () => db.saveProfile(profile, calibration),
             () => db.beginPainDraft(profile.id, time),
           ]) {
@@ -454,7 +453,7 @@ for (const replacement of ['reset', 'same IDs', 'other profile']) {
       })
       window.dispatchEvent(new PageTransitionEvent('pagehide'))
       return profile.id
-    }, { modulePath, time: sample.time })
+    }, { modulePath, time: sample.time, sessionId, planSnapshot })
     const { buildBackup } = await import('../src/storage/backup')
     const records = await other.evaluate(async modulePath => {
       const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)

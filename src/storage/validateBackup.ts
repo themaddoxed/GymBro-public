@@ -1,10 +1,10 @@
 import manifest from '../../package.json' with { type: 'json' }
 import { catalogVersion, exercises, getCatalog, pilotCatalogVersion } from '../catalog'
-import { isControlResult } from '../workout/controlTest'
+import { isControlResult, testSnapshot } from '../workout/controlTest'
 import { readinessExerciseId, summarizeReadiness } from '../workout/readiness'
 import { getResult } from '../workout/result'
 import {
-  algorithmVersion, buildInitialSnapshot, optionalBlock, movementStandardId, pullUpId, readInitialSchedule, scheduleFormatter, workoutLocalDate,
+  algorithmVersion, buildInitialSnapshot, getProfilePlan, optionalBlock, movementStandardId, pullUpId, readInitialSchedule, scheduleFormatter, workoutLocalDate,
 } from '../workout/stageA'
 import { currentPlan } from '../workout/recommendation'
 import { changePause } from './workoutChecks'
@@ -30,7 +30,8 @@ const count: Rule = value => typeof value === 'number' && Number.isSafeInteger(v
 const positive: Rule = value => count(value) && value !== 0
 const date: Rule = value => typeof value === 'string' && /^\d{4}-\d\d-\d\d$/.test(value) &&
   Number.isFinite(Date.parse(value)) && new Date(value).toISOString().startsWith(value)
-const zone: Rule = value => typeof value === 'string' && Boolean(scheduleFormatter(value))
+// scheduleFormatter trims form input. Calendar and history use the stored string verbatim.
+const zone: Rule = value => typeof value === 'string' && value === value.trim() && Boolean(scheduleFormatter(value))
 const nullable = (rule: Rule): Rule => value => value === null || rule(value)
 const optional = (rule: Rule): Rule => value => value === undefined || rule(value)
 const list = (rule: Rule): Rule => value => Array.isArray(value) && value.every(rule)
@@ -149,12 +150,31 @@ export function buildPlans(data: Awaited<ReturnType<WorkoutRepository['readBacku
   })
 }
 
+function checkOpenTemplate(session: Session, data: Backup) {
+  const { mode, id, planSnapshot: plan } = session
+  // Manual entries are saved directly as history. The live form only records repetitions.
+  check(mode !== 'manual')
+  if (mode === 'test') {
+    check(same(plan, testSnapshot(plan.calibration, id)))
+    return
+  }
+
+  // History edits can replace the calibration or invalidate a decision after start.
+  // Use the frozen calibration and keep the original prescription available in that case.
+  const initial = getProfilePlan(data.profiles[0], plan.calibration)
+  check(initial?.kind === 'plan' && initial.sets.every(value => value < plan.calibration.maxReps))
+  const template = mode === 'quick' ? 'quick' : plan.sets.length === initial.sets.length ? 'main' : 'withExtras'
+  const matches = (sets: number[]) =>
+    same(plan, buildInitialSnapshot(plan.calibration, { ...initial, sets }, id, template))
+  check(matches(initial.sets) || data.recommendations.some(change =>
+    change.calibrationId === plan.calibration.id && matches(change.currentSets)))
+}
+
 function checkOpenPosition(session: Session, logs: Map<string, SetLog>, report: Feedback | undefined,
   checks: ReadinessCheck[]) {
   const { phase, currentSetId, planSnapshot: { sets } } = session
   const position = phase === 'feedback' ? sets.length : sets.findIndex(set => set.id === currentSetId)
   check(position >= 0)
-  if (session.mode === 'manual') check(phase !== 'warmup')
   const readiness = summarizeReadiness(checks)
   if (readiness.draft) check(readiness.draft.sessionId === session.id && session.status === 'paused')
   // A pre-existing restriction would have prevented this plan from starting.
@@ -183,6 +203,7 @@ function checkOpenPosition(session: Session, logs: Map<string, SetLog>, report: 
       bypassed.add(set.exerciseId)
     } else {
       check(phase !== 'warmup' && log.status !== 'pending' && !bypassed.has(set.exerciseId))
+      check(set.exerciseId === pullUpId ? log.status !== 'skipped' : !log.formConfirmed)
       canRest = log.status === 'done' && set.restAfter
     }
   }
@@ -325,6 +346,7 @@ function checkLinks(data: Backup) {
       for (const log of sets) {
         const set = planned.get(log.id)
         check(set && set.exerciseId === log.exerciseId && set.ordinal === log.ordinal &&
+          set.movementStandardId === log.movementStandardId && set.trackingUnit === log.trackingUnit &&
           set.targetReps === log.targetReps && set.targetSeconds === log.targetSeconds)
       }
     }
@@ -336,6 +358,7 @@ function checkLinks(data: Backup) {
     if (phase !== 'summary') {
       check(!open)
       open = true
+      checkOpenTemplate(session, data)
       checkOpenPosition(session, logs, feedback.get(session.id), data.readinessChecks)
       if (session.mode === 'test' && phase === 'feedback' && sets.length) check(isControlResult(sets[0]))
     } else if (session.mode === 'test') {

@@ -717,3 +717,78 @@ test('restores a pain pause during rest and continues past skipped optional work
   await expect(page.getByText('Подход 8 из 9')).toBeVisible()
   expect((await download(page)).setLogs.map(log => log.ordinal)).toEqual([1, 6, 7])
 })
+
+async function expectRejectedCopy(page: Page, copy: Backup) {
+  const before = await snapshot(page)
+  await upload(page, copy)
+  await expect(page.getByRole('alert').filter({ hasText: /структура/ })).toBeVisible()
+  await expect(button(page, restore)).toHaveCount(0)
+  expect(await snapshot(page)).toEqual(before)
+}
+
+test.describe('validation before replacement', () => {
+  test.use({ timezoneId: 'Europe/Moscow' })
+
+  test('rejects whitespace in the next slot time zone without changing any store', async ({ page }) => {
+    await setup(page)
+    const valid = await download(page)
+    const invalid = structuredClone(valid)
+    const today = invalid.scheduleSlots.find(slot =>
+      slot.originalLocalDate === '2026-12-07' && slot.status === 'planned')
+    expect(today).toBeDefined()
+    today!.timezone = ' UTC '
+    await expectRejectedCopy(page, invalid)
+    await upload(page, valid)
+    await commit(page, restore)
+    await expect(button(page, 'Изменить расписание')).toBeVisible()
+    expect((await download(page)).scheduleSlots).toEqual(valid.scheduleSlots)
+  })
+
+  test('rejects a timed sixth set and resumes the original repetitions with the right units', async ({ page }) => {
+    await setup(page)
+    await click(page, 'Начать с дополнениями', 'Готов', 'Разминка выполнена')
+    for (let i = 0; i < 5; i++) {
+      await page.getByRole('spinbutton').fill('0')
+      await click(page, 'Подтвердить подход')
+      if (i < 4) await click(page, 'Пропустить отдых', 'Можно начинать')
+    }
+    await expect(page.getByText('Подход 6 из 9')).toBeVisible()
+    const valid = await download(page)
+    const invalid = structuredClone(valid)
+    Object.assign(invalid.sessions[0].planSnapshot.sets[5], {
+      exerciseId: 'dead_hang_two_hands', movementStandardId: 'dead_hang_two_hands.v1',
+      trackingUnit: 'seconds', targetReps: null, targetSeconds: 30,
+    })
+    await expectRejectedCopy(page, invalid)
+    await upload(page, valid)
+    await commit(page, restore)
+    await click(page, 'Продолжить здесь', 'Продолжить тренировку')
+    await expect(page.getByText('Повторений по плану: 6', { exact: true })).toBeVisible()
+    await page.getByLabel('Выполнено повторений').fill('6')
+    await click(page, 'Подтвердить подход')
+    await expect(page.getByText('Подход 7 из 9')).toBeVisible()
+    const continued = await download(page)
+    expect(continued.setLogs.find(log => log.id === valid.sessions[0].currentSetId)).toMatchObject({
+      exerciseId: 'pushup_floor', ordinal: 6, trackingUnit: 'reps', actualReps: 6, actualSeconds: null,
+    })
+  })
+
+  test('preserves a manual timed exercise through confirmed replacement', async ({ page }) => {
+    await setup(page)
+    await page.goto('/progress')
+    await click(page, 'Добавить выполненное вручную')
+    await page.getByLabel('Упражнение', { exact: true }).selectOption('dead_hang_two_hands')
+    await page.getByRole('spinbutton').fill('35')
+    await click(page, 'Проверить запись', 'Подтвердить сохранение')
+    await expect(page.getByText('35 с', { exact: true })).toBeVisible()
+    const url = page.url()
+    await page.goto('/')
+    const valid = await download(page)
+    expect(valid.setLogs).toMatchObject([{ trackingUnit: 'seconds', actualSeconds: 35, actualReps: null }])
+    await upload(page, valid)
+    await commit(page, restore)
+    expect((await download(page)).setLogs).toEqual(valid.setLogs)
+    await page.goto(url)
+    await expect(page.getByText('35 с', { exact: true })).toBeVisible()
+  })
+})
