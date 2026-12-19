@@ -1,4 +1,4 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Session } from '../src/storage/workoutRepository'
 import type { ScheduleRevision, ScheduleSlot } from '../src/workout/schedule'
 
@@ -8,6 +8,14 @@ const instant = (time: string) => Date.parse(monday + 'T' + time + ':00+03:00')
 
 const weekText = (page: Page) => page.getByText(/Начато по расписанию|Пока нет прошедших тренировок/)
 const ordered = (slots: ScheduleSlot[]) => slots.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt)
+
+// IndexedDB updates often finish between Playwright's default assertion retries.
+async function expectVisible(locator: Locator) {
+  await expect.poll(() => locator.isVisible(), {
+    intervals: [5, 10],
+    message: `Expected visible: ${locator}`,
+  }).toBe(true)
+}
 
 async function history(page: Page, day = monday) {
   return page.evaluate(async date => {
@@ -40,7 +48,8 @@ async function openTab(page: Page, path: '/' | '/progress') {
 function calendar(page: Page) {
   async function activate(name: string) {
     const button = page.getByRole('button', { name, exact: true })
-    await Promise.all([expect(button).toBeVisible(), expect(button).toBeEnabled()])
+    await expectVisible(button)
+    await expect(button).toBeEnabled()
     await button.press('Enter')
   }
   const at = (time: string) => page.clock.setFixedTime(new Date(instant(time)))
@@ -63,7 +72,7 @@ function calendar(page: Page) {
     }
     await activate('Проверить запись')
     await activate('Подтвердить сохранение')
-    await expect(page.getByRole('button', { name: 'Исправить запись' })).toBeVisible()
+    await expectVisible(page.getByRole('button', { name: 'Исправить запись' }))
     return page.url()
   }
 
@@ -82,7 +91,7 @@ function calendar(page: Page) {
     ])
     await activate('Сохранить профиль')
     const edit = page.getByRole('button', { name: 'Изменить расписание' })
-    await expect(edit).toBeVisible()
+    await expectVisible(edit)
     const { slots: [original] } = await history(page)
     expect(original.plannedAt).toBe(instant('19:00'))
     return original
@@ -97,7 +106,7 @@ function calendar(page: Page) {
     await page.getByLabel('Время занятия 1').fill(planned)
     await page.getByLabel('День занятия 1').selectOption(weekday)
     await activate('Сохранить расписание')
-    await expect(edit).toBeVisible()
+    await expectVisible(edit)
   }
 
   async function remove(url: string) {
@@ -150,7 +159,7 @@ for (const before of [true, false]) {
       { id: original.id, status: 'completed', linkedSessionId: sessionId },
     ])
     await remove(url)
-    await expect(page.getByText('Начато по расписанию — 0 из 2')).toBeVisible()
+    await expectVisible(page.getByText('Начато по расписанию — 0 из 2'))
     await page.reload()
     const after = await history(page)
     expect(after.sessions).toEqual([])
@@ -168,7 +177,7 @@ function prepared<T>(ready: string, setup: (page: Page) => Promise<T>) {
       await page.context().setStorageState(saved.state)
       await page.clock.setFixedTime(new Date(saved.time))
       await page.goto(saved.url)
-      await expect(page.getByRole('button', { name: ready })).toBeVisible()
+      await expectVisible(page.getByRole('button', { name: ready }))
       return structuredClone(saved.value)
     }
     const value = await setup(page)
@@ -254,7 +263,7 @@ for (const early of [true, false]) {
       await record('10:59', url)
       await verifyResult(page, original, '10:59', 1)
       await remove(url)
-      await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+      await expectVisible(page.getByText('История тренировок пока пуста.'))
       await page.reload()
       await expect(page.getByText('Начато по расписанию — 0 из 1')).toBeVisible()
       const { slots, sessions } = await history(page)
@@ -285,9 +294,9 @@ for (const early of [true, false]) {
     await record('20:05', url)
     await verifyResult(page, middle, '20:05', 2)
     await remove(url)
-    await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+    await expectVisible(page.getByText('История тренировок пока пуста.'))
     await page.reload()
-    await expect(page.getByText('Начато по расписанию — 0 из 2')).toBeVisible()
+    await expectVisible(page.getByText('Начато по расписанию — 0 из 2'))
     const { sessions, slots } = await history(page)
     expect(sessions).toEqual([])
     expect(slots.filter(slot => slot.status !== 'cancelled')).toHaveLength(2)
@@ -364,7 +373,7 @@ for (const scenario of ['before revision', 'after revision', 'second before edit
     await openTab(page, '/progress')
     await page.reload()
     const summary = weekText(page)
-    await expect(summary).toBeVisible()
+    await expectVisible(summary)
     const { sessions, slots } = await history(page)
     expect.soft(await summary.textContent()).toBe(two ? 'Начато по расписанию — 1 из 1' : 'Пока нет прошедших тренировок')
     expect(sessions).toHaveLength(two ? 2 : 1)
@@ -427,7 +436,7 @@ for (const removed of [false, true]) {
       if (route === 'another date') await record('10:00', url, '2026-12-06')
       if (route === 'reenter') {
         await remove(url)
-        await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+        await expectVisible(page.getByText('История тренировок пока пуста.'))
       }
       await page.reload()
       url = await record('11:00', route === 'reenter' ? undefined : url)
@@ -438,7 +447,7 @@ for (const removed of [false, true]) {
         if (time !== '11:00') await record(time, url)
         await openTab(page, '/progress')
         await page.reload()
-        await expect(summary).toBeVisible()
+        await expectVisible(summary)
         const { slots, sessions, revisions } = await history(page)
         const old = time === '10:59'
         const current = revisions.find(item => item.revision === 2)!
@@ -513,7 +522,7 @@ test('reentering a result never reopens an explicitly cancelled released slot', 
   await page.getByText('Расписание по неделям').click()
   await activate('Изменить занятие 07.12.2026, 19:00')
   await activate('Отменить это занятие')
-  await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
+  await expectVisible(page.getByRole('button', { name: 'Изменить расписание' }))
   await page.reload()
   expect((await history(page)).slots).toMatchObject([{ id: original.id, status: 'cancelled', linkedSessionId: null }])
   for (const time of ['11:00', '10:59']) {
@@ -563,7 +572,7 @@ for (const route of ['directly', 'via boundary', 'by deletion']) {
       expect((await history(page)).sessions).toMatchObject([{ id: first.id }])
     }
     await remove(url)
-    await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+    await expectVisible(page.getByText('История тренировок пока пуста.'))
     await at('19:02')
     await page.reload()
     await checkReleased(true)
@@ -594,7 +603,7 @@ for (const bounce of [false, true]) {
       await openTab(page, '/progress')
       await page.reload()
       const summary = weekText(page)
-      await expect(summary).toBeVisible()
+      await expectVisible(summary)
       expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 1')
       const { slots, sessions } = await history(page)
       expect(sessions).toMatchObject(deleted ? [] : [{ id: first.id, slotId: null }])
@@ -608,7 +617,7 @@ for (const bounce of [false, true]) {
     await verifyResult(page, original, '10:00', 1)
     await crossBoundary()
     await remove(url)
-    await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+    await expectVisible(page.getByText('История тренировок пока пуста.'))
     await released(true)
   })
 }
@@ -626,7 +635,7 @@ for (const route of ['direct', 'boundary', 'delete', 'late entry']) {
     }
     if (route === 'delete') {
       await remove(url)
-      await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+      await expectVisible(page.getByText('История тренировок пока пуста.'))
     } else await record('10:00', url, '2026-12-06')
     await openTab(page, '/progress')
     await page.reload()
@@ -658,7 +667,7 @@ test('cancelling after a round trip also keeps the generated alternative inactiv
   await page.getByText('Расписание по неделям').click()
   await activate('Изменить занятие 07.12.2026, 19:00')
   await activate('Отменить это занятие')
-  await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
+  await expectVisible(page.getByRole('button', { name: 'Изменить расписание' }))
   for (const time of ['11:00', '10:00']) {
     await record(time, url)
     await page.reload()
@@ -688,7 +697,7 @@ for (const [firstTime, change, release] of [['09:00', '12:00', '12:10'], ['12:00
       await openTab(page, '/progress')
       await page.reload()
       const summary = weekText(page)
-      await expect(summary).toBeVisible()
+      await expectVisible(summary)
       expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из 1')
       const { slots } = await history(page)
       expect(slots.filter(slot => slot.status !== 'cancelled')).toMatchObject([
@@ -697,7 +706,7 @@ for (const [firstTime, change, release] of [['09:00', '12:00', '12:10'], ['12:00
       await record('10:00', url)
       expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
       await remove(url)
-      await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+      await expectVisible(page.getByText('История тренировок пока пуста.'))
       await at('22:01')
       await page.reload()
       await expect(summary).toHaveText('Начато по расписанию — 0 из 1')
@@ -718,7 +727,7 @@ async function reviseMonday(page: Page, times: string[], change = '11:00') {
     await page.getByLabel('Время занятия ' + (i + 1)).fill(time)
   }
   await activate('Сохранить расписание')
-  await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
+  await expectVisible(page.getByRole('button', { name: 'Изменить расписание' }))
 }
 
 for (const [change, ...times] of [
@@ -756,7 +765,7 @@ for (const [change, ...times] of [
       await openTab(page, '/progress')
       await page.reload()
       const summary = weekText(page)
-      await expect(summary).toBeVisible()
+      await expectVisible(summary)
       expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из ' + times.length)
       const { slots, sessions } = await history(page)
       expect(sessions).toMatchObject([{ slotId: null }])
@@ -767,7 +776,7 @@ for (const [change, ...times] of [
       await record('10:00', url)
       expect((await history(page)).sessions).toMatchObject([{ slotId: original.id }])
       await remove(url)
-      await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+      await expectVisible(page.getByText('История тренировок пока пуста.'))
       await page.reload()
       await expect(summary).toHaveText('Начато по расписанию — 0 из ' + times.length)
       const deleted = await history(page)
@@ -802,11 +811,11 @@ for (const [change, ...times] of [
     await page.getByRole('list', { name: 'История тренировок' }).getByRole('link').click()
     await activate('Удалить тренировку')
     await activate('Подтвердить удаление')
-    await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+    await expectVisible(page.getByText('История тренировок пока пуста.'))
     await at('22:01')
     await page.reload()
     const summary = page.getByText(/Начато по расписанию/)
-    await expect(summary).toBeVisible()
+    await expectVisible(summary)
     expect.soft(await summary.textContent()).toBe('Начато по расписанию — 0 из ' + (change === '20:00' ? 3 : 2))
     const deleted = await history(page)
     expect(deleted.sessions).toEqual([])
@@ -882,7 +891,7 @@ for (const bounce of [false, true, 'date']) {
       await openTab(page, '/progress')
       for (const reload of [false, true]) {
         if (reload) await page.reload()
-        await expect(page.getByText('Начато по расписанию — 0 из 2')).toBeVisible()
+        await expectVisible(page.getByText('Начато по расписанию — 0 из 2'))
         const { slots, sessions } = await history(page)
         expect(sessions).toMatchObject([{ id: first.id, slotId: null, startedAt: Date.parse('2026-12-06T10:00+03:00') }])
         expect(slots.every(slot => slot.linkedSessionId === null)).toBe(true)
@@ -932,7 +941,7 @@ for (const change of [
       await page.getByLabel('Время занятия 2').fill(b)
       await page.getByLabel('День занятия 3').selectOption('5')
       await activate('Сохранить расписание')
-      await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
+      await expectVisible(page.getByRole('button', { name: 'Изменить расписание' }))
     }
     if (change === 'repeat') await revise('19:03', '20:00', '21:30')
     if (change === 'manual boundary') await revise('19:10', '21:00', '22:00')
@@ -1055,7 +1064,7 @@ const revisedOnlyWednesday = prepared('Изменить расписание', a
   await activate('Изменить расписание')
   await page.getByLabel('Время занятия 2').fill('20:00')
   await activate('Сохранить расписание')
-  await expect(page.getByRole('button', { name: 'Изменить расписание' })).toBeVisible()
+  await expectVisible(page.getByRole('button', { name: 'Изменить расписание' }))
   expect((await history(page)).revisions).toHaveLength(3)
   return { original, latest }
 })
