@@ -70,6 +70,8 @@ async function confirmWarmup(page: Page) {
 async function finishRest(page: Page, ordinal: number) {
   await expect(page.getByRole('timer')).toHaveText('2:00')
   await page.clock.setFixedTime(new Date(time + ordinal * 120_000))
+  // Fixed Date keeps exact stored timestamps. Advance the running interval as well.
+  await page.clock.fastForward(120_000)
   await page.getByRole('button', { name: 'Можно начинать', exact: true }).click()
 }
 

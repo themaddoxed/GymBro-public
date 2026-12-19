@@ -45,6 +45,12 @@ async function enter(page: Page, reps: number, form = false) {
   await button(page, 'Подтвердить подход').click()
 }
 
+async function finishRest(page: Page, deadline: number) {
+  await at(page, deadline)
+  await page.clock.fastForward(120_000)
+  await button(page, 'Можно начинать').click()
+}
+
 async function save(page: Page) {
   await button(page, 'Сохранить итог').click()
   await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
@@ -59,8 +65,7 @@ test('fatigue replaces extras with two sets, then pain takes precedence over rec
   await enter(page, 1)
   await expect(page.getByRole('timer')).toHaveText('2:00')
   const last = start + 120_000
-  await at(page, last)
-  await button(page, 'Можно начинать').click()
+  await finishRest(page, last)
   await enter(page, 1)
   await expect(button(page, 'Сохранить итог')).toBeEnabled()
   await at(page, last + 3600_000)
@@ -120,8 +125,7 @@ async function completeBlock(page: Page, time: number, cancelEarly = false) {
     if (i) {
       await expect(page.getByRole('timer')).toBeVisible()
       time += 120_000
-      await at(page, time)
-      await button(page, 'Можно начинать').click()
+      await finishRest(page, time)
     }
     await enter(page, 1, true)
     if (i === 0 && cancelEarly) {
@@ -173,8 +177,7 @@ test('explicit form and effort produce an increase and the short option uses the
   expect(quick?.planSnapshot.mainSets).toEqual([2, 1])
   await enter(page, 2, true)
   await expect(page.getByRole('timer')).toBeVisible()
-  await at(page, time + 120_000)
-  await button(page, 'Можно начинать').click()
+  await finishRest(page, time + 120_000)
   await enter(page, 1, true)
   await button(page, 'Сохранить итог').click()
   await expect(page.getByText('За тренировку начислено 40 XP.')).toBeVisible()
