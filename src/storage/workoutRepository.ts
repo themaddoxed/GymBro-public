@@ -3,7 +3,8 @@ import { correctedSets, manualWorkout, recalibrate, type Correction, type Entry 
 import { canTest, testCalibration } from '../workout/controlTest'
 import { movementStandardId, pullUpId } from '../workout/stageA'
 import { getResult } from '../workout/result'
-import { validateBackup, type Backup } from './validateBackup'
+import { exportWarning } from './backup'
+import { restoredBackup, validateBackup, type Backup } from './validateBackup'
 import { liveQuery, type Table } from 'dexie'
 import {
   acquireWorkoutLock, currentWorkoutToken, releaseWorkoutLock, takeReloadToken, workoutLockAvailable, workoutLockName,
@@ -72,7 +73,7 @@ export class WorkoutRepository {
     })
   }
 
-  async replaceData(input: Backup | null, expectedProfileId: string | null) {
+  async replaceData(input: Backup | null, expectedProfileId: string | null, acknowledgedWarning = '') {
     const backup = input && validateBackup(structuredClone(input))
     const db = this.db
     const commit = (ownerToken?: string) => this.write(db.tables, async () => {
@@ -80,21 +81,20 @@ export class WorkoutRepository {
       if (((await this.getProfile())?.id ?? null) !== expectedProfileId) {
         throw new WorkoutConflictError('Профиль изменился. Проверьте данные заново')
       }
+      // Recheck under the write lock in case the data changed after preview.
+      const warning = exportWarning(await this.readBackupData())
+      if (warning && warning !== acknowledgedWarning) {
+        throw new WorkoutConflictError(warning + ' Откройте подтверждение заново.')
+      }
+      const restored = backup && restoredBackup(backup, Date.now())
       for (const table of db.tables) await table.clear()
-      if (backup) {
-        const now = Date.now()
-        const sessions = backup.sessions.map(session => {
-          if (session.status !== 'active' && session.status !== 'paused') return session
-          const paused = session.status === 'active' ? changePause(session, true, now) : session
-          return { ...paused, openProfileId: session.profileId }
-        })
+      if (restored) {
+        const sessions = restored.sessions.map(session => session.status === 'paused'
+          ? { ...session, openProfileId: session.profileId } : session)
         await db.sessions.bulkAdd(sessions)
-        for (const timer of backup.timers) {
-          timer.frozenRemainingMs ??= Math.max(0, timer.restEndsAt - Math.max(now, Date.parse(backup.exportedAt)))
-        }
         for (const name of ['profiles', 'calibrations', 'readinessChecks', 'setLogs', 'timers',
           'feedback', 'recommendations', 'scheduleRevisions', 'scheduleSlots'] as const) {
-          await db.table(name).bulkAdd(backup[name])
+          await db.table(name).bulkAdd(restored[name])
         }
       }
       await db.workoutOwners.add({ profileId: generationKey, token: crypto.randomUUID() })

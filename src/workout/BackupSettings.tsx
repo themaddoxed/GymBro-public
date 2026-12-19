@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
-import { downloadBackup, exportBackup } from '../storage/backup'
-import { BackupError, readBackup, type Backup } from '../storage/validateBackup'
+import { downloadBackup, exportWarning, prepareExport } from '../storage/backup'
+import { BackupError, readBackup, restoredBackup, type Backup } from '../storage/validateBackup'
 import { WorkoutConflictError, type WorkoutRepository } from '../storage/workoutRepository'
 
 const lastExportKey = 'gymbro.lastExport'
@@ -42,6 +42,9 @@ export function BackupSettings({ repository }: { repository: WorkoutRepository }
     backup: Backup | null
     profileId: string | null
     dates: string[]
+    warning: string
+    futureWarning: boolean
+    emptyFile: boolean
   }>()
   const [problem, setProblem] = useState('')
   const [last, setLast] = useState(readLastExport)
@@ -70,8 +73,14 @@ export function BackupSettings({ repository }: { repository: WorkoutRepository }
     try {
       const backup = file ? await readBackup(file) : null
       const current = await repository.readBackupData()
-      const dates = (backup ?? current).sessions.map(session => session.localDate).sort()
-      setPreview({ backup, profileId: current.profiles[0]?.id ?? null, dates })
+      const emptyFile = backup?.profiles.length === 0
+      const sessions = backup && !emptyFile ? backup.sessions : current.sessions
+      const dates = sessions.map(session => session.localDate).sort()
+      const futureWarning = !!backup && !!exportWarning(restoredBackup(backup, Date.now()))
+      setPreview({
+        backup: emptyFile ? null : backup, profileId: current.profiles[0]?.id ?? null, dates,
+        warning: exportWarning(current), futureWarning, emptyFile,
+      })
     } catch (error) {
       setProblem(error instanceof BackupError ? error.message : 'Не удалось прочитать данные на устройстве.')
     } finally {
@@ -84,7 +93,7 @@ export function BackupSettings({ repository }: { repository: WorkoutRepository }
     setBusy(true)
     setProblem('')
     try {
-      await repository.replaceData(preview.backup, preview.profileId)
+      await repository.replaceData(preview.backup, preview.profileId, preview.warning)
     } catch (error) {
       setProblem(error instanceof WorkoutConflictError || error instanceof BackupError ? error.message :
         'Не удалось записать изменения. Исходные данные сохранены. Проверьте свободное место и повторите попытку.')
@@ -102,8 +111,9 @@ export function BackupSettings({ repository }: { repository: WorkoutRepository }
     setBusy(true)
     setMessage('')
     try {
-      const backup = await exportBackup(repository)
-      downloadBackup(backup)
+      const prepared = prepareExport(await repository.readBackupData())
+      downloadBackup(prepared)
+      const { backup } = prepared
       setLast(backup.exportedAt)
       try {
         localStorage.setItem(lastExportKey, backup.exportedAt)
@@ -111,8 +121,9 @@ export function BackupSettings({ repository }: { repository: WorkoutRepository }
       } catch {
         setMessage('Проверьте загрузки. Не удалось сохранить дату экспорта на устройстве.')
       }
-    } catch {
-      setMessage('Не удалось создать копию. Проверьте доступ к хранилищу и повторите попытку.')
+    } catch (error) {
+      setMessage('Не удалось создать копию. ' + (error instanceof BackupError
+        ? error.message : 'Проверьте доступ к хранилищу и повторите попытку.'))
     } finally {
       setBusy(false)
     }
@@ -142,7 +153,10 @@ export function BackupSettings({ repository }: { repository: WorkoutRepository }
           preview.dates[0] + ' — ' + preview.dates.at(-1) : 'История пуста.'}</p>
         <p>{preview.backup ? 'Текущий профиль, расписание и история будут полностью заменены данными из файла.' :
           'Текущий профиль, расписание и история будут удалены с устройства.'} Отменить это действие нельзя.</p>
-        <p>Сначала скачайте копию текущих данных и проверьте файл в загрузках.</p>
+        {preview.emptyFile && <p role="alert">В копии нет профиля. Восстановление удалит все данные приложения с устройства.</p>}
+        {preview.futureWarning && <p role="alert">После восстановления не получится создать новую копию в пределах 10 МиБ. Сохраните исходный файл.</p>}
+        {preview.warning ? <p role="alert">{preview.warning}</p> :
+          <p>Сначала скачайте копию текущих данных и проверьте файл в загрузках.</p>}
         <button type="button" disabled={busy} onClick={() => { setPreview(undefined); setProblem('') }}>Отмена</button>
         <button type="button" disabled={busy} onClick={confirm}>
           {preview.backup ? 'Подтвердить замену' : 'Подтвердить сброс'}

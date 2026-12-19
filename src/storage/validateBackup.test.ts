@@ -1,10 +1,12 @@
 import { expect, test, vi } from 'vitest'
 import { campaign } from '../workout/campaign'
-import { testSnapshot } from '../workout/controlTest'
+import { summarizeReadiness } from '../workout/readiness'
+import { recommendToday } from '../workout/recommendation'
+import { testCalibration, testSnapshot } from '../workout/controlTest'
 import { manualWorkout } from '../workout/history'
 import { createInitialProfile, pullUpId } from '../workout/stageA'
-import { buildBackup } from './backup'
-import { BackupError, maxBackupBytes, readBackup, validateBackup, type Backup } from './validateBackup'
+import { buildBackup, exportWarning, prepareExport } from './backup'
+import { BackupError, maxBackupBytes, readBackup, restoredBackup, validateBackup, type Backup } from './validateBackup'
 import { WorkoutDatabase, WorkoutRepository } from './workoutRepository'
 
 function sample() {
@@ -212,4 +214,108 @@ test('a single control attempt has warmup and set phases but no rest', () => {
   session.phase = 'rest'
   data.timers.push({ sessionId: session.id, restStartedAt: 1, restEndsAt: 2, extensionSeconds: 0 })
   expect(() => validateBackup(data)).toThrow(BackupError)
+})
+
+test('repairs an old decision after deleting the first of two control tests only on export', async () => {
+  const data = openTest()
+  const profile = data.profiles[0]
+  const first = data.sessions[0]
+  Object.assign(first, { status: 'completed', phase: 'summary', endedAt: 1 })
+  data.setLogs[0].actualReps = 8
+  const historical = testCalibration(data.setLogs[0], profile.goalReps)
+  profile.currentCalibrationId = historical.id
+  data.calibrations.push(historical)
+  const afterBreak = 14 * 86_400_000
+  const { decision } = recommendToday(profile, historical, summarizeReadiness([]), {
+    changes: [], history: [{ session: first, sets: data.setLogs }],
+  }, afterBreak)!
+  expect(decision).toMatchObject({ action: 'decrease', reasonCode: 'break', basedOnSessionIds: [first.id] })
+  const accepted = {
+    ...decision, id: crypto.randomUUID(), profileId: profile.id, status: 'accepted' as const,
+    acceptedAt: afterBreak, dismissedAt: null, currentSets: decision.nextSets!,
+  }
+  data.recommendations.push(accepted)
+  expect(prepareExport(data).backup.plans[0].id).toBe(accepted.id)
+
+  const id = crypto.randomUUID()
+  const planSnapshot = testSnapshot(historical, id)
+  const second = { ...first, id, planSnapshot, readinessCheckId: null, startedAt: afterBreak,
+    endedAt: afterBreak + 1, localDate: '1970-01-15' }
+  const attempt = { ...data.setLogs[0], id: planSnapshot.sets[0].id, sessionId: id,
+    actualReps: 7, performedAt: afterBreak, savedAt: afterBreak }
+  const current = testCalibration(attempt, profile.goalReps)
+  data.calibrations.push(current)
+  profile.currentCalibrationId = current.id
+  data.sessions = [second]
+  data.setLogs = [attempt]
+  const before = structuredClone(data)
+  const { backup, file } = prepareExport(data)
+  expect(data).toEqual(before)
+  expect(backup.recommendations).toEqual([{ ...accepted, status: 'invalidated' }])
+  expect(backup.plans[0].id).toBe(current.id)
+  expect(await readBackup(file)).toEqual(backup)
+  for (const source of [first.id, crypto.randomUUID()]) {
+    const bad = { ...backup, recommendations: [{ ...accepted, basedOnSessionIds: [source] }] }
+    await expect(readBackup(new Blob([JSON.stringify(bad)]))).rejects.toThrow(BackupError)
+  }
+})
+
+test('only a completely empty database round trips without a profile', async () => {
+  const empty = buildBackup({
+    profiles: [], calibrations: [], sessions: [], setLogs: [], readinessChecks: [],
+    timers: [], feedback: [], recommendations: [], scheduleSlots: [], scheduleRevisions: [],
+  })
+  const { backup, file } = prepareExport(empty)
+  expect(await readBackup(file)).toEqual(backup)
+  expect(() => prepareExport({ ...empty, sessions: sample().sessions })).toThrow(BackupError)
+})
+
+test('checks the serialized snapshot and rejects an invalid restore before download', () => {
+  const data = openTest()
+  data.profiles[0].preferences.value = Number.NaN
+  expect(() => prepareExport(data)).toThrow(BackupError)
+  data.profiles[0].preferences.value = 0
+  data.sessions[0].revision = Number.MAX_SAFE_INTEGER
+  expect(() => prepareExport(data)).toThrow(BackupError)
+  expect(exportWarning(data)).toContain('будут потеряны')
+})
+
+test.each([-1, 0, 1])('counts UTF-8 bytes after restoring an active test at the limit %+i', async delta => {
+  const data = openTest()
+  const preferences = data.profiles[0].preferences
+  preferences.note = 'Тест 🏋'
+  preferences.note += 'x'.repeat(maxBackupBytes + delta - new Blob([JSON.stringify(data)]).size)
+  if (delta > 0) {
+    expect(() => prepareExport(data)).toThrow('10 МиБ включительно')
+    return
+  }
+  const { file } = prepareExport(data)
+  expect(file.size).toBe(maxBackupBytes + delta)
+  const imported = await readBackup(file)
+  const paused = restoredBackup(imported, Date.parse(imported.exportedAt))
+  expect(paused.sessions[0].status).toBe('paused')
+  expect(paused.profiles[0].preferences.note).toBe(preferences.note)
+  expect(() => prepareExport(paused)).toThrow('10 МиБ включительно')
+  expect(exportWarning(paused)).toContain('10 МиБ включительно')
+})
+
+test('a pause and frozen timer that bring the serialized file exactly to the limit round trip', async () => {
+  const data = sample()
+  const session = data.sessions[0]
+  Object.assign(session, { status: 'active', phase: 'rest', endedAt: null, currentSetId: session.planSnapshot.sets[1].id })
+  data.setLogs = data.setLogs.slice(0, 1)
+  const now = Date.parse(data.exportedAt)
+  data.timers = [{ sessionId: session.id, restStartedAt: now, restEndsAt: now + 120_000, extensionSeconds: 0 }]
+  data.profiles[0].preferences.note = 'Тест'
+  const size = new Blob([JSON.stringify(restoredBackup(data, now))]).size
+  data.profiles[0].preferences.note += 'x'.repeat(maxBackupBytes - size)
+  const imported = await readBackup(new Blob([JSON.stringify(data)]))
+  const paused = restoredBackup(imported, now)
+  expect(paused.timers[0].frozenRemainingMs).toBe(120_000)
+  const { file } = prepareExport(paused)
+  expect(file.size).toBe(maxBackupBytes)
+  const again = restoredBackup(await readBackup(file), now + 1000)
+  expect(again.sessions).toEqual(paused.sessions)
+  expect(again.timers).toEqual(paused.timers)
+  expect(again.profiles[0].preferences.note).toBe(data.profiles[0].preferences.note)
 })

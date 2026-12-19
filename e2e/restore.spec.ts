@@ -449,3 +449,158 @@ test('restores a quick session across midnight, schedule revisions, resolved pai
   await commit(page, restore)
   expect(await download(page)).toEqual(deleted)
 })
+
+test('upgrading preserves the second control test and invalidates the first deleted test’s decision', async ({ page }) => {
+  test.setTimeout(60_000)
+  const fortnight = 14 * 86_400_000
+  await page.clock.setFixedTime(now)
+  await page.goto('/')
+  await click(page, 'Настроить профиль')
+  await page.getByLabel(/Текущий максимум/).fill('9')
+  await click(page, 'Сохранить профиль')
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  async function control(reps: string) {
+    await click(page, 'Пройти контрольный тест', 'Готов', 'Разминка выполнена')
+    await page.getByRole('spinbutton').fill(reps)
+    await page.getByLabel('Подтверждаю технику подтягиваний').check()
+    await click(page, 'Подтвердить подход')
+    await page.getByLabel(/Как дались подтягивания/).selectOption('hard')
+    await click(page, 'Сохранить итог')
+    await expect(page.getByText(/· Контрольный тест/)).toBeVisible()
+  }
+  await page.clock.setFixedTime(now + fortnight)
+  await page.reload()
+  await control('8')
+  const firstUrl = page.url()
+  await page.clock.setFixedTime(now + 2 * fortnight)
+  await page.goto('/')
+  await click(page, 'Принять и начать', 'Назад')
+  const first = await download(page)
+  const [accepted] = first.recommendations
+  expect(accepted).toMatchObject({ status: 'accepted', reasonCode: 'break', basedOnSessionIds: [first.sessions[0].id] })
+  await control('7')
+  await page.goto(firstUrl)
+  await click(page, 'Удалить тренировку', 'Подтвердить удаление')
+  await expect(page).toHaveURL('/progress')
+  expect((await snapshot(page)).recommendations).toEqual([{ ...accepted, status: 'invalidated' }])
+
+  // Older clients left this row accepted when the current calibration had changed.
+  await page.evaluate(row => new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open('gymbro')
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => {
+      const db = request.result
+      const tx = db.transaction('recommendations', 'readwrite')
+      tx.oncomplete = () => resolve()
+      tx.onabort = () => reject(tx.error)
+      tx.objectStore('recommendations').put(row)
+      db.close()
+    }
+  }), accepted)
+  await page.goto('/')
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  const before = await snapshot(page)
+  const copy = await download(page)
+  expect(copy.recommendations).toEqual([{ ...accepted, status: 'invalidated' }])
+  expect(copy.sessions).toHaveLength(1)
+  expect(copy.setLogs).toMatchObject([{ actualReps: 7 }])
+  expect(copy.plans[0].calibrationId).toBe(copy.profiles[0].currentCalibrationId)
+  await upload(page, { ...copy, recommendations: [accepted] })
+  await expect(page.getByRole('alert').filter({ hasText: /структура/ })).toBeVisible()
+  await expect(button(page, restore)).toHaveCount(0)
+  expect(await snapshot(page)).toEqual(before)
+  await click(page, 'Сбросить все данные')
+  await commit(page, reset)
+  await upload(page, copy)
+  await commit(page, restore)
+  expect(await download(page)).toEqual(copy)
+})
+
+test('warns before replacing or resetting a paused database that grew beyond the download limit', async ({ page }) => {
+  test.setTimeout(90_000)
+  await setup(page)
+  await page.clock.setFixedTime(now + 14 * 86_400_000)
+  await page.reload()
+  await click(page, 'Пройти контрольный тест', 'Готов', 'Разминка выполнена')
+  await expect(button(page, 'Подтвердить подход')).toBeVisible()
+  const active = await download(page)
+  expect(active.sessions).toMatchObject([{ status: 'active', mode: 'test' }])
+  const preferences = active.profiles[0].preferences
+  preferences.note = 'Тест 🏋'
+  preferences.note += 'x'.repeat(maxBackupBytes - Buffer.byteLength(JSON.stringify(active)))
+  const bytes = Buffer.from(JSON.stringify(active))
+  expect(bytes.length).toBe(maxBackupBytes)
+  await upload(page, bytes)
+  await expect(page.getByRole('alert').filter({ hasText: /После восстановления.*10 МиБ/ })).toBeVisible()
+  await commit(page, restore)
+  await expect(page.getByText('Тренировка на паузе')).toBeVisible()
+  const last = page.getByRole('region', { name: 'Настройки хранения' }).locator('time')
+  const previous = await last.getAttribute('datetime')
+  await page.clock.setFixedTime(now + 14 * 86_400_000 + 1000)
+  const downloads: string[] = []
+  page.on('download', file => downloads.push(file.suggestedFilename()))
+  await click(page, 'Скачать копию JSON')
+  await expect(page.getByText(/Не удалось создать копию.*10 МиБ/)).toBeVisible()
+  await expect(last).toHaveAttribute('datetime', previous!)
+  for (const action of [reset, restore]) {
+    if (action === reset) await click(page, 'Сбросить все данные')
+    else await upload(page, otherProfile())
+    const preview = page.getByRole('region', { name: 'Подтверждение замены' })
+    await expect(preview.getByRole('alert')).toContainText(/10 МиБ.*будут потеряны/)
+    await expect(button(page, action)).toBeVisible()
+    await click(page, 'Отмена')
+  }
+  expect(downloads).toEqual([])
+  const records = await snapshot(page)
+  expect(records.sessions).toMatchObject([{ status: 'paused', id: active.sessions[0].id }])
+  expect(records.profiles[0].preferences.note).toBe(preferences.note)
+})
+
+test('an empty download requires explicit reset confirmation on a populated device', async ({ page }) => {
+  await page.goto('/')
+  const empty = await download(page)
+  await click(page, 'Настроить профиль', 'Сохранить профиль')
+  await expect(button(page, 'Изменить расписание')).toBeVisible()
+  const before = await snapshot(page)
+  await upload(page, empty)
+  await expect(page.getByRole('alert').filter({ hasText: /нет профиля/ })).toBeVisible()
+  await expect(button(page, restore)).toHaveCount(0)
+  await click(page, 'Отмена')
+  expect(await snapshot(page)).toEqual(before)
+  await upload(page, empty)
+  await commit(page, reset)
+  await expect(button(page, 'Настроить профиль')).toBeVisible()
+  expect((await download(page)).profiles).toEqual([])
+})
+
+test('rechecks recoverability if a broken reference appears after reset preview', async ({ page }) => {
+  await setup(page)
+  await click(page, 'Сбросить все данные')
+  await expect(button(page, reset)).toBeVisible()
+  await page.evaluate(() => new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open('gymbro')
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => {
+      const db = request.result
+      const tx = db.transaction('readinessChecks', 'readwrite')
+      tx.oncomplete = () => resolve()
+      tx.onabort = () => reject(tx.error)
+      tx.objectStore('readinessChecks').add({
+        id: crypto.randomUUID(), readiness: 'ready', checkedAt: Date.now(),
+        painExerciseIds: [], resolvedPainEventIds: [crypto.randomUUID()],
+      })
+      db.close()
+    }
+  }))
+  const before = await snapshot(page)
+  await click(page, reset)
+  await expect(page.getByRole('alert').filter({ hasText: /Откройте подтверждение заново/ })).toBeVisible()
+  expect(await snapshot(page)).toEqual(before)
+  await click(page, 'Отмена', 'Скачать копию JSON')
+  await expect(page.getByText(/Не удалось создать копию.*структура/)).toBeVisible()
+  await expect(page.getByText('Последний экспорт: ещё не выполнялся')).toBeVisible()
+  await upload(page, otherProfile())
+  await expect(page.getByRole('alert').filter({ hasText: /структура.*будут потеряны/ })).toBeVisible()
+  await click(page, 'Отмена')
+  expect(await snapshot(page)).toEqual(before)
+})

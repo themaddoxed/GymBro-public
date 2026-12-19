@@ -4,9 +4,12 @@ import { isControlResult } from '../workout/controlTest'
 import { readinessExerciseId } from '../workout/readiness'
 import { getResult } from '../workout/result'
 import {
-  algorithmVersion, movementStandardId, pullUpId, readInitialSchedule, scheduleFormatter, workoutLocalDate,
+  algorithmVersion, buildInitialSnapshot, optionalBlock, movementStandardId, pullUpId, readInitialSchedule, scheduleFormatter, workoutLocalDate,
 } from '../workout/stageA'
-import { buildBackup } from './backup'
+import { currentPlan } from '../workout/recommendation'
+import { changePause } from './workoutChecks'
+import type { buildBackup } from './backup'
+import type { WorkoutRepository } from './workoutRepository'
 import type { PlannedSet, SetLog } from './workoutDatabase'
 
 export type Backup = ReturnType<typeof buildBackup>
@@ -127,9 +130,33 @@ function checkSet(set: PlannedSet | SetLog) {
   check((set.trackingUnit === 'reps' ? set.targetSeconds : set.targetReps) === null)
 }
 
+export function buildPlans(data: Awaited<ReturnType<WorkoutRepository['readBackupData']>>) {
+  // Keep the prescription even when no session has used the latest plan yet.
+  return data.profiles.flatMap(profile => {
+    const calibration = data.calibrations.find(item => item.id === profile.currentCalibrationId)
+    if (!calibration) throw new Error('Не найдена действующая калибровка')
+    const changes = data.recommendations.filter(item => item.profileId === profile.id)
+    const active = currentPlan(profile, calibration, { changes, history: [] })
+    if (!active) return []
+    const { prescriptionKey, mainSets, restSeconds } = buildInitialSnapshot(calibration, active.current, profile.id, 'main')
+    return [{
+      // Plans are derived. Use the record that established this revision as its stable identity.
+      id: active.latest?.id ?? calibration.id,
+      profileId: profile.id, calibrationId: calibration.id, algorithmVersion,
+      prescriptionKey, mainSets, restSeconds, reasonCode: active.latest?.reasonCode ?? null,
+      optionalBlocks: optionalBlock.map(({ exercise, count, reps }) => ({ exerciseId: exercise.id, count, reps })),
+    }]
+  })
+}
+
 function checkLinks(data: Backup) {
   const [profile] = data.profiles
-  if (!profile) throw new BackupError('В копии нет профиля для восстановления.')
+  if (!profile) {
+    // A download before onboarding represents a reset, never a partial profile.
+    check([data.plans, data.calibrations, data.sessions, data.readinessChecks, data.setLogs, data.feedback,
+      data.timers, data.recommendations, data.scheduleRevisions, data.scheduleSlots].every(rows => !rows.length))
+    return
+  }
   check(data.profiles.length === 1)
   // Foreign keys (including plan IDs) are intentionally reused. Entity IDs are not.
   const entities = [...data.profiles, ...data.calibrations, ...data.sessions, ...data.readinessChecks,
@@ -284,7 +311,7 @@ function checkLinks(data: Backup) {
     } else if (session.mode === 'manual') check(status === 'completed' && sets.length && sets.every(set => set.attempted))
     else check(status === getResult({ session, sets }).status)
   }
-  check(same(data.plans, buildBackup(data).plans))
+  check(same(data.plans, buildPlans(data)))
 }
 
 export function validateBackup(input: unknown): Backup {
@@ -304,8 +331,24 @@ export function validateBackup(input: unknown): Backup {
   }
 }
 
-export async function readBackup(file: Blob) {
+// Use the same transformation for the preview, export check and committed replacement.
+export function restoredBackup(data: Backup, now: number): Backup {
+  const sessions = data.sessions.map(session =>
+    session.status === 'active' ? changePause(session, true, now) : session)
+  const timers = data.timers.map(timer => ({
+    ...timer,
+    frozenRemainingMs: timer.frozenRemainingMs ?? Math.max(0,
+      timer.restEndsAt - Math.max(now, Date.parse(data.exportedAt), timer.restStartedAt)),
+  }))
+  return validateBackup({ ...data, sessions, timers })
+}
+
+export function checkSize(file: Blob) {
   if (file.size > maxBackupBytes) throw new BackupError('Файл слишком большой. Допустимо до 10 МиБ включительно.')
+}
+
+export async function readBackup(file: Blob) {
+  checkSize(file)
   try {
     const text = new TextDecoder('utf-8', { fatal: true }).decode(await file.arrayBuffer())
     return validateBackup(JSON.parse(text))
