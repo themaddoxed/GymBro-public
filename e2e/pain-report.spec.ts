@@ -107,7 +107,7 @@ async function finishInOtherTab(old: Page, context: BrowserContext) {
   await finish(owner)
   await expect(owner.getByText('Время для восстановления')).toBeVisible()
   await owner.clock.setFixedTime(new Date(startedAt + 48 * 3600_000))
-  await expect(button(owner, 'Начать')).toBeVisible()
+  await expect.poll(() => button(owner, 'Начать').isVisible(), { intervals: [20] }).toBe(true)
   // Restore the document's event channel, but keep the tab hidden.
   await old.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true })))
   await expect(confirm(old)).toBeEnabled()

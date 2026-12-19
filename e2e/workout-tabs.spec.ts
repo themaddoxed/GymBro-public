@@ -1,4 +1,4 @@
-import { expect, test, type BrowserContext, type Page } from '@playwright/test'
+import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test'
 import type { Feedback, ReadinessCheck, Session, SetLog, TimerState } from '../src/storage/workoutRepository'
 
 // Each scenario owns its entire context, including both sides of any lock handoff.
@@ -13,6 +13,32 @@ const takeOver = (page: Page) => button(page, 'Продолжить здесь')
 const warmup = (page: Page) => button(page, 'Разминка выполнена')
 const input = (page: Page) => page.getByRole('spinbutton', { name: 'Выполнено повторений' })
 const confirm = (page: Page) => button(page, 'Подтвердить подход')
+
+// Observe the reader's real refresh without waiting through the click retry backoff.
+// Discovery and the normal Playwright click share the original recovery deadline.
+async function clickTakeOver(page: Page) {
+  const deadline = performance.now() + recoveryTimeout
+  await expectTakeOverReady(page)
+  const timeout = Math.floor(deadline - performance.now())
+  expect(timeout, 'Time left for the takeover click').toBeGreaterThan(0)
+  await takeOver(page).click({ timeout })
+}
+
+async function expectTakeOverReady(page: Page) {
+  const target = takeOver(page)
+  await expect.poll(async () => await target.isVisible() && await target.isEnabled({ timeout: recoveryTimeout }), {
+    timeout: recoveryTimeout,
+    intervals: [20],
+    message: 'Expected the reader to offer an enabled takeover button',
+  }).toBe(true)
+}
+
+async function expectReaderDisabled(target: Locator) {
+  await expect.poll(async () => await target.isVisible() && await target.isDisabled(), {
+    intervals: [20],
+    message: `Expected disabled reader control: ${target}`,
+  }).toBe(true)
+}
 
 async function readWorkout(page: Page) {
   return page.evaluate(async () => {
@@ -95,7 +121,7 @@ test('serializes starts and paused takeovers, preserves rest, and saves one fina
   expect(await readWorkout(reader)).toEqual(started)
 
   await warmup(owner).click()
-  await expect(input(reader)).toBeDisabled()
+  await expectReaderDisabled(input(reader))
   await expect(confirm(reader)).toBeDisabled()
   await expect(button(reader, 'Пауза')).toBeDisabled()
   await expect(button(reader, 'Завершить досрочно')).toBeDisabled()
@@ -112,7 +138,7 @@ test('serializes starts and paused takeovers, preserves rest, and saves one fina
   expect(resting.timers).toMatchObject([{ restStartedAt: startedAt, restEndsAt: startedAt + restMs }])
 
   await button(owner, 'Пауза').click()
-  await expect(button(reader, 'Продолжить тренировку')).toBeDisabled()
+  await expectReaderDisabled(button(reader, 'Продолжить тренировку'))
   const paused = await readWorkout(reader)
   expect(paused.sessions).toMatchObject([{ id: started.sessions[0].id, status: 'paused', phase: 'rest' }])
   expect(paused.sessions[0].pauseIntervals).toEqual([{ startedAt, endedAt: null }])
@@ -122,7 +148,7 @@ test('serializes starts and paused takeovers, preserves rest, and saves one fina
   await expect(button(third, 'Продолжить тренировку')).toBeDisabled()
   await owner.close()
   const contenders = [reader, third]
-  await Promise.all(contenders.map((tab) => expect(takeOver(tab)).toBeEnabled({ timeout: recoveryTimeout })))
+  await Promise.all(contenders.map((tab) => expectTakeOverReady(tab)))
   await Promise.all(contenders.map((tab) => takeOver(tab).evaluate((element: HTMLButtonElement) => element.click())))
   await expect.poll(async () => {
     const enabled = await Promise.all(contenders.map((tab) => button(tab, 'Продолжить тренировку').isEnabled()))
@@ -144,7 +170,7 @@ test('serializes starts and paused takeovers, preserves rest, and saves one fina
     element.click()
   })
   await expect(writer.getByRole('heading', { name: 'Неполная тренировка' })).toBeVisible()
-  await expect(viewer).toHaveURL(writer.url())
+  await expect.poll(() => viewer.url(), { intervals: [20] }).toBe(writer.url())
   const finalized = await readWorkout(viewer)
   expect(finalized.sessions).toMatchObject([{
     id: started.sessions[0].id, status: 'partial', phase: 'summary',
@@ -170,7 +196,7 @@ test('rejects a submit from the old rendered form at the same workout revision',
   await visibility(page, 'hidden')
   // Exercise the pagehide release while preserving the original DOM and handler.
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
-  await expect(takeOver(reader)).toBeEnabled({ timeout: recoveryTimeout })
+  await expectTakeOverReady(reader)
   await takeOver(reader).click()
   await expect(input(reader)).toBeEnabled()
   expect(await readWorkout(reader)).toEqual(before)
@@ -213,7 +239,7 @@ test('recovers the committed rest after abrupt renderer loss', async ({ context,
   // The disconnected target can terminate the protocol command itself.
   void cdp.send('Page.crash').catch(() => undefined)
   await crashed
-  await expect(takeOver(reader)).toBeEnabled({ timeout: recoveryTimeout })
+  await expectTakeOverReady(reader)
   await takeOver(reader).click()
   await expect(button(reader, 'Пауза')).toBeEnabled()
   await expect(reader.getByRole('timer')).toHaveText('1:35')
@@ -236,7 +262,7 @@ for (const action of ['Пауза', 'Продолжить тренировку',
     const committed = await readWorkout(reader)
     await visibility(page, 'hidden')
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
-    await takeOver(reader).click({ timeout: recoveryTimeout })
+    await clickTakeOver(reader)
     await expect(takeOver(reader)).toHaveCount(0)
     await expect(stale).toBeEnabled()
     await stale.evaluate((element: HTMLButtonElement) => element.click())
@@ -268,7 +294,7 @@ test('reserves clock-change restart for the current writer even after a takeover
   await expect(restart(reader)).toBeDisabled()
   await visibility(page, 'hidden')
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
-  await takeOver(reader).click({ timeout: recoveryTimeout })
+  await clickTakeOver(reader)
   await expect(restart(reader)).toBeEnabled()
   await expect(restart(page)).toBeEnabled()
   await restart(page).evaluate((element: HTMLButtonElement) => element.click())
@@ -291,11 +317,11 @@ test('races a stale set submit against its new owner without replacing the old r
   const reader = await newToday(context, startedAt + restMs)
   await button(page, 'Можно начинать').click()
   await input(page).fill('3')
-  await expect(input(reader)).toBeDisabled()
+  await expectReaderDisabled(input(reader))
   const before = await readWorkout(reader)
   await visibility(page, 'hidden')
   await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
-  await takeOver(reader).click({ timeout: recoveryTimeout })
+  await clickTakeOver(reader)
   await input(reader).fill('1')
   await expect(confirm(page)).toBeEnabled()
   await Promise.all([page, reader].map(tab => confirm(tab).evaluate((element: HTMLButtonElement) => element.click())))
@@ -321,7 +347,7 @@ for (const firstReload of ['former owner', 'current owner']) {
     await expect(takeOver(owner)).toBeDisabled()
     // Preserve both documents' reload tokens after transferring the session.
     await page.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
-    await takeOver(owner).click({ timeout: recoveryTimeout })
+    await clickTakeOver(owner)
     await expect(input(owner)).toBeEnabled()
     const before = await readWorkout(owner)
     await owner.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
