@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { downloadBackup, exportBackup } from '../storage/backup'
-import type { WorkoutRepository } from '../storage/workoutRepository'
+import { BackupError, readBackup, type Backup } from '../storage/validateBackup'
+import { WorkoutConflictError, type WorkoutRepository } from '../storage/workoutRepository'
 
 const lastExportKey = 'gymbro.lastExport'
 const messages = {
@@ -37,6 +38,12 @@ function readLastExport() {
 }
 
 export function BackupSettings({ repository }: { repository: WorkoutRepository }) {
+  const [preview, setPreview] = useState<{
+    backup: Backup | null
+    profileId: string | null
+    dates: string[]
+  }>()
+  const [problem, setProblem] = useState('')
   const [last, setLast] = useState(readLastExport)
   const [mode, setMode] = useState<keyof typeof messages>('checking')
   const [busy, setBusy] = useState(false)
@@ -54,6 +61,42 @@ export function BackupSettings({ repository }: { repository: WorkoutRepository }
       window.removeEventListener('storage', refresh)
     }
   }, [])
+
+  async function prepare(file?: File) {
+    setBusy(true)
+    setProblem('')
+    setMessage('')
+    setPreview(undefined)
+    try {
+      const backup = file ? await readBackup(file) : null
+      const current = await repository.readBackupData()
+      const dates = (backup ?? current).sessions.map(session => session.localDate).sort()
+      setPreview({ backup, profileId: current.profiles[0]?.id ?? null, dates })
+    } catch (error) {
+      setProblem(error instanceof BackupError ? error.message : 'Не удалось прочитать данные на устройстве.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function confirm() {
+    if (!preview) return
+    setBusy(true)
+    setProblem('')
+    try {
+      await repository.replaceData(preview.backup, preview.profileId)
+    } catch (error) {
+      setProblem(error instanceof WorkoutConflictError || error instanceof BackupError ? error.message :
+        'Не удалось записать изменения. Исходные данные сохранены. Проверьте свободное место и повторите попытку.')
+      setBusy(false)
+      return
+    }
+    if (!preview.backup) {
+      try { localStorage.removeItem(lastExportKey) } catch { /* Optional display metadata only. */ }
+    }
+    // Discard all drafts, including any forms open outside storage settings.
+    window.location.reload()
+  }
 
   async function save() {
     setBusy(true)
@@ -83,6 +126,29 @@ export function BackupSettings({ repository }: { repository: WorkoutRepository }
         ? <time dateTime={last}>{new Date(last).toLocaleString('ru-RU')}</time>
         : last === null ? 'ещё не выполнялся' : 'дата недоступна'}</p>
       <p>При очистке данных сайта история исчезнет. Храните копию отдельно. В ней есть профиль и заметки.</p>
+      {!preview ? <>
+        <label>Восстановить из копии JSON
+          <input type="file" accept=".json,application/json" style={{ maxWidth: '100%' }} disabled={busy}
+            onChange={event => {
+              const file = event.target.files?.[0]
+              event.target.value = ''
+              if (file) void prepare(file)
+            }} />
+        </label>
+        <button type="button" className="secondary" disabled={busy} onClick={() => prepare()}>Сбросить все данные</button>
+      </> : <section aria-label="Подтверждение замены">
+        <h3>{preview.backup ? 'Восстановить профиль из копии?' : 'Сбросить все данные?'}</h3>
+        <p>Тренировок: {preview.dates.length}. {preview.dates.length ?
+          preview.dates[0] + ' — ' + preview.dates.at(-1) : 'История пуста.'}</p>
+        <p>{preview.backup ? 'Текущий профиль, расписание и история будут полностью заменены данными из файла.' :
+          'Текущий профиль, расписание и история будут удалены с устройства.'} Отменить это действие нельзя.</p>
+        <p>Сначала скачайте копию текущих данных и проверьте файл в загрузках.</p>
+        <button type="button" disabled={busy} onClick={() => { setPreview(undefined); setProblem('') }}>Отмена</button>
+        <button type="button" disabled={busy} onClick={confirm}>
+          {preview.backup ? 'Подтвердить замену' : 'Подтвердить сброс'}
+        </button>
+      </section>}
+      {problem && <p role="alert">{problem}</p>}
       <button type="button" className="secondary" disabled={busy} onClick={save}>Скачать копию JSON</button>
       {message && <p aria-live="polite">{message}</p>}
       <p aria-live="polite">{messages[mode]}</p>

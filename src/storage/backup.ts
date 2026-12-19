@@ -6,6 +6,10 @@ import type { WorkoutRepository } from './workoutRepository'
 
 export async function exportBackup(repository: Pick<WorkoutRepository, 'readBackupData'>) {
   const data = await repository.readBackupData()
+  return buildBackup(data)
+}
+
+export function buildBackup(data: Awaited<ReturnType<WorkoutRepository['readBackupData']>>) {
   // Keep the prescription even when no session has used the latest plan yet.
   const plans = data.profiles.flatMap(profile => {
     const calibration = data.calibrations.find(item => item.id === profile.currentCalibrationId)
@@ -23,6 +27,7 @@ export async function exportBackup(repository: Pick<WorkoutRepository, 'readBack
     }]
   })
   return {
+    ...data,
     schemaVersion: 1,
     appVersion: manifest.version,
     catalogVersion,
@@ -30,7 +35,6 @@ export async function exportBackup(repository: Pick<WorkoutRepository, 'readBack
     exportedAt: new Date().toISOString(),
     catalog: getCatalog(catalogVersion),
     plans,
-    ...data,
   }
 }
 

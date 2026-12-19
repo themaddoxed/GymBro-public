@@ -406,3 +406,79 @@ test('five strict singles, replayed completion and edits derive one campaign bal
   await expect(page.getByRole('listitem').filter({ hasText: 'Первая сохранённая тренировка' }))
     .toContainText('Пока закрыто')
 })
+
+for (const replacement of ['reset', 'same IDs', 'other profile']) {
+  test('rejects delayed workout and profile writes after ' + replacement, async ({ page, context }) => {
+    await openHarness(page)
+    const other = await context.newPage()
+    await openHarness(other)
+    const profileId = await page.evaluate(async ({ modulePath, time }) => {
+      const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+      const db = new api.WorkoutRepository('replacement')
+      const calibration = {
+        id: crypto.randomUUID(), source: 'initial' as const, maxReps: 1, movementStandardId: 'pull-up-standard',
+        recordedAt: time, sourceSessionId: null,
+      }
+      const profile = {
+        id: crypto.randomUUID(), name: 'Профиль', timezone: 'UTC', equipment: [], capabilities: [],
+        goalReps: 10, initialBaseline: 1, currentCalibrationId: calibration.id, preferences: {},
+      }
+      await db.saveProfile(profile, calibration)
+      const sessionId = crypto.randomUUID()
+      const set = {
+        id: sessionId + ':1', exerciseId: 'pull-up', ordinal: 1, movementStandardId: calibration.movementStandardId,
+        trackingUnit: 'reps' as const, targetReps: null, targetSeconds: null, restAfter: false,
+      }
+      await db.startSession({
+        id: sessionId, mode: 'manual', profileId: profile.id, slotId: null, readinessCheckId: null,
+        startedAt: time, localDate: new Date(time).toISOString().slice(0, 10), timezoneAtStart: 'UTC',
+        planSnapshot: {
+          calibration, catalogVersion: 'gymbro-warmup-1', algorithmVersion: 'stage-a-1', mainSets: [],
+          prescriptionKey: null, restSeconds: 0, sets: [set],
+        },
+      })
+      const token = db.getWriteToken(profile.id)
+      Object.assign(window, {
+        delayed: async () => {
+          const before = await db.readBackupData()
+          const errors = []
+          for (const command of [
+            () => db.recordSet({ sessionId, expectedRevision: 0, setId: set.id, actual: 2, formConfirmed: true }, time, token),
+            () => db.saveProfile(profile, calibration),
+            () => db.beginPainDraft(profile.id, time),
+          ]) {
+            try { await command() } catch (error) { errors.push((error as Error).message) }
+          }
+          return { errors, before, after: await db.readBackupData() }
+        },
+      })
+      window.dispatchEvent(new PageTransitionEvent('pagehide'))
+      return profile.id
+    }, { modulePath, time: sample.time })
+    const { buildBackup } = await import('../src/storage/backup')
+    const records = await other.evaluate(async modulePath => {
+      const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+      return new api.WorkoutRepository('replacement').readBackupData()
+    }, modulePath)
+    if (replacement === 'other profile') {
+      records.profiles[0].id = crypto.randomUUID()
+      records.sessions = []
+    }
+    const backup = replacement === 'reset' ? null : buildBackup(records)
+    await other.evaluate(async ({ modulePath, backup, profileId }) => {
+      const api: typeof import('../src/storage/workoutRepository') = await import(modulePath)
+      const repository = new api.WorkoutRepository('replacement')
+      await repository.open()
+      await repository.replaceData(backup, profileId)
+    }, { modulePath, backup, profileId })
+    const result = await page.evaluate(() => (window as Window & typeof globalThis & {
+      delayed: () => Promise<{ errors: string[]; before: unknown; after: unknown }>
+    }).delayed())
+    expect(result.errors).toEqual(Array(3).fill('Данные заменены. Обновите страницу'))
+    expect(result.after).toEqual(result.before)
+    expect(result.after).toMatchObject({
+      profiles: backup?.profiles ?? [], sessions: replacement === 'same IDs' ?
+        [expect.objectContaining({ id: records.sessions[0].id, status: 'paused' })] : [],
+    })
+  })
+}

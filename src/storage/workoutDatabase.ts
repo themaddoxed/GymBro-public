@@ -103,6 +103,7 @@ export type TimerState = {
   restStartedAt: number
   restEndsAt: number
   extensionSeconds: number
+  frozenRemainingMs?: number
 }
 
 export type Feedback = {
