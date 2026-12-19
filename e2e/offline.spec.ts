@@ -32,6 +32,63 @@ test('retries an empty cached module before reporting offline readiness', async 
   await expect(reopened.locator('main details svg')).toHaveCount(8)
 })
 
+for (const mode of ['truncated HTML', 'text/plain']) {
+  test('rejects ' + mode + ' during warmup and recovers offline', async ({ page, context }) => {
+    await page.route('/', async route => {
+      if (route.request().resourceType() !== 'fetch') return route.continue()
+      const response = await route.fetch()
+      const html = await response.text()
+      await route.fulfill({
+        status: 200,
+        contentType: mode === 'text/plain' ? mode : 'text/html',
+        body: mode === 'text/plain' ? html : html.split('</head>')[0] + '</head>',
+      })
+    })
+    await page.goto('/')
+    await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+    await expect(page.getByText(ready)).toHaveCount(0)
+    expect(await page.evaluate(async () => !!(await caches.match('/')))).toBe(false)
+    await page.unroute('/')
+    await page.reload()
+    await expect(page.getByText(ready)).toBeVisible()
+    await page.close()
+    await context.setOffline(true)
+    const reopened = await context.newPage()
+    expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+    await expect(reopened.getByText(ready)).toBeVisible()
+    await expect(reopened.locator('main details svg')).toHaveCount(8)
+  })
+}
+
+test('a late empty module cannot overwrite another tab’s working cache', async ({ page, context }) => {
+  const slow = await context.newPage()
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  await slow.route('**/assets/index-*.js', async route => {
+    if (route.request().resourceType() !== 'fetch') return route.continue()
+    await gate
+    await route.fulfill({ status: 200, contentType: 'text/javascript', body: '' })
+  })
+  const pending = slow.waitForRequest(r => r.resourceType() === 'fetch' && r.url().endsWith('.js'))
+  try {
+    await slow.goto('/', { waitUntil: 'domcontentloaded' })
+    await pending
+    await page.goto('/')
+    await expect(page.getByText(ready)).toBeVisible()
+  } finally {
+    release()
+  }
+  await expect(slow.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+  await slow.close()
+  await expect(page.getByText(ready)).toBeVisible()
+  await page.close()
+  await context.setOffline(true)
+  const reopened = await context.newPage()
+  expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+  await expect(reopened.getByText(ready)).toBeVisible()
+  await expect(reopened.locator('main details svg')).toHaveCount(8)
+})
+
 test('is installable in a regular browser profile', async ({ baseURL, channel }, testInfo) => {
   const context = await chromium.launchPersistentContext(testInfo.outputPath('profile'), { baseURL, channel })
   try {

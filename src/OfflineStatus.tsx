@@ -4,32 +4,50 @@ async function prepare() {
   // The catalog and its inline illustrations ship in the production entry.
   const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src^="/assets/"]')
   if (!entry || !('serviceWorker' in navigator) || !('caches' in window)) return false
-  const files = [entry.src, ...Array.from(document.querySelectorAll<HTMLLinkElement>(
+  const links = Array.from(document.querySelectorAll<HTMLLinkElement>(
     'link[rel="stylesheet"], link[rel="modulepreload"]'
-  ), link => link.href)]
-  const paths = files.map(file => new URL(file).pathname)
+  ))
+  const paths = [entry.src, ...links.map(link => link.href)].map(file => new URL(file).pathname)
   if (!paths.every(path => path.startsWith('/assets/'))) return false
   const build = '?' + new URLSearchParams(paths.map(path => ['file', path]))
   const script = new URL('/sw.js' + build, location.origin).href
   const cache = await caches.open('gymbro-shell:' + build)
   const resources = ['/', ...paths, '/manifest.webmanifest', '/icon.svg']
-  async function complete() {
-    const [shell, ...files] = await Promise.all(resources.map(path => cache.match(path)))
-    const html = await shell?.text()
-    if (!paths.every(path => html?.includes('"' + path + '"'))) return false
-    const valid = await Promise.all(files.map(async (file, i) => {
-      if (!file || !(await file.blob()).size) return false
-      const type = file.headers.get('Content-Type') ?? ''
-      const path = resources[i + 1]
-      if (path.endsWith('.js')) return type.includes('javascript')
-      if (path.endsWith('.css')) return type.startsWith('text/css')
-      if (path.endsWith('.svg')) return type.startsWith('image/svg+xml')
-      return type.includes('json')
+  async function valid(responses: (Response | undefined)[]) {
+    const checks = await Promise.all(responses.map(async (response, i) => {
+      if (!response || response.status !== 200 || response.redirected) return false
+      const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+      const path = resources[i]
+      if (path === '/') {
+        if (type !== 'text/html') return false
+        const shell = new DOMParser().parseFromString(await response.text(), 'text/html')
+        const module = shell.querySelector('script[type="module"][src]')
+        return !!shell.body.querySelector('div#root') && module?.getAttribute('src') === paths[0]
+          && links.every((link, index) => Array.from(shell.querySelectorAll('link')).some(
+            node => node.rel === link.rel && node.getAttribute('href') === paths[index + 1]
+          ))
+      }
+      if (!(await response.blob()).size) return false
+      if (path.endsWith('.js')) return type === 'text/javascript' || type === 'application/javascript'
+      if (path.endsWith('.css')) return type === 'text/css'
+      if (path.endsWith('.svg')) return type === 'image/svg+xml'
+      return type === 'application/manifest+json' || type === 'application/json'
     }))
-    return valid.every(Boolean)
+    return checks.every(Boolean)
+  }
+  async function complete() {
+    return valid(await Promise.all(resources.map(path => cache.match(path))))
   }
   if (!(await complete())) {
-    await cache.addAll(resources.map(path => new Request(path, { cache: 'reload' })))
+    // A slower tab must never publish an invalid response over a working shell.
+    const batch = await Promise.all(resources.map(path => fetch(path, { cache: 'reload' })))
+    if (!(await valid(batch.map(response => response.clone())))) return false
+    async function publish() {
+      if (await complete()) return
+      await Promise.all(batch.map((response, i) => cache.put(resources[i], response)))
+    }
+    if (navigator.locks) await navigator.locks.request('gymbro-shell:' + build, publish)
+    else await publish()
     if (!(await complete())) return false
   }
 
