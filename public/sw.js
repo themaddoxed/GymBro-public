@@ -1,25 +1,43 @@
-// The registration URL identifies the hashed entry and styles of this build.
+// The registration URL identifies this build and pins the whole shell.
 // Leave the previous worker in control until its last client closes.
 const params = new URL(self.location.href).searchParams
-const entry = params.get('file')
-const expected = params.get('sha256')
+const paths = ['/', ...params.getAll('file'), '/manifest.webmanifest', '/icon.svg']
+const digests = (params.get('sha256') || '').split('.')
+// Automatic updates reuse the old script URL. Keep the previous worker if its
+// registration only pins the module instead of the entire shell.
+if (digests.length !== paths.length || !digests.every(value => /^[a-f0-9]{64}$/.test(value))) {
+  throw new Error('Incomplete shell registration')
+}
 params.delete('sha256')
 const cacheName = 'gymbro-shell:?' + params
 
-async function intact(response) {
-  if (!response || response.status !== 200 || response.redirected) return false
-  const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
-  if (type !== 'text/javascript' && type !== 'application/javascript') return false
-  const digest = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer())
-  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') === expected
+function validType(path, type) {
+  if (path === '/') return type === 'text/html'
+  if (path === '/manifest.webmanifest') return type === 'application/manifest+json' || type === 'application/json'
+  if (path === '/icon.svg') return type === 'image/svg+xml'
+  if (path.endsWith('.css')) return type === 'text/css'
+  return type === 'text/javascript' || type === 'application/javascript'
 }
 
-async function loadEntry(request) {
-  const hit = await caches.match(request.url, { cacheName })
-  if (await intact(hit).catch(() => false)) return hit
-  // Bypass a damaged HTTP cache as well. The page revalidates the full shell before publishing.
+async function intact(response, path) {
+  if (!response || response.status !== 200 || response.redirected) return false
+  const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+  if (!validType(path, type)) return false
+  const digest = await crypto.subtle.digest('SHA-256', await response.clone().arrayBuffer())
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('') === digests[paths.indexOf(path)]
+}
+
+async function cached(path) {
+  const hit = await caches.match(path, { cacheName })
+  if (await intact(hit, path).catch(() => false)) return hit
+}
+
+async function loadAsset(request, path) {
+  const hit = await cached(path)
+  if (hit) return hit
+  // Bypass a damaged HTTP cache as well. The page republishes only a complete validated batch.
   const fresh = await fetch(request, { cache: 'reload' })
-  return await intact(fresh) ? fresh : Response.error()
+  return await intact(fresh, path) ? fresh : Response.error()
 }
 
 self.addEventListener('fetch', event => {
@@ -28,13 +46,8 @@ self.addEventListener('fetch', event => {
   if (request.method !== 'GET' || url.origin !== self.location.origin) return
   if (request.mode === 'navigate') {
     // Online navigations can discover a new build. Never reload an open page.
-    event.respondWith(fetch(request).catch(async () =>
-      (await caches.match('/', { cacheName })) || Response.error()
-    ))
-  } else if (url.pathname === entry) {
-    event.respondWith(loadEntry(request))
-  } else if (url.pathname.startsWith('/assets/') || ['/manifest.webmanifest', '/icon.svg'].includes(url.pathname)) {
-    // Recreate the same header-free GET used for these static files at warmup.
-    event.respondWith(caches.match(request.url, { cacheName }).then(hit => hit || fetch(request)))
+    event.respondWith(fetch(request).catch(async () => (await cached('/')) || Response.error()))
+  } else if (!url.search && url.pathname !== '/' && paths.includes(url.pathname)) {
+    event.respondWith(loadAsset(request, url.pathname))
   }
 })

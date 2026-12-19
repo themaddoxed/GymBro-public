@@ -5,16 +5,26 @@ async function checksum(body: ArrayBuffer) {
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
-// Check a separate script request with browser-enforced integrity, without executing it.
-// A distinct URL keeps the warmup response out of this check, even in the HTTP cache.
-function verifyScript(src: string, digest: string) {
+// Public files have stable names. Pin their exact production bytes in the bundle.
+// Updating either file must also update its digest, producing a new build.
+const staticDigests: Record<string, string> = {
+  '/manifest.webmanifest': 'f581258f0f07df1118a0994894d6f6180149eb1c2430b3c03578a87f5bd836e9',
+  '/icon.svg': '5ce9a55ac993bc1ee2ebb89465f6b47824cb84be29c904aa4343e05ad2b4ba18',
+}
+
+function integrity(digest: string) {
+  return 'sha256-' + btoa(digest.replace(/../g, byte => String.fromCharCode(parseInt(byte, 16))))
+}
+
+// Compare a separate browser request without executing the script or applying the style.
+function verifyAsset(path: string, digest: string) {
   return new Promise<boolean>(resolve => {
     const link = document.createElement('link')
     link.rel = 'preload'
-    link.as = 'script'
+    link.as = path.endsWith('.css') ? 'style' : 'script'
     link.crossOrigin = 'anonymous'
-    link.integrity = 'sha256-' + btoa(digest.replace(/../g, byte => String.fromCharCode(parseInt(byte, 16))))
-    link.href = src + '?verify=' + digest
+    link.integrity = integrity(digest)
+    link.href = path + '?verify=' + digest
     link.onload = () => resolve(true)
     link.onerror = () => resolve(false)
     document.head.append(link)
@@ -35,51 +45,61 @@ async function prepare() {
   const current = await workers.getRegistration('/')
   const prefix = new URL('/sw.js' + build, location.origin).href + '&sha256='
   const active = current?.active?.scriptURL
-  // Pin the digest outside Cache Storage so a damaged entry cannot authenticate itself.
-  let expected = active?.startsWith(prefix) ? active.slice(prefix.length) : ''
-  const timing = performance.getEntriesByName(entry.src, 'resource')[0] as PerformanceResourceTiming | undefined
+  const resources = ['/', ...paths, ...Object.keys(staticDigests)]
+  // Keep the trusted digests outside Cache Storage, in the registration URL.
+  const pinned = active?.startsWith(prefix) ? active.slice(prefix.length).split('.') : []
   const cache = await caches.open('gymbro-shell:' + build)
-  const resources = ['/', ...paths, '/manifest.webmanifest', '/icon.svg']
-  async function valid(responses: (Response | undefined)[]) {
-    const checks = await Promise.all(responses.map(async (response, i) => {
-      if (!response || response.status !== 200 || response.redirected) return false
-      const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
-      const path = resources[i]
-      if (path === '/') {
-        if (type !== 'text/html') return false
-        const shell = new DOMParser().parseFromString(await response.text(), 'text/html')
-        const module = shell.querySelector('script[type="module"][src]')
-        return !!shell.body.querySelector('div#root') && module?.getAttribute('src') === paths[0]
-          && links.every((link, index) => Array.from(shell.querySelectorAll('link')).some(
-            node => node.rel === link.rel && node.getAttribute('href') === paths[index + 1]
-          ))
+
+  async function validate(response: Response | undefined, i: number): Promise<string> {
+    if (!response || response.status !== 200 || response.redirected) return ''
+    const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+    const path = resources[i]
+    const body = await response.arrayBuffer()
+    if (!body.byteLength) return ''
+    const digest = await checksum(body)
+    if (pinned.length && digest !== pinned[i]) return ''
+    if (path === '/') {
+      if (type !== 'text/html') return ''
+      const shell = new DOMParser().parseFromString(new TextDecoder().decode(body), 'text/html')
+      const module = shell.querySelector('script[type="module"][src]')
+      if (!shell.body.querySelector('div#root') || module?.getAttribute('src') !== paths[0]
+        || !links.every((link, index) => Array.from(shell.querySelectorAll('link')).some(
+          node => node.rel === link.rel && node.getAttribute('href') === paths[index + 1]
+        ))) return ''
+      if (!pinned.length) {
+        const check = await fetch('/?verify=' + digest, { cache: 'reload', integrity: integrity(digest) })
+        if (!check.ok) return ''
       }
-      if (path === paths[0]) {
-        if (type !== 'text/javascript' && type !== 'application/javascript') return false
-        const body = await response.arrayBuffer()
-        if (expected) return await checksum(body) === expected
-        // Compare decoded bytes with the script that actually ran, independent of compression.
-        if (!body.byteLength || body.byteLength !== timing?.decodedBodySize) return false
-        const digest = await checksum(body)
-        if (!(await verifyScript(paths[0], digest))) return false
-        expected = digest
-        return true
+    } else if (path in staticDigests) {
+      if (digest !== staticDigests[path]) return ''
+      if (path === '/icon.svg' ? type !== 'image/svg+xml'
+        : type !== 'application/manifest+json' && type !== 'application/json') return ''
+    } else {
+      if (path.endsWith('.css') ? type !== 'text/css'
+        : type !== 'text/javascript' && type !== 'application/javascript') return ''
+      if (!pinned.length) {
+        const url = new URL(path, location.origin).href
+        const timing = performance.getEntriesByName(url, 'resource')[0] as PerformanceResourceTiming | undefined
+        if (body.byteLength !== timing?.decodedBodySize || !(await verifyAsset(path, digest))) return ''
       }
-      if (!(await response.blob()).size) return false
-      if (path.endsWith('.js')) return type === 'text/javascript' || type === 'application/javascript'
-      if (path.endsWith('.css')) return type === 'text/css'
-      if (path.endsWith('.svg')) return type === 'image/svg+xml'
-      return type === 'application/manifest+json' || type === 'application/json'
-    }))
-    return checks.every(Boolean)
+    }
+    return digest
   }
+
   async function complete() {
-    return valid(await Promise.all(resources.map(path => cache.match(path))))
+    const stored = await Promise.all(resources.map(path => cache.match(path)))
+    const digests = await Promise.all(stored.map(validate))
+    return digests.every(Boolean) && digests.join('.') === pinned.join('.')
   }
-  if (!expected || !(await complete())) {
-    // A slower tab must never publish an invalid response over a working shell.
-    const batch = await Promise.all(resources.map(path => fetch(path, { cache: 'reload' })))
-    if (!(await valid(batch.map(response => response.clone())))) return false
+  if (!pinned.length || !(await complete())) {
+    // A previous build may still control this tab. Fetch its replacement directly.
+    const batch = await Promise.all(resources.map(path => {
+      const url = active && !pinned.length ? path + '?build=' + encodeURIComponent(paths[0]) : path
+      return fetch(url, { cache: 'reload' })
+    }))
+    const digests = await Promise.all(batch.map((response, i) => validate(response.clone(), i)))
+    if (!digests.every(Boolean)) return false
+    if (!pinned.length) pinned.push(...digests)
     async function publish() {
       if (await complete()) return
       await Promise.all(batch.map((response, i) => cache.put(resources[i], response)))
@@ -89,7 +109,7 @@ async function prepare() {
     if (!(await complete())) return false
   }
 
-  const script = prefix + expected
+  const script = prefix + pinned.join('.')
   if (active !== script) {
     await workers.register(script, { scope: '/' })
   }

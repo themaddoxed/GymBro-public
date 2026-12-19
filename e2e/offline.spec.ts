@@ -221,3 +221,102 @@ test('cold start, offline exercises, workout and persistent history', async ({ p
   await expect(history.getByRole('list', { name: 'Результаты подходов' }).locator('strong'))
     .toHaveText(['1', '1', '1', '1', '1'])
 })
+
+async function expectShell(page: import('@playwright/test').Page) {
+  await expect(page.getByText(ready)).toBeVisible()
+  await expect(page.locator('main details svg')).toHaveCount(8)
+  const shell = await page.evaluate(async () => {
+    const manifest = await (await fetch('/manifest.webmanifest')).json()
+    const icon = new Image()
+    icon.src = manifest.icons[0].src
+    await icon.decode()
+    const styles = document.querySelector<HTMLLinkElement>('link[rel="stylesheet"]')
+    return [manifest.name, icon.naturalWidth, (styles?.sheet?.cssRules.length ?? 0) > 0]
+  })
+  expect(shell).toEqual(['GymBro', 512, true])
+}
+
+for (const [pattern, mode] of [
+  ['**/manifest.webmanifest', 'first byte'],
+  ['**/icon.svg', 'first byte'],
+  ['**/assets/index-*.css', 'first byte'],
+  ['**/assets/index-*.css', 'same size'],
+]) {
+  test('rejects broken ' + pattern + ' (' + mode + ') and retries after closing', async ({ page, context }) => {
+    let intercepted = false
+    await page.route(pattern, async route => {
+      if (route.request().resourceType() !== 'fetch') return route.continue()
+      const response = await route.fetch()
+      const bytes = await response.body()
+      const body = mode === 'first byte' ? bytes.subarray(0, 1) : bytes.fill(32)
+      intercepted = true
+      await route.fulfill({ status: 200, contentType: response.headers()['content-type'], body })
+    })
+    await page.goto('/')
+    await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+    expect(intercepted).toBe(true)
+    await expect(page.getByText(ready)).toHaveCount(0)
+    expect(await page.evaluate(async () => !!(await caches.match('/')))).toBe(false)
+    await page.close()
+
+    const retry = await context.newPage()
+    await retry.goto('/exercises')
+    await expectShell(retry)
+    await retry.close()
+    await context.setOffline(true)
+    const offline = await context.newPage()
+    expect((await offline.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+    await expectShell(offline)
+  })
+}
+
+test('rebuilds damaged HTML, stylesheet, manifest and icon with an active worker', async ({ page, context }) => {
+  await page.goto('/exercises')
+  await expectShell(page)
+  const originals = await page.evaluate(async () => {
+    const cache = await caches.open((await caches.keys())[0])
+    const css = document.querySelector<HTMLLinkElement>('link[rel="stylesheet"]')!.href
+    return Promise.all(['/', css, '/manifest.webmanifest', '/icon.svg'].map(async url => {
+      const response = (await cache.match(url))!
+      const text = await response.text()
+      const body = url === css ? '' : text.slice(0, 1)
+      await cache.put(url, new Response(body, { headers: { 'Content-Type': response.headers.get('Content-Type')! } }))
+      return { url, text }
+    }))
+  })
+  await page.close()
+
+  for (const offline of [false, true]) {
+    await context.setOffline(offline)
+    const reopened = await context.newPage()
+    expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+    await expectShell(reopened)
+    const restored = await reopened.evaluate(async entries => Promise.all(entries.map(async ({ url }) =>
+      (await caches.match(url))?.text()
+    )), originals)
+    expect(restored).toEqual(originals.map(({ text }) => text))
+    await reopened.close()
+  }
+})
+
+test('rejects a worker update with only the old module digest', async ({ page, context }) => {
+  await page.goto('/exercises')
+  await expectShell(page)
+  const rejected = await page.evaluate(async () => {
+    const current = (await navigator.serviceWorker.ready).active!.scriptURL
+    const old = new URL(current)
+    old.searchParams.set('sha256', old.searchParams.get('sha256')!.split('.')[1])
+    try {
+      await navigator.serviceWorker.register(old, { scope: '/' })
+      return false
+    } catch {
+      return (await navigator.serviceWorker.ready).active?.scriptURL === current
+    }
+  })
+  expect(rejected).toBe(true)
+  await page.close()
+  await context.setOffline(true)
+  const reopened = await context.newPage()
+  expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+  await expectShell(reopened)
+})
