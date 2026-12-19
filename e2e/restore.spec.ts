@@ -1,4 +1,5 @@
-import { readFile } from 'node:fs/promises'
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 import { buildBackup } from '../src/storage/backup'
 import { maxBackupBytes, type Backup } from '../src/storage/validateBackup'
@@ -46,6 +47,13 @@ async function snapshot(page: Page) {
 }
 
 async function upload(page: Page, value: Backup | Buffer) {
+  if (Buffer.isBuffer(value) && Math.abs(value.length - maxBackupBytes) <= 1) {
+    const directory = await mkdtemp(test.info().outputPath('upload-'))
+    const file = join(directory, 'copy.json')
+    await writeFile(file, value, { flag: 'wx' })
+    await page.getByLabel('Восстановить из копии JSON').setInputFiles(file)
+    return
+  }
   await page.getByLabel('Восстановить из копии JSON').setInputFiles({
     name: 'copy.json', mimeType: 'application/json',
     buffer: Buffer.isBuffer(value) ? value : Buffer.from(JSON.stringify(value)),
