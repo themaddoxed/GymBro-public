@@ -1,0 +1,189 @@
+import { useEffect, useState } from 'react'
+
+async function checksum(body: ArrayBuffer) {
+  const digest = await crypto.subtle.digest('SHA-256', body)
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+// Public files have stable names. Pin their exact production bytes in the bundle.
+// Updating either file must also update its digest, producing a new build.
+const staticDigests: Record<string, string> = {
+  '/manifest.webmanifest': 'f581258f0f07df1118a0994894d6f6180149eb1c2430b3c03578a87f5bd836e9',
+  '/icon.svg': '5ce9a55ac993bc1ee2ebb89465f6b47824cb84be29c904aa4343e05ad2b4ba18',
+}
+
+function integrity(digest: string) {
+  return 'sha256-' + btoa(digest.replace(/../g, byte => String.fromCharCode(parseInt(byte, 16))))
+}
+
+// Compare a separate browser request without executing the script or applying the style.
+function verifyAsset(path: string, digest: string) {
+  return new Promise<boolean>(resolve => {
+    const link = document.createElement('link')
+    link.rel = 'preload'
+    link.as = path.endsWith('.css') ? 'style' : 'script'
+    link.crossOrigin = 'anonymous'
+    link.integrity = integrity(digest)
+    link.href = path + '?verify=' + digest
+    link.onload = () => resolve(true)
+    link.onerror = () => resolve(false)
+    document.head.append(link)
+  })
+}
+
+async function prepare() {
+  // The catalog and its inline illustrations ship in the production entry.
+  const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src^="/assets/"]')
+  if (!entry || !('serviceWorker' in navigator) || !('caches' in window)) return false
+  const links = Array.from(document.querySelectorAll<HTMLLinkElement>(
+    'link[rel="stylesheet"], link[rel="modulepreload"]'
+  ))
+  const paths = [entry.src, ...links.map(link => link.href)].map(file => new URL(file).pathname)
+  if (!paths.every(path => path.startsWith('/assets/'))) return false
+  const build = '?' + new URLSearchParams(paths.map(path => ['file', path]))
+  const workers = navigator.serviceWorker
+  const current = await workers.getRegistration('/')
+  const prefix = new URL('/sw.js' + build, location.origin).href + '&sha256='
+  const active = current?.active?.scriptURL
+  const resources = ['/', ...paths, ...Object.keys(staticDigests)]
+  // Keep the trusted digests outside Cache Storage, in the registration URL.
+  const pinned = active?.startsWith(prefix) ? active.slice(prefix.length).split('.') : []
+  const cache = await caches.open('gymbro-shell:' + build)
+
+  async function validate(response: Response | undefined, i: number): Promise<string> {
+    if (!response || response.status !== 200 || response.redirected) return ''
+    const type = response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase()
+    const path = resources[i]
+    const body = await response.arrayBuffer()
+    if (!body.byteLength) return ''
+    const digest = await checksum(body)
+    if (pinned.length && digest !== pinned[i]) return ''
+    if (path === '/') {
+      if (type !== 'text/html') return ''
+      const shell = new DOMParser().parseFromString(new TextDecoder().decode(body), 'text/html')
+      const module = shell.querySelector('script[type="module"][src]')
+      if (!shell.body.querySelector('div#root') || module?.getAttribute('src') !== paths[0]
+        || !links.every((link, index) => Array.from(shell.querySelectorAll('link')).some(
+          node => node.rel === link.rel && node.getAttribute('href') === paths[index + 1]
+        ))) return ''
+      if (!pinned.length) {
+        const check = await fetch('/?verify=' + digest, { cache: 'reload', integrity: integrity(digest) })
+        if (!check.ok) return ''
+      }
+    } else if (path in staticDigests) {
+      if (digest !== staticDigests[path]) return ''
+      if (path === '/icon.svg' ? type !== 'image/svg+xml'
+        : type !== 'application/manifest+json' && type !== 'application/json') return ''
+    } else {
+      if (path.endsWith('.css') ? type !== 'text/css'
+        : type !== 'text/javascript' && type !== 'application/javascript') return ''
+      if (!pinned.length) {
+        const url = new URL(path, location.origin).href
+        const timing = performance.getEntriesByName(url, 'resource')[0] as PerformanceResourceTiming | undefined
+        if (body.byteLength !== timing?.decodedBodySize || !(await verifyAsset(path, digest))) return ''
+      }
+    }
+    return digest
+  }
+
+  async function complete() {
+    const stored = await Promise.all(resources.map(path => cache.match(path)))
+    const digests = await Promise.all(stored.map(validate))
+    return digests.every(Boolean) && digests.join('.') === pinned.join('.')
+  }
+  if (!pinned.length || !(await complete())) {
+    // A previous build may still control this tab. Fetch its replacement directly.
+    const batch = await Promise.all(resources.map(path => {
+      const url = active && !pinned.length ? path + '?build=' + encodeURIComponent(paths[0]) : path
+      return fetch(url, { cache: 'reload' })
+    }))
+    const digests = await Promise.all(batch.map((response, i) => validate(response.clone(), i)))
+    if (!digests.every(Boolean)) return false
+    if (!pinned.length) pinned.push(...digests)
+    async function publish() {
+      if (await complete()) return
+      await Promise.all(batch.map((response, i) => cache.put(resources[i], response)))
+    }
+    if (navigator.locks) await navigator.locks.request('gymbro-shell:' + build, publish)
+    else await publish()
+    if (!(await complete())) return false
+  }
+
+  const script = prefix + pinned.join('.')
+  async function confirmWorker() {
+    const registration = active === script && current
+      ? current : await workers.register(script, { scope: '/' })
+
+    async function probe() {
+      const worker = registration.active
+      if (worker?.scriptURL !== script || worker.state !== 'activated'
+        || workers.controller !== worker) return false
+      // Only a fetch intercepted by this build should return the challenge
+      // together with the intact cached document, even on the first visit.
+      const challenge = crypto.randomUUID()
+      const response = await fetch('/?offline-probe=' + challenge, {
+        cache: 'no-store', signal: AbortSignal.timeout(1000),
+      })
+      return response.headers.get('X-GymBro-Probe') === challenge
+        && await validate(response, 0) === pinned[0]
+        && registration.active === worker && workers.controller === worker
+    }
+
+    async function waitForActivation(previous?: ServiceWorker) {
+      let requested: ServiceWorker | undefined
+      for (let i = 0; i < 60; i++) {
+        const worker = registration.active
+        if (worker && worker !== previous && worker.state === 'activated') return probe().catch(() => false)
+        const replacement = registration.waiting
+        if (previous && replacement?.scriptURL === script && replacement !== requested
+          && registration.active === previous) {
+          requested = replacement
+          replacement.postMessage('repair-same-build')
+        }
+        await new Promise(resolve => setTimeout(resolve, 25))
+      }
+      return false
+    }
+
+    if (await waitForActivation()) return true
+    // A valid but truncated script can activate without handling requests.
+    // Retry on a subsequent online visit, never displacing a different build.
+    const broken = registration.active
+    if (active !== script || broken?.scriptURL !== script || !navigator.onLine) return false
+    if (!registration.waiting && !registration.installing) await registration.update()
+    return waitForActivation(broken)
+  }
+
+  let timer: number | undefined
+  try {
+    const confirmed = await Promise.race([
+      confirmWorker(),
+      new Promise<false>(resolve => { timer = window.setTimeout(() => resolve(false), 4000) }),
+    ])
+    return confirmed && await complete()
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+export function OfflineStatus() {
+  const [message, setMessage] = useState('')
+  useEffect(() => {
+    let mounted = true
+    prepare().catch(() => false).then(ready => {
+      if (mounted) setMessage(ready ? 'Готово к работе без сети' : 'Офлайн-режим пока недоступен')
+    })
+    return () => { mounted = false }
+  }, [])
+
+  return (
+    <>
+      <link rel="manifest" href="/manifest.webmanifest" />
+      <small aria-live="polite" style={{
+        display: 'block', marginTop: '1rem', minHeight: '2lh', overflowWrap: 'anywhere',
+      }}>
+        {message}
+      </small>
+    </>
+  )
+}
