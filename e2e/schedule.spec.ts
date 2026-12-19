@@ -1,11 +1,19 @@
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import type { Calibration, Profile, Session, SetLog } from '../src/storage/workoutRepository'
 import type { ScheduleRevision, ScheduleSlot } from '../src/workout/schedule'
 
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
 const at = (page: Page, iso: string) => page.clock.setFixedTime(new Date(iso))
 
-const ready = (page: Page) => expect(button(page, 'Изменить расписание')).toBeVisible()
+// IndexedDB updates often finish between Playwright's default assertion retries.
+async function expectVisible(locator: Locator) {
+  await expect.poll(() => locator.isVisible(), {
+    intervals: [5, 10],
+    message: `Expected visible: ${locator}`,
+  }).toBe(true)
+}
+
+const ready = (page: Page) => expectVisible(button(page, 'Изменить расписание'))
 
 // Snapshot only the shared UI setup. Every test keeps its own fresh browser context.
 function prepared<T, A extends unknown[]>(setup: (page: Page, ...args: A) => Promise<T>) {
@@ -52,6 +60,7 @@ async function read(page: Page) {
 async function setup(page: Page, iso = '2026-12-07T15:00Z') {
   await at(page, iso)
   await page.goto('/')
+  await expectVisible(button(page, 'Настроить профиль'))
   await button(page, 'Настроить профиль').click()
 }
 
@@ -61,7 +70,10 @@ async function save(page: Page) {
 }
 
 async function begin(page: Page) {
-  for (const name of ['Начать', 'Готов', 'Разминка выполнена']) await button(page, name).click()
+  for (const name of ['Начать', 'Готов', 'Разминка выполнена']) {
+    await expectVisible(button(page, name))
+    await button(page, name).click()
+  }
   await expect(page.getByRole('spinbutton')).toBeVisible()
 }
 
@@ -647,7 +659,7 @@ async function recordManual(page: Page, plannedAt: number, edit = false) {
   await page.getByRole('checkbox').check()
   await button(page, 'Проверить запись').click()
   await button(page, 'Подтвердить сохранение').click()
-  await expect(button(page, 'Исправить запись')).toBeVisible()
+  await expectVisible(button(page, 'Исправить запись'))
   return page.url()
 }
 
@@ -702,7 +714,7 @@ test('corrections recompute the linked result and daily award, a missed day chan
     await button(page, 'Подтвердить подход').click()
   }
   await button(page, 'Сохранить итог').click()
-  await expect(button(page, 'Исправить запись')).toBeVisible()
+  await expectVisible(button(page, 'Исправить запись'))
   const { sessions: [session], slots: [slot] } = await read(page)
   expect(slot).toMatchObject({ status: 'completed', linkedSessionId: session.id })
   await expect(page.getByText(/40 XP/)).toBeVisible()
@@ -747,7 +759,7 @@ async function removeResult(page: Page, url: string) {
   await page.goto(url)
   await button(page, 'Удалить тренировку').click()
   await button(page, 'Подтвердить удаление').click()
-  await expect(page.getByText('История тренировок пока пуста.')).toBeVisible()
+  await expectVisible(page.getByText('История тренировок пока пуста.'))
   await page.goto('/')
   await page.reload()
   await ready(page)
@@ -1020,7 +1032,7 @@ for (const [fromTokyo, shorter] of [[true, false], [true, true], [false, false]]
       const startedAt = Date.parse(`2026-12-07T${time}Z`)
       await recordManual(page, startedAt, i > 0)
       await page.reload()
-      await expect(button(page, 'Исправить запись')).toBeVisible()
+      await expectVisible(button(page, 'Исправить запись'))
       const { sessions, slots } = await read(page)
       const linked = fromTokyo && time === '14:59'
       expect.soft(sessions).toMatchObject([{ startedAt, localDate: '2026-12-07', slotId: linked ? original.id : null }])
