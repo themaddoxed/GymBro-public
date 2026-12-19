@@ -94,7 +94,7 @@ test('fatigue replaces extras with two sets, then pain takes precedence over rec
   await page.reload()
   await expect(page.getByText('Время для восстановления')).toBeVisible()
   await at(page, last + recovery)
-  await expect(button(page, 'Начать')).toBeVisible()
+  await expect.poll(() => button(page, 'Начать').isVisible(), { intervals: [20] }).toBe(true)
 })
 
 for (const accept of [true, false]) {
@@ -153,7 +153,7 @@ test('cancelled early finish only counts effort selected again for the completed
     time += recovery
     await at(page, time)
   }
-  await expect(page.getByText('5 подходов по 1 повторению')).toBeVisible()
+  await expect.poll(() => page.getByText('5 подходов по 1 повторению').isVisible(), { intervals: [20] }).toBe(true)
   await expect(button(page, 'Начать')).toBeEnabled()
 })
 
@@ -168,7 +168,7 @@ test('explicit form and effort produce an increase and the short option uses the
     time += recovery
     await at(page, time)
   }
-  await expect(page.getByText(/Предлагаем — 2 · 1 · 1 · 1 · 1/)).toBeVisible()
+  await expect.poll(() => page.getByText(/Предлагаем — 2 · 1 · 1 · 1 · 1/).isVisible(), { intervals: [20] }).toBe(true)
   const { logs, feedback } = await read(page)
   expect(logs.filter(log => log.formConfirmed)).toHaveLength(10)
   expect(feedback).toMatchObject([{ mainBlockEffort: 'easy' }, { mainBlockEffort: 'easy' }])
