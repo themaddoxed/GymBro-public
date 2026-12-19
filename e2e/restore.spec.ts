@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
 import { buildBackup } from '../src/storage/backup'
 import { maxBackupBytes, type Backup } from '../src/storage/validateBackup'
-import { createInitialProfile } from '../src/workout/stageA'
+import { createInitialProfile, pullUpId } from '../src/workout/stageA'
 
 const now = Date.parse('2026-12-07T15:00Z')
 const button = (page: Page, name: string) => page.getByRole('button', { name, exact: true })
@@ -121,6 +121,84 @@ test('round trip preserves moved slots, zero, skips, links, XP, record and weekl
     await expect(page.getByRole('list', { name: 'История тренировок' }).getByRole('listitem')).toHaveCount(1)
     await page.goto('/')
   }
+})
+
+test('upgrading a database with pain from a deleted workout preserves restrictions and other history', async ({ page }) => {
+  await setup(page)
+  await partial(page)
+  const history = await download(page)
+  const pain = {
+    id: crypto.randomUUID(), profileId: history.profiles[0].id, checkedAt: now,
+    readiness: 'pain' as const, painExerciseIds: [pullUpId], resolvedPainEventIds: [],
+  }
+  // Reproduce the old local store after deletion, before the upgraded app reads it.
+  const orphan = { ...pain, sessionId: crypto.randomUUID() }
+  await page.evaluate(event => new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open('gymbro')
+    request.onerror = () => reject(request.error)
+    request.onsuccess = () => {
+      const db = request.result
+      const tx = db.transaction('readinessChecks', 'readwrite')
+      tx.oncomplete = () => resolve()
+      tx.onabort = () => reject(tx.error)
+      tx.objectStore('readinessChecks').add(event)
+      db.close()
+    }
+  }), orphan)
+  await page.reload()
+  const restrictions = page.getByRole('list', { name: 'Активные отметки боли' })
+  await expect(restrictions).toContainText('Подтягивания')
+  const before = await snapshot(page)
+  expect(before.readinessChecks).toContainEqual(orphan)
+  const copy = await download(page)
+  expect(await snapshot(page)).toEqual(before)
+  expect(copy).toEqual({ ...history, readinessChecks: before.readinessChecks.map(row => row.id === pain.id ? pain : row) })
+
+  await upload(page, { ...copy, readinessChecks: before.readinessChecks })
+  await expect(page.getByRole('alert').filter({ hasText: /структура/ })).toBeVisible()
+  await expect(button(page, restore)).toHaveCount(0)
+  expect(await snapshot(page)).toEqual(before)
+  await click(page, 'Сбросить все данные')
+  await commit(page, reset)
+  await expect(button(page, 'Настроить профиль')).toBeVisible()
+  await upload(page, copy)
+  await commit(page, restore)
+  await expect(restrictions).toContainText('Подтягивания')
+  expect(await download(page)).toEqual(copy)
+})
+
+test('rejects unconfirmed open control results before replacement and restores a valid attempt', async ({ page }) => {
+  await setup(page)
+  await page.clock.setFixedTime(now + 14 * 86_400_000)
+  await page.reload()
+  await click(page, 'Пройти контрольный тест', 'Готов', 'Разминка выполнена')
+  await page.getByRole('spinbutton').fill('3')
+  await page.getByLabel('Подтверждаю технику подтягиваний').check()
+  await click(page, 'Подтвердить подход')
+  await expect(page.getByLabel(/Как дались подтягивания/)).toBeVisible()
+  const valid = await download(page)
+  expect(valid.sessions).toMatchObject([{ mode: 'test', status: 'active', phase: 'feedback' }])
+  expect(valid.setLogs).toMatchObject([{ actualReps: 3, formConfirmed: true }])
+  const before = await snapshot(page)
+  const invalid = structuredClone(valid)
+  invalid.setLogs[0].formConfirmed = false
+  await upload(page, invalid)
+  await expect(page.getByRole('alert').filter({ hasText: /структура/ })).toBeVisible()
+  await expect(button(page, restore)).toHaveCount(0)
+  expect(await snapshot(page)).toEqual(before)
+
+  await upload(page, valid)
+  await commit(page, restore)
+  await expect(page.getByText('Тренировка на паузе')).toBeVisible()
+  await click(page, 'Продолжить здесь', 'Продолжить тренировку')
+  await page.getByLabel(/Как дались подтягивания/).selectOption('hard')
+  await click(page, 'Сохранить итог')
+  await expect(page.getByText(/· Контрольный тест/)).toBeVisible()
+  await page.getByRole('link', { name: 'Вернуться на сегодня' }).click()
+  const restored = await download(page)
+  expect(restored.setLogs).toEqual(valid.setLogs)
+  expect(restored.calibrations.find(item => item.id === restored.profiles[0].currentCalibrationId))
+    .toMatchObject({ sourceSessionId: valid.sessions[0].id, maxReps: 3 })
 })
 
 test('rejects invalid files and accepts both inclusive boundaries without modifying a populated database', async ({ page }) => {

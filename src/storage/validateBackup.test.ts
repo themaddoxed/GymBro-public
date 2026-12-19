@@ -1,9 +1,11 @@
-import { expect, test } from 'vitest'
+import { expect, test, vi } from 'vitest'
 import { campaign } from '../workout/campaign'
+import { testSnapshot } from '../workout/controlTest'
 import { manualWorkout } from '../workout/history'
 import { createInitialProfile, pullUpId } from '../workout/stageA'
 import { buildBackup } from './backup'
 import { BackupError, maxBackupBytes, readBackup, validateBackup, type Backup } from './validateBackup'
+import { WorkoutDatabase, WorkoutRepository } from './workoutRepository'
 
 function sample() {
   const { profile, calibration } = createInitialProfile({
@@ -110,4 +112,104 @@ test('keeps a historical invalidated decision but requires live evidence for the
   expect(() => validateBackup(buildBackup(data))).toThrow(BackupError)
   data.recommendations[0].basedOnSessionIds = [data.sessions[0].id]
   expect(validateBackup(buildBackup(data)).plans[0].mainSets).toEqual([2, 2, 2, 1, 1])
+})
+
+test('export detaches only obsolete pain links and keeps history and resolutions intact', async () => {
+  const data = sample()
+  const pain = {
+    id: crypto.randomUUID(), profileId: data.profiles[0].id, readiness: 'pain' as const,
+    checkedAt: 1, painExerciseIds: [pullUpId], resolvedPainEventIds: [],
+  }
+  const linked = { ...pain, id: crypto.randomUUID(), sessionId: data.sessions[0].id }
+  const resolution = {
+    id: crypto.randomUUID(), readiness: 'ready' as const, checkedAt: 2,
+    painExerciseIds: [], resolvedPainEventIds: [pain.id],
+  }
+  data.readinessChecks = [{ ...pain, sessionId: crypto.randomUUID() }, linked, resolution]
+  const before = structuredClone(data)
+  const exported = buildBackup(data)
+  expect(data).toEqual(before)
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  const restored = await readBackup(new Blob([JSON.stringify(exported)]))
+  expect(restored).toEqual({ ...before, exportedAt: exported.exportedAt, readinessChecks: [pain, linked, resolution] })
+})
+
+function openTest(paused = false) {
+  const data = sample()
+  const session = data.sessions[0]
+  session.mode = 'test'
+  session.readinessCheckId = crypto.randomUUID()
+  data.readinessChecks.push({
+    id: session.readinessCheckId, checkedAt: 0, readiness: 'ready', painExerciseIds: [], resolvedPainEventIds: [],
+  })
+  session.planSnapshot = testSnapshot(data.calibrations[0], session.id)
+  session.phase = 'feedback'
+  session.status = paused ? 'paused' : 'active'
+  if (paused) session.pauseIntervals = [{ startedAt: 2, endedAt: null }]
+  session.endedAt = null
+  const { restAfter, ...set } = session.planSnapshot.sets[0]
+  data.setLogs = [{
+    ...set, sessionId: session.id, actualReps: 3, actualSeconds: null, status: 'done',
+    attempted: true, performedAt: 0, savedAt: 1, formConfirmed: true,
+  }]
+  return data
+}
+
+test.each([false, true])('open control results require confirmed positive reps but permit zero (paused=%s)', paused => {
+  const data = openTest(paused)
+  expect(validateBackup(data)).toEqual(data)
+  data.setLogs[0].formConfirmed = false
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  data.setLogs[0].actualReps = 0
+  expect(validateBackup(data)).toEqual(data)
+})
+
+test('replacement rejects an invalid open attempt before opening a database transaction', async () => {
+  const data = openTest()
+  data.setLogs[0].formConfirmed = false
+  const repository = new WorkoutRepository()
+  const transaction = vi.spyOn(WorkoutDatabase.prototype, 'transaction')
+  try {
+    await expect(repository.replaceData(data, null)).rejects.toThrow(BackupError)
+    expect(transaction).not.toHaveBeenCalled()
+  } finally {
+    transaction.mockRestore()
+    repository.close()
+  }
+})
+
+test.each(['pending', 'skipped'] as const)('rejects a %s control log at feedback', status => {
+  const data = openTest()
+  Object.assign(data.setLogs[0], { status, attempted: false, actualReps: null, performedAt: null, formConfirmed: false })
+  expect(() => validateBackup(data)).toThrow(BackupError)
+})
+
+test('an open test without a result can reach feedback when pain stopped the attempt', () => {
+  const data = openTest(true)
+  const session = data.sessions[0]
+  data.setLogs = []
+  expect(() => validateBackup(data)).toThrow(BackupError)
+  data.readinessChecks.push({
+    id: crypto.randomUUID(), profileId: session.profileId, sessionId: session.id, checkedAt: 2,
+    readiness: 'pain', painExerciseIds: [pullUpId], resolvedPainEventIds: [],
+  })
+  data.feedback.push({
+    sessionId: session.id, pain: true, painExerciseIds: [pullUpId], earlyFinishReason: 'pain',
+    mainBlockEffort: 'unknown', userNote: '',
+  })
+  expect(validateBackup(data)).toEqual(data)
+})
+
+test('a single control attempt has warmup and set phases but no rest', () => {
+  const data = openTest()
+  const session = data.sessions[0]
+  session.currentSetId = session.planSnapshot.sets[0].id
+  data.setLogs = []
+  session.phase = 'warmup'
+  expect(validateBackup(data)).toEqual(data)
+  session.phase = 'set'
+  expect(validateBackup(data)).toEqual(data)
+  session.phase = 'rest'
+  data.timers.push({ sessionId: session.id, restStartedAt: 1, restEndsAt: 2, extensionSeconds: 0 })
+  expect(() => validateBackup(data)).toThrow(BackupError)
 })

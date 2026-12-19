@@ -142,7 +142,7 @@ function checkLinks(data: Backup) {
   const versions = unique(data.scheduleRevisions, item => item.id)
   const timers = unique(data.timers, item => item.sessionId)
   const logs = unique(data.setLogs, item => item.id)
-  unique(data.feedback, item => item.sessionId)
+  const feedback = unique(data.feedback, item => item.sessionId)
   unique(data.recommendations, item => item.id)
   unique(data.scheduleRevisions, item => String(item.revision))
   unique(data.setLogs, item => JSON.stringify([item.sessionId, item.exerciseId, item.ordinal]))
@@ -269,6 +269,16 @@ function checkLinks(data: Backup) {
     if (phase !== 'summary') {
       check(!open)
       open = true
+      if (session.mode === 'test') {
+        check(phase !== 'rest')
+        if (phase === 'feedback' && !sets.length) {
+          // Pain can stop the only planned set before an attempt is recorded.
+          const report = feedback.get(session.id)
+          check(report?.pain && report.painExerciseIds.includes(pullUpId) &&
+            data.readinessChecks.some(event => event.sessionId === session.id && event.painExerciseIds.includes(pullUpId)))
+        } else if (phase === 'feedback') check(sets.length === 1 && isControlResult(sets[0]))
+        else check(!sets.length || (phase === 'set' && sets[0].status === 'pending'))
+      }
     } else if (session.mode === 'test') {
       check(status === 'completed' ? sets.length === 1 && isControlResult(sets[0]) : status === 'abandoned' && !sets.length)
     } else if (session.mode === 'manual') check(status === 'completed' && sets.length && sets.every(set => set.attempted))

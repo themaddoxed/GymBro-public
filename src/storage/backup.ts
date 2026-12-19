@@ -10,6 +10,13 @@ export async function exportBackup(repository: Pick<WorkoutRepository, 'readBack
 }
 
 export function buildBackup(data: Awaited<ReturnType<WorkoutRepository['readBackupData']>>) {
+  // Older versions kept the optional workout link after deletion. Repair only the exported copy.
+  const sessionIds = new Set(data.sessions.map(session => session.id))
+  const readinessChecks: typeof data.readinessChecks = data.readinessChecks.map(check => {
+    if (check.readiness !== 'pain' || !check.sessionId || sessionIds.has(check.sessionId)) return check
+    const { sessionId, ...event } = check
+    return event
+  })
   // Keep the prescription even when no session has used the latest plan yet.
   const plans = data.profiles.flatMap(profile => {
     const calibration = data.calibrations.find(item => item.id === profile.currentCalibrationId)
@@ -28,6 +35,7 @@ export function buildBackup(data: Awaited<ReturnType<WorkoutRepository['readBack
   })
   return {
     ...data,
+    readinessChecks,
     schemaVersion: 1,
     appVersion: manifest.version,
     catalogVersion,
