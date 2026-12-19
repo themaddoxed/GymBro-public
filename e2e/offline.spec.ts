@@ -32,6 +32,60 @@ test('retries an empty cached module before reporting offline readiness', async 
   await expect(reopened.locator('main details svg')).toHaveCount(8)
 })
 
+for (const mode of ['partial', 'same-size corrupt']) {
+  test('rejects a ' + mode + ' module and retries after closing the tab', async ({ page, context }) => {
+    await page.route('**/assets/index-*.js', async route => {
+      if (route.request().resourceType() !== 'fetch') return route.continue()
+      const bytes = await (await route.fetch()).body()
+      expect(bytes.length).toBeGreaterThan(1024)
+      const body = mode === 'partial' ? bytes.subarray(0, 1024) : bytes.fill(0, 0, 1024)
+      await route.fulfill({ status: 200, contentType: 'text/javascript', body })
+    })
+    await page.goto('/')
+    await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+    await expect(page.getByText(ready)).toHaveCount(0)
+    expect(await page.evaluate(async () => !!(await caches.match(document.querySelector('script')!.src)))).toBe(false)
+    await page.close()
+
+    const retry = await context.newPage()
+    await retry.goto('/exercises')
+    await expect(retry.getByText(ready)).toBeVisible()
+    await retry.close()
+    await context.setOffline(true)
+    const reopened = await context.newPage()
+    expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+    await expect(reopened.getByText(ready)).toBeVisible()
+    await expect(reopened.locator('main details svg')).toHaveCount(8)
+  })
+}
+
+test('repairs a corrupt cached entry online before reopening offline', async ({ page, context }) => {
+  await page.goto('/')
+  await expect(page.getByText(ready)).toBeVisible()
+  const src = await page.evaluate(async () => {
+    const url = document.querySelector('script')!.src
+    const cache = await caches.open((await caches.keys())[0])
+    const bytes = new Uint8Array(await (await cache.match(url))!.arrayBuffer())
+    bytes.fill(0, 0, 1024) // Same size and media type, different content.
+    await cache.put(url, new Response(bytes, { headers: { 'Content-Type': 'text/javascript' } }))
+    return url
+  })
+  await page.close()
+
+  const retry = await context.newPage()
+  const moduleResponse = retry.waitForResponse(src)
+  await retry.goto('/exercises')
+  expect((await moduleResponse).fromServiceWorker()).toBe(true)
+  await expect(retry.locator('main details svg')).toHaveCount(8)
+  await expect(retry.getByText(ready)).toBeVisible()
+  await retry.close()
+  await context.setOffline(true)
+  const reopened = await context.newPage()
+  expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+  await expect(reopened.getByText(ready)).toBeVisible()
+  await expect(reopened.locator('main details svg')).toHaveCount(8)
+})
+
 for (const mode of ['truncated HTML', 'text/plain']) {
   test('rejects ' + mode + ' during warmup and recovers offline', async ({ page, context }) => {
     await page.route('/', async route => {
