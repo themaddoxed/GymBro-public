@@ -1,3 +1,5 @@
+import { liveQuery } from 'dexie'
+import { WorkoutDatabase } from './storage/workoutDatabase'
 import { useEffect, useState } from 'react'
 
 async function checksum(body: ArrayBuffer) {
@@ -29,6 +31,27 @@ function verifyAsset(path: string, digest: string) {
     link.onerror = () => resolve(false)
     document.head.append(link)
   })
+}
+
+// Subscribe only for a same-build repair. A workout may outlast the bounded
+// readiness check. Retry after it ends, without reloading either document.
+function scheduleRepair(worker: ServiceWorker, signal: AbortSignal) {
+  if (signal.aborted) return
+  const db = new WorkoutDatabase('gymbro')
+  const subscription = liveQuery(() => db.sessions.orderBy('openProfileId').count()).subscribe({
+    next(count) {
+      if (!count && worker.state === 'installed') worker.postMessage('repair-same-build')
+    },
+    error: stop,
+  })
+  function stop() {
+    subscription.unsubscribe()
+    db.close()
+    signal.removeEventListener('abort', stop)
+    worker.removeEventListener('statechange', stop)
+  }
+  signal.addEventListener('abort', stop)
+  worker.addEventListener('statechange', stop)
 }
 
 async function prepare(signal: AbortSignal, invalidate: () => void) {
@@ -147,16 +170,9 @@ async function prepare(signal: AbortSignal, invalidate: () => void) {
     }
 
     async function waitForActivation(previous?: ServiceWorker) {
-      let requested: ServiceWorker | undefined
       for (let i = 0; i < 60; i++) {
         const worker = registration.active
         if (worker && worker !== previous && worker.state === 'activated') return probe().catch(() => false as const)
-        const replacement = registration.waiting
-        if (previous && replacement?.scriptURL === script && replacement !== requested
-          && registration.active === previous) {
-          requested = replacement
-          replacement.postMessage('repair-same-build')
-        }
         await new Promise(resolve => setTimeout(resolve, 25))
       }
       return false
@@ -168,7 +184,23 @@ async function prepare(signal: AbortSignal, invalidate: () => void) {
     // Retry on a subsequent online visit, never displacing a different build.
     const broken = registration.active
     if (active !== script || broken?.scriptURL !== script || !navigator.onLine) return false
-    if (!registration.waiting && !registration.installing) await registration.update()
+    // The tab that initiated the update may close before the workout ends.
+    // Every client that failed its own probe can observe the replacement.
+    function observeRepair() {
+      const replacement = registration.installing ?? registration.waiting
+      if (replacement?.scriptURL !== script || registration.active !== broken) return
+      function installed() {
+        if (replacement?.state === 'installed' && registration.active === broken) {
+          scheduleRepair(replacement, signal)
+        }
+      }
+      if (replacement.state === 'installing') {
+        replacement.addEventListener('statechange', installed, { once: true, signal })
+      } else installed()
+    }
+    registration.addEventListener('updatefound', observeRepair, { signal })
+    if (registration.waiting || registration.installing) observeRepair()
+    else await registration.update()
     return waitForActivation(broken)
   }
 
@@ -187,13 +219,27 @@ async function prepare(signal: AbortSignal, invalidate: () => void) {
 export function OfflineStatus() {
   const [message, setMessage] = useState('')
   useEffect(() => {
-    const lifecycle = new AbortController()
-    const unavailable = () => setMessage('Офлайн-режим пока недоступен')
-    prepare(lifecycle.signal, unavailable).catch(() => false).then(ready => {
-      if (lifecycle.signal.aborted) return
-      if (ready) setMessage('Готово к работе без сети')
-      else unavailable()
-    })
+    let lifecycle: AbortController
+    function check() {
+      lifecycle?.abort()
+      lifecycle = new AbortController()
+      const { signal } = lifecycle
+      const unavailable = () => setMessage('Офлайн-режим пока недоступен')
+      const previous = navigator.serviceWorker?.controller
+      prepare(signal, unavailable).catch(() => false).then(ready => {
+        if (signal.aborted) return
+        if (ready) setMessage('Готово к работе без сети')
+        else {
+          unavailable()
+          // A deferred repair must pass the full probe again after activation.
+          if (previous) {
+            if (navigator.serviceWorker.controller !== previous) check()
+            else navigator.serviceWorker.addEventListener('controllerchange', check, { once: true, signal })
+          }
+        }
+      })
+    }
+    check()
     return () => lifecycle.abort()
   }, [])
 

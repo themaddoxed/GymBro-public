@@ -62,8 +62,50 @@ self.addEventListener('fetch', event => {
 // The first online page needs control to exercise the real fetch path.
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))
 
+// Check at delivery, even if the requesting tab has closed. A read transaction
+// on sessions serializes with startSession in every tab. Keep it alive until
+// the browser accepts activation, so a new workout cannot start in between.
+function repairWhenIdle() {
+  return new Promise((resolve, reject) => {
+    const open = indexedDB.open('gymbro')
+    open.onupgradeneeded = () => open.transaction.abort()
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => {
+      const db = open.result
+      try {
+        const tx = db.transaction('sessions')
+        tx.onabort = () => reject(tx.error)
+        tx.oncomplete = resolve
+        const sessions = tx.objectStore('sessions').index('openProfileId')
+        const check = sessions.count()
+        check.onsuccess = () => {
+          const previous = self.registration.active
+          if (check.result || previous?.scriptURL !== self.location.href
+            || self.registration.waiting?.scriptURL !== self.location.href) return
+          let pending = true
+          const deadline = performance.now() + 1500
+          function hold() {
+            if (pending && performance.now() < deadline) sessions.count().onsuccess = hold
+          }
+          hold()
+          self.skipWaiting().then(() => {
+            const active = self.registration.active
+            if (active && active !== previous && active.state === 'activating') {
+              active.addEventListener('statechange', () => { pending = false }, { once: true })
+            } else pending = false
+          }, () => { pending = false })
+        }
+      } catch (error) {
+        reject(error)
+      } finally {
+        db.close()
+      }
+    }
+  })
+}
+
 self.addEventListener('message', event => {
   if (event.data === 'repair-same-build' && self.registration.active?.scriptURL === self.location.href) {
-    event.waitUntil(self.skipWaiting())
+    event.waitUntil(repairWhenIdle())
   }
 })

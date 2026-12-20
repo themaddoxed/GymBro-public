@@ -4,9 +4,11 @@ import { chromium, expect, test } from '@playwright/test'
 const ready = 'Готово к работе без сети'
 
 for (const mode of ['prefix', 'comment', 'installing']) {
-  const cases = mode === 'installing' ? ['update'] : ['initial', 'update']
+  const cases = mode === 'installing' ? ['update'] : ['initial', 'update', mode === 'prefix' ? 'race' : 'set']
   for (const phase of cases) {
-    const title = phase === 'initial'
+    const workout = phase === 'set' || phase === 'race'
+    const title = workout ? 'defers repair from another tab during a workout: ' + phase
+      : phase === 'initial'
       ? 'recovers from a ' + mode + ' worker without a fetch handler'
       : 'withdraws readiness for a broken ' + mode + ' update and recovers online'
     test(title, async ({ page, context, baseURL }) => {
@@ -18,7 +20,7 @@ for (const mode of ['prefix', 'comment', 'installing']) {
         : "self.addEventListener('install', event => event.waitUntil(fetch('/install-gate')))"
       let release!: () => void
       const gate = new Promise<void>(resolve => { release = resolve })
-      let damaged = phase === 'initial'
+      let damaged = phase !== 'update'
       let served = 0
       const server = createServer((request, response) => {
         if (request.url === '/install-gate') {
@@ -28,7 +30,8 @@ for (const mode of ['prefix', 'comment', 'installing']) {
         if (request.url?.startsWith('/sw.js?')) {
           response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' })
           served++
-          response.end(damaged ? broken : full)
+          if (!damaged && phase === 'race') void gate.then(() => response.end(full))
+          else response.end(damaged ? broken : full)
           return
         }
         get(baseURL + request.url!, upstream => {
@@ -43,7 +46,67 @@ for (const mode of ['prefix', 'comment', 'installing']) {
         const origin = 'http://127.0.0.1:' + address.port
         const unavailable = 'Офлайн-режим пока недоступен'
         let retry = page
-        if (phase === 'initial') {
+        if (workout) {
+          const start = Date.UTC(2026, 11, 2, 12)
+          await page.goto(origin)
+          await expect(page.getByText(unavailable)).toBeVisible()
+          await page.reload()
+          await expect(page.getByText(unavailable)).toBeVisible()
+          expect(served).toBeGreaterThan(0)
+          expect(await page.evaluate(() => navigator.serviceWorker.controller?.state)).toBe('activated')
+          await page.clock.setFixedTime(start)
+          const original = await page.evaluateHandle(() => {
+            const state = { controller: navigator.serviceWorker.controller, changes: 0 }
+            navigator.serviceWorker.addEventListener('controllerchange', () => state.changes++)
+            return state
+          })
+          const check = () => page.evaluate(({ controller, changes }) =>
+            controller?.state === 'activated' && navigator.serviceWorker.controller === controller && changes === 0,
+          original)
+          const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
+          for (const name of ['Настроить профиль', 'Сохранить профиль', 'Начать']) await click(name)
+          const other = await context.newPage()
+          const before = served
+          damaged = false
+          if (phase === 'race') {
+            await other.goto(origin + '/exercises')
+            await expect.poll(() => served).toBeGreaterThan(before)
+          }
+          await click('Готов')
+          if (phase === 'race') release()
+          await click('Разминка выполнена')
+          await page.getByRole('spinbutton').fill('1')
+          if (phase === 'set') await other.goto(origin + '/exercises')
+          await expect(other.getByText(unavailable)).toBeVisible()
+          await expect.poll(() => page.evaluate(async () =>
+            (await navigator.serviceWorker.ready).waiting?.state
+          )).toBe('installed')
+          if (phase === 'race') await other.close()
+          await expect(page.getByRole('spinbutton')).toHaveValue('1')
+          for (let set = 1; set <= 5; set++) {
+            if (set > 1) await page.getByRole('spinbutton').fill('1')
+            expect(await check()).toBe(true)
+            await click('Подтвердить подход')
+            if (set < 5) {
+              await expect(page.getByRole('timer')).toHaveText('2:00')
+              await page.clock.setFixedTime(start + set * 120_000)
+              await click('Можно начинать')
+            }
+          }
+          expect(await check()).toBe(true)
+          await click('Сохранить итог')
+          await expect(page.getByText('Всего повторений: 5')).toBeVisible()
+          if (!other.isClosed()) await expect(other.getByText(ready)).toBeVisible()
+          await expect(page.getByText(ready)).toBeVisible()
+          const result = page.url()
+          if (!other.isClosed()) await other.close()
+          await page.close()
+          await context.setOffline(true)
+          retry = await context.newPage()
+          expect((await retry.goto(result))?.fromServiceWorker()).toBe(true)
+          await expect(retry.getByRole('list', { name: 'Результаты подходов' }).locator('strong'))
+            .toHaveText(['1', '1', '1', '1', '1'])
+        } else if (phase === 'initial') {
           await page.goto(origin)
           await expect(page.getByText(unavailable)).toBeVisible()
           await expect(page.getByText(ready)).toHaveCount(0)
