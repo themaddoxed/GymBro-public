@@ -463,9 +463,12 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     if (!ending && phase === 'warmup') return (
       <>
         {session.mode === 'test' && <strong>Контрольный тест · один подход после разминки</strong>}
-        <h2>{warmup.nameRu}</h2>
-        <p>{warmup.instructionsRu}</p>
-        <p>Всего повторений: {total}</p>
+        <div className="entry-heading">
+          <h2>{warmup.nameRu}</h2>
+          <EntryIcon kind="warmup" />
+        </div>
+        <p className="instructions">{warmup.instructionsRu}</p>
+        <p className="entry-strip">Всего повторений: {total}</p>
         <button type="button" disabled={blocked} onClick={enterSet}>Разминка выполнена</button>
         {session.mode === 'test' && finishEarlyButton()}
       </>
@@ -606,13 +609,16 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     })
     if (selected && choice?.tired) return (
       <>
-        <h2 ref={choiceHeading} tabIndex={-1}>Хотите отдохнуть?</h2>
+        <div className="entry-heading">
+          <h2 ref={choiceHeading} tabIndex={-1}>Хотите отдохнуть?</h2>
+          <EntryIcon kind="rest" />
+        </div>
         <p>При выборе отдыха сохраним отметку «Устал». Тренировка не начнётся.</p>
         <button type="button" disabled={busy} onClick={confirmRest}>Отдохнуть</button>
         {planComparison && restrictions.length === 0 && <>
           <p>Для короткой тренировки на 5–7 минут выберите план. После разминки выполните первые два подхода.</p>
           {planComparison}
-          <button type="button" disabled={busy} onClick={() => choosePlan(true)}>Принять предложенный план</button>
+          <button type="button" className="secondary" disabled={busy} onClick={() => choosePlan(true)}>Принять предложенный план</button>
           <button type="button" className="secondary" disabled={busy}
             onClick={() => choosePlan(false)}>Оставить прежний план</button>
         </>}
@@ -626,7 +632,10 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     )
     if (selected && choice) return (
       <>
-        <h2 ref={choiceHeading} tabIndex={-1}>Как вы себя чувствуете?</h2>
+        <div className="entry-heading">
+          <h2 ref={choiceHeading} tabIndex={-1}>Как вы себя чувствуете?</h2>
+          <EntryIcon kind="readiness" />
+        </div>
         {template === 'test' ? (
           <p>Контрольный тест заменит обычные подходы. После разминки выполните один подход до последнего чистого повторения. Не нужно пробовать до отказа.</p>
         ) : template === 'quick' ? quick : template === 'withExtras' ? (
@@ -689,24 +698,33 @@ function TodayFlow({ repository, ...initial }: TodayData) {
     }
     return (
       <>
-        <h2>Подтягивания</h2>
-        <p>Для тренировки нужен турник.</p>
-        {plan.sets.every(n => n === plan.sets[0])
-          ? <p>{plan.sets.length} подходов по {plan.sets[0]} {plan.sets[0] === 1 ? 'повторению' : 'повторения'}</p>
-          : <p>Повторения по подходам — {plan.sets.join(' · ')}</p>}
-        <p>Отдых между подходами: {plan.restSeconds} секунд</p>
+        <div className="entry-heading">
+          <div>
+            <h2 className="exercise-title">Подтягивания</h2>
+            <p>Для тренировки нужен турник.</p>
+          </div>
+          <EntryIcon kind="strength" />
+        </div>
+        <div className="entry-strip">
+          {plan.sets.every(n => n === plan.sets[0])
+            ? <p>{plan.sets.length} подходов по {plan.sets[0]} {plan.sets[0] === 1 ? 'повторению' : 'повторения'}</p>
+            : <p>Повторения по подходам — {plan.sets.join(' · ')}</p>}
+          <p>Отдых между подходами: {plan.restSeconds} секунд</p>
+        </div>
         <strong id="main-plan">Без дополнительных упражнений</strong>
         <p>Длительность — {(plan.sets.length - 1) * plan.restSeconds / 60} мин отдыха плюс время на разминку и подходы.</p>
         <button type="button" aria-describedby="main-plan" onClick={() => askReadiness('main')}>Начать</button>
         {!extrasBlocked && (
-          <>
+          <div className="plan-option">
             <strong>15–25 минут с дополнениями</strong>
             <OptionalBlock />
             <button type="button" className="secondary" onClick={() => askReadiness('withExtras')}>Начать с дополнениями</button>
-          </>
+          </div>
         )}
-        {quick}
-        <button type="button" className="secondary" onClick={() => askReadiness('quick')}>Короткая тренировка</button>
+        <div className="plan-option">
+          {quick}
+          <button type="button" className="secondary" onClick={() => askReadiness('quick')}>Короткая тренировка</button>
+        </div>
         <p>{decision.reason}</p>
         <ProfileDetails profile={profile} calibration={calibration} />
       </>
@@ -753,6 +771,24 @@ function TodayFlow({ repository, ...initial }: TodayData) {
           onClick={() => run(() => refreshWorkout(workout.session.id), 'Не удалось обновить состояние тренировки.')}>Обновить состояние</button>
       )}
     </section>
+  )
+}
+
+function EntryIcon({ kind }: { kind: 'strength' | 'readiness' | 'rest' | 'warmup' }) {
+  return (
+    <svg className="entry-icon" data-kind={kind} aria-hidden="true" viewBox="0 0 64 64">
+      <circle cx="32" cy="32" r="28" strokeWidth="5" />
+      {kind === 'strength' && <path d="M17 29v6m4-10v14m4-17v20m0-10h14m0-10v20m4-17v14m4-10v6" />}
+      {kind === 'readiness' && <>
+        <path fill="currentColor" stroke="none" d="M32 46 19 33C10 22 24 13 32 23 40 13 54 22 45 33Z" />
+        <path stroke="var(--panel)" strokeWidth="2.5" d="M16 31h10l3-6 5 12 3-6h11" />
+      </>}
+      {kind === 'rest' && <path strokeWidth="2" fill="currentColor" d="M36 16 21 34h10l-3 14 15-19H33Z" />}
+      {kind === 'warmup' && <>
+        <circle cx="32" cy="21" r="4" />
+        <path d="M17 23q15 15 30 0M32 31v8m-8 8 8-8 8 8" />
+      </>}
+    </svg>
   )
 }
 
