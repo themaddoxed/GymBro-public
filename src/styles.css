@@ -352,6 +352,24 @@ summary::marker {
   background: var(--accent);
 }
 
+/* Move the icon above the title when its longest word needs the full row. */
+@container (width > 16rem) {
+  .entry-heading:has(.entry-icon[data-kind="warmup"]) {
+    display: flex;
+    flex-wrap: wrap-reverse;
+  }
+
+  .entry-heading h2:has(+ .entry-icon[data-kind="warmup"]) {
+    flex: 1 1 min-content;
+    overflow-wrap: break-word;
+  }
+
+  .entry-icon[data-kind="warmup"] {
+    flex: none;
+    width: min(25%, 68px);
+  }
+}
+
 @container (max-width: 16rem) {
   h1:has(+ .catalog), main:has(.workout-id) h1 {
     font-size: var(--title);
