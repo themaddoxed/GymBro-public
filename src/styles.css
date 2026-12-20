@@ -73,6 +73,10 @@ h1 {
   letter-spacing: -0.04em;
 }
 
+h1:has(+ .catalog), main:has(.workout-id) h1 {
+  font-size: clamp(var(--title), 16cqi, var(--hero));
+}
+
 h2, h3 {
   color: var(--accent);
   font-size: 1rem;
@@ -192,15 +196,19 @@ button:disabled {
 
 .entry-heading {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) min(25%, 68px);
+  grid-template-columns: minmax(0, 1fr);
   align-items: center;
   gap: 8px;
 }
 
 .entry-heading h2 {
   color: var(--text);
-  font-size: var(--title);
+  font-size: clamp(1rem, 12cqi, var(--title));
   letter-spacing: -0.035em;
+}
+
+.entry-heading h2:has(+ .entry-icon[data-kind="warmup"]) {
+  font-size: clamp(1rem, 11cqi, var(--title));
 }
 
 .exercise-title {
@@ -354,27 +362,23 @@ summary::marker {
 
 /* Move the icon above the title when its longest word needs the full row. */
 @container (width > 16rem) {
-  .entry-heading:has(.entry-icon[data-kind="warmup"]) {
+  .entry-heading {
     display: flex;
     flex-wrap: wrap-reverse;
   }
 
-  .entry-heading h2:has(+ .entry-icon[data-kind="warmup"]) {
+  .entry-heading > :first-child {
     flex: 1 1 min-content;
     overflow-wrap: break-word;
   }
 
-  .entry-icon[data-kind="warmup"] {
+  .entry-icon {
     flex: none;
     width: min(25%, 68px);
   }
 }
 
 @container (max-width: 16rem) {
-  h1:has(+ .catalog), main:has(.workout-id) h1 {
-    font-size: var(--title);
-  }
-
   .workout-card, .catalog details, .entry-strip, button {
     padding-inline: 8px;
   }
@@ -385,21 +389,9 @@ summary::marker {
     align-content: center;
   }
 
-  .entry-heading {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
   .entry-icon {
     width: 44px;
     grid-row: 1;
-  }
-
-  .entry-heading h2 {
-    font-size: 1rem;
-  }
-
-  .entry-heading .exercise-title {
-    font-size: clamp(1rem, 12cqi, var(--title));
   }
 
   .tabs a {
