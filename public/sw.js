@@ -59,13 +59,13 @@ self.addEventListener('fetch', event => {
   }
 })
 
-// The first online page needs control to exercise the real fetch path.
-self.addEventListener('activate', event => event.waitUntil(self.clients.claim()))
-
+// Automatic activation can happen while an uncontrolled first visit has
+// a workout open. Never claim clients on activation. Let that page request
+// control when idle, then check again here just like a waiting repair.
 // Check at delivery, even if the requesting tab has closed. A read transaction
 // on sessions serializes with startSession in every tab. Keep it alive until
 // the browser accepts activation, so a new workout cannot start in between.
-function repairWhenIdle() {
+function repairWhenIdle(claim) {
   return new Promise((resolve, reject) => {
     const open = indexedDB.open('gymbro')
     open.onupgradeneeded = () => open.transaction.abort()
@@ -80,14 +80,19 @@ function repairWhenIdle() {
         const check = sessions.count()
         check.onsuccess = () => {
           const previous = self.registration.active
-          if (check.result || previous?.scriptURL !== self.location.href
-            || self.registration.waiting?.scriptURL !== self.location.href) return
+          if (check.result || previous?.scriptURL !== self.location.href) return
+          if (claim ? previous.state !== 'activated'
+            : self.registration.waiting?.scriptURL !== self.location.href) return
           let pending = true
           const deadline = performance.now() + 1500
           function hold() {
             if (pending && performance.now() < deadline) sessions.count().onsuccess = hold
           }
           hold()
+          if (claim) {
+            self.clients.claim().finally(() => { pending = false }).catch(reject)
+            return
+          }
           self.skipWaiting().then(() => {
             const active = self.registration.active
             if (active && active !== previous && active.state === 'activating') {
@@ -105,7 +110,7 @@ function repairWhenIdle() {
 }
 
 self.addEventListener('message', event => {
-  if (event.data === 'repair-same-build' && self.registration.active?.scriptURL === self.location.href) {
-    event.waitUntil(repairWhenIdle())
+  if (event.data === 'repair-same-build' || event.data === 'claim-when-idle') {
+    event.waitUntil(repairWhenIdle(event.data === 'claim-when-idle'))
   }
 })

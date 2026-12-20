@@ -3,10 +3,14 @@ import { chromium, expect, test } from '@playwright/test'
 
 const ready = 'Готово к работе без сети'
 
-for (const mode of ['prefix', 'comment', 'installing']) {
-  const cases = mode === 'installing' ? ['update'] : ['initial', 'update', mode === 'prefix' ? 'race' : 'set']
+for (const mode of ['prefix', 'comment', 'installing', 'healthy']) {
+  const cases = mode === 'healthy' ? ['first install', 'late install']
+    : mode === 'installing' ? ['update']
+    : ['initial', 'update', mode === 'prefix' ? 'race' : 'set', 'first visit ' + mode]
   for (const phase of cases) {
-    const workout = phase === 'set' || phase === 'race'
+    const firstVisit = phase.startsWith('first visit')
+    const install = mode === 'healthy'
+    const workout = phase === 'set' || phase === 'race' || firstVisit || install
     const title = workout ? 'defers repair from another tab during a workout: ' + phase
       : phase === 'initial'
       ? 'recovers from a ' + mode + ' worker without a fetch handler'
@@ -20,7 +24,7 @@ for (const mode of ['prefix', 'comment', 'installing']) {
         : "self.addEventListener('install', event => event.waitUntil(fetch('/install-gate')))"
       let release!: () => void
       const gate = new Promise<void>(resolve => { release = resolve })
-      let damaged = phase !== 'update'
+      let damaged = phase !== 'update' && !install
       let served = 0
       const server = createServer((request, response) => {
         if (request.url === '/install-gate') {
@@ -30,7 +34,7 @@ for (const mode of ['prefix', 'comment', 'installing']) {
         if (request.url?.startsWith('/sw.js?')) {
           response.writeHead(200, { 'Content-Type': 'text/javascript', 'Cache-Control': 'no-store' })
           served++
-          if (!damaged && phase === 'race') void gate.then(() => response.end(full))
+          if (install || (!damaged && phase === 'race')) void gate.then(() => response.end(full))
           else response.end(damaged ? broken : full)
           return
         }
@@ -49,11 +53,14 @@ for (const mode of ['prefix', 'comment', 'installing']) {
         if (workout) {
           const start = Date.UTC(2026, 11, 2, 12)
           await page.goto(origin)
-          await expect(page.getByText(unavailable)).toBeVisible()
-          await page.reload()
-          await expect(page.getByText(unavailable)).toBeVisible()
-          expect(served).toBeGreaterThan(0)
-          expect(await page.evaluate(() => navigator.serviceWorker.controller?.state)).toBe('activated')
+          if (!install) await expect(page.getByText(unavailable)).toBeVisible()
+          if (!firstVisit && !install) {
+            await page.reload()
+            await expect(page.getByText(unavailable)).toBeVisible()
+          }
+          await expect.poll(() => served).toBeGreaterThan(0)
+          expect(await page.evaluate(() => navigator.serviceWorker.controller?.state ?? null))
+            .toBe(firstVisit || install ? null : 'activated')
           await page.clock.setFixedTime(start)
           const original = await page.evaluateHandle(() => {
             const state = { controller: navigator.serviceWorker.controller, changes: 0 }
@@ -61,7 +68,7 @@ for (const mode of ['prefix', 'comment', 'installing']) {
             return state
           })
           const check = () => page.evaluate(({ controller, changes }) =>
-            controller?.state === 'activated' && navigator.serviceWorker.controller === controller && changes === 0,
+            (!controller || controller.state === 'activated') && navigator.serviceWorker.controller === controller && changes === 0,
           original)
           const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
           for (const name of ['Настроить профиль', 'Сохранить профиль', 'Начать']) await click(name)
@@ -76,12 +83,25 @@ for (const mode of ['prefix', 'comment', 'installing']) {
           if (phase === 'race') release()
           await click('Разминка выполнена')
           await page.getByRole('spinbutton').fill('1')
-          if (phase === 'set') await other.goto(origin + '/exercises')
-          await expect(other.getByText(unavailable)).toBeVisible()
-          await expect.poll(() => page.evaluate(async () =>
-            (await navigator.serviceWorker.ready).waiting?.state
-          )).toBe('installed')
-          if (phase === 'race') await other.close()
+          if (install) {
+            if (phase === 'late install') await expect(page.getByText(unavailable)).toBeVisible({ timeout: 8000 })
+            release()
+            await other.close()
+          } else {
+            if (phase === 'set' || firstVisit) await other.goto(origin + '/exercises')
+            await expect(other.getByText(unavailable)).toBeVisible()
+            await expect.poll(() => page.evaluate(async () =>
+              (await navigator.serviceWorker.ready).waiting?.state
+            )).toBe('installed')
+            if (phase === 'race' || firstVisit) await other.close()
+          }
+          if (install || firstVisit) {
+            await expect.poll(() => page.evaluate(async () => {
+              const registration = await navigator.serviceWorker.ready
+              return !registration.waiting && registration.active?.state === 'activated'
+            })).toBe(true)
+            await expect(page.getByText(unavailable)).toBeVisible()
+          }
           await expect(page.getByRole('spinbutton')).toHaveValue('1')
           for (let set = 1; set <= 5; set++) {
             if (set > 1) await page.getByRole('spinbutton').fill('1')

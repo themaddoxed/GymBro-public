@@ -33,14 +33,16 @@ function verifyAsset(path: string, digest: string) {
   })
 }
 
-// Subscribe only for a same-build repair. A workout may outlast the bounded
+// A first claim or same-build repair may outlast the bounded
 // readiness check. Retry after it ends, without reloading either document.
-function scheduleRepair(worker: ServiceWorker, signal: AbortSignal) {
+function whenIdle(worker: ServiceWorker, signal: AbortSignal, state: 'installed' | 'activated') {
   if (signal.aborted) return
   const db = new WorkoutDatabase('gymbro')
   const subscription = liveQuery(() => db.sessions.orderBy('openProfileId').count()).subscribe({
     next(count) {
-      if (!count && worker.state === 'installed') worker.postMessage('repair-same-build')
+      if (!count && worker.state === state) {
+        worker.postMessage(state === 'installed' ? 'repair-same-build' : 'claim-when-idle')
+      }
     },
     error: stop,
   })
@@ -49,12 +51,16 @@ function scheduleRepair(worker: ServiceWorker, signal: AbortSignal) {
     db.close()
     signal.removeEventListener('abort', stop)
     worker.removeEventListener('statechange', stop)
+    navigator.serviceWorker.removeEventListener('controllerchange', stop)
   }
   signal.addEventListener('abort', stop)
   worker.addEventListener('statechange', stop)
+  if (state === 'activated') navigator.serviceWorker.addEventListener('controllerchange', stop)
 }
 
-async function prepare(signal: AbortSignal, invalidate: () => void) {
+async function prepare(
+  signal: AbortSignal, invalidate: () => void, probing: (worker: ServiceWorker | null) => void,
+) {
   // The catalog and its inline illustrations ship in the production entry.
   const entry = document.querySelector<HTMLScriptElement>('script[type="module"][src^="/assets/"]')
   if (!entry || !('serviceWorker' in navigator) || !('caches' in window)) return false
@@ -134,8 +140,33 @@ async function prepare(signal: AbortSignal, invalidate: () => void) {
 
   const script = prefix + pinned.join('.')
   async function confirmWorker() {
+    // A controller change cannot rescue a failed resource validation.
+    // Arm recovery only after the entire batch has been verified.
+    probing(workers.controller)
     const registration = active === script && current
       ? current : await workers.register(script, { scope: '/' })
+
+    // A first visit has no controller. Even a damaged active script can
+    // be replaced automatically when the last controlled tab closes.
+    if (!workers.controller) {
+      const observed = new WeakSet<ServiceWorker>()
+      function watch(worker: ServiceWorker | null) {
+        if (!worker || observed.has(worker) || worker.scriptURL !== script) return
+        observed.add(worker)
+        const candidate = worker
+        function activated() {
+          if (candidate.state !== 'activated') return
+          candidate.removeEventListener('statechange', activated)
+          if (!workers.controller) whenIdle(candidate, signal, 'activated')
+        }
+        candidate.addEventListener('statechange', activated, { signal })
+        activated()
+      }
+      registration.addEventListener('updatefound', () => watch(registration.installing), { signal })
+      watch(registration.installing)
+      watch(registration.waiting)
+      watch(registration.active)
+    }
 
     async function probe() {
       const worker = registration.active
@@ -143,6 +174,7 @@ async function prepare(signal: AbortSignal, invalidate: () => void) {
         || workers.controller !== worker) return false
       // Only a fetch intercepted by this build should return the challenge
       // together with the intact cached document, even on the first visit.
+      probing(worker)
       const challenge = crypto.randomUUID()
       const response = await fetch('/?offline-probe=' + challenge, {
         cache: 'no-store', signal: AbortSignal.timeout(1000),
@@ -172,7 +204,7 @@ async function prepare(signal: AbortSignal, invalidate: () => void) {
     async function waitForActivation(previous?: ServiceWorker) {
       for (let i = 0; i < 60; i++) {
         const worker = registration.active
-        if (worker && worker !== previous && worker.state === 'activated') return probe().catch(() => false as const)
+        if (worker && worker !== previous && worker.state === 'activated' && workers.controller) return probe().catch(() => false as const)
         await new Promise(resolve => setTimeout(resolve, 25))
       }
       return false
@@ -191,7 +223,7 @@ async function prepare(signal: AbortSignal, invalidate: () => void) {
       if (replacement?.scriptURL !== script || registration.active !== broken) return
       function installed() {
         if (replacement?.state === 'installed' && registration.active === broken) {
-          scheduleRepair(replacement, signal)
+          whenIdle(replacement, signal, 'installed')
         }
       }
       if (replacement.state === 'installing') {
@@ -225,14 +257,16 @@ export function OfflineStatus() {
       lifecycle = new AbortController()
       const { signal } = lifecycle
       const unavailable = () => setMessage('Офлайн-режим пока недоступен')
-      const previous = navigator.serviceWorker?.controller
-      prepare(signal, unavailable).catch(() => false).then(ready => {
+      // Only retry for a controller we have not already probed. A hanging
+      // probe on the first claim must not restart its own deadline.
+      let previous: ServiceWorker | null | undefined
+      prepare(signal, unavailable, worker => { previous = worker }).catch(() => false).then(ready => {
         if (signal.aborted) return
         if (ready) setMessage('Готово к работе без сети')
         else {
           unavailable()
           // A deferred repair must pass the full probe again after activation.
-          if (previous) {
+          if (previous !== undefined) {
             if (navigator.serviceWorker.controller !== previous) check()
             else navigator.serviceWorker.addEventListener('controllerchange', check, { once: true, signal })
           }
