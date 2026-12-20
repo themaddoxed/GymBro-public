@@ -18,6 +18,18 @@ function integrity(digest: string) {
   return 'sha256-' + btoa(digest.replace(/../g, byte => String.fromCharCode(parseInt(byte, 16))))
 }
 
+// The worker is copied verbatim, outside the bundle it authenticates.
+// Read its build pin as data before publishing anything to Cache Storage.
+// Subsequent offline visits already have these pins in the registration URL.
+async function matchesBuild(digests: string[]) {
+  const response = await fetch('/sw.js', {
+    cache: 'no-store', redirect: 'error', signal: AbortSignal.timeout(4000),
+  })
+  if (response.status !== 200) return false
+  const pin = /^const buildPin = '([a-f0-9.]+)'$/m.exec(await response.text())
+  return pin?.[1] === digests.join('.')
+}
+
 // Compare a separate browser request without executing the script or applying the style.
 function verifyAsset(path: string, digest: string) {
   return new Promise<boolean>(resolve => {
@@ -128,7 +140,10 @@ async function prepare(
     }))
     const digests = await Promise.all(batch.map((response, i) => validate(response.clone(), i)))
     if (!digests.every(Boolean)) return false
-    if (!pinned.length) pinned.push(...digests)
+    if (!pinned.length) {
+      if (!(await matchesBuild(digests.slice(0, 1 + paths.length)))) return false
+      pinned.push(...digests)
+    }
     async function publish() {
       if (await complete()) return
       await Promise.all(batch.map((response, i) => cache.put(resources[i], response)))

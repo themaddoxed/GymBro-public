@@ -8,6 +8,11 @@ const digests = (params.get('sha256') || '').split('.')
 if (digests.length !== paths.length || !digests.every(value => /^[a-f0-9]{64}$/.test(value))) {
   throw new Error('Incomplete shell registration')
 }
+// SHA-256 of dist/index.html, its entry and linked assets in document order.
+// After a production build change, copy the pin from the offline build test.
+// An automatic update runs with the previous URL. Never take over that build.
+const buildPin = 'dc1c06063c427e562a8a52c5bfd57ccd3ae1d77d6e4e39cd3598bc0e4ad9b87b.0df8602e7294d5766c7c29b93938d85573b6576990de3a0afbbefd1ed6ba7f2d.5d06d495a2407dd52fea86bd1147937d12ff9ee0b992e91e683e9c0186072801'
+if (digests.slice(0, -2).join('.') !== buildPin) throw new Error('Different shell build')
 params.delete('sha256')
 const cacheName = 'gymbro-shell:?' + params
 

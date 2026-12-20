@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { createServer, get } from 'node:http'
 import { chromium, expect, test } from '@playwright/test'
 
@@ -212,6 +213,75 @@ test('retries an empty cached module before reporting offline readiness', async 
   await expect(reopened.getByText(ready)).toBeVisible()
   await expect(reopened.locator('main details svg')).toHaveCount(8)
 })
+
+test('offline build pin matches the production shell', async ({ request }) => {
+  const html = await (await request.get('/')).body()
+  const assets = Array.from(html.toString().matchAll(/(?:src|href)="(\/assets\/[^"]+)"/g), match => match[1])
+  expect(assets[0]).toMatch(/\.js$/)
+  const bodies = await Promise.all(assets.map(async path => (await request.get(path)).body()))
+  const pin = [html, ...bodies].map(bytes => createHash('sha256').update(bytes).digest('hex')).join('.')
+  const worker = await (await request.get('/sw.js')).text()
+  expect(worker, "Update public/sw.js after npm run build: const buildPin = '" + pin + "'")
+    .toContain("const buildPin = '" + pin + "'")
+})
+
+for (const mode of ['invalid JS', 'valid JS', 'CSS', 'HTML', 'racing JS']) {
+  test('rejects repeated same-size damage to ' + mode, async ({ page, context }) => {
+    const target = mode === 'HTML' ? '/' : mode === 'CSS' ? '.css' : '.js'
+    const damaged: string[] = []
+    await page.route(url => target === '/' ? url.pathname === '/'
+      : url.pathname.startsWith('/assets/') && url.pathname.endsWith(target), async route => {
+      const request = route.request()
+      const verify = new URL(request.url()).searchParams.has('verify')
+      if (!verify && request.resourceType() !== 'fetch') return route.continue()
+      const response = await route.fetch()
+      const body = await response.body()
+      if (mode === 'invalid JS') body[0] = 0
+      else {
+        const offset = body.indexOf(mode === 'CSS' ? '#f1f2f0' : 'GymBro')
+        expect(offset).toBeGreaterThan(0)
+        body[offset + 1] = mode === 'CSS' ? 97 : 120
+      }
+      damaged.push(createHash('sha256').update(body).digest('hex'))
+      await route.fulfill({ response, body })
+    })
+    const other = mode === 'racing JS' ? await context.newPage() : undefined
+    if (other) {
+      // Hold the final independent check until another tab publishes a good shell.
+      await page.route('**/sw.js', async route => {
+        await other.goto('/exercises')
+        await expect(other.getByText(ready)).toBeVisible()
+        await route.continue()
+      })
+    }
+    await page.goto('/exercises')
+    await expect(page.locator('main details svg')).toHaveCount(8)
+    await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+    expect(damaged).toHaveLength(2)
+    expect(damaged[0]).toBe(damaged[1])
+    if (other) {
+      await expect(other.getByText(ready)).toBeVisible()
+      await other.close()
+    } else {
+      expect(await page.evaluate(async () => !!(await caches.match('/')))).toBe(false)
+      expect(await page.evaluate(async () => !!(await caches.match(document.querySelector('script')!.src)))).toBe(false)
+      expect(await page.evaluate(async () => !!(await navigator.serviceWorker.getRegistration()))).toBe(false)
+    }
+    await page.close()
+    if (!other) {
+      const retry = await context.newPage()
+      await retry.goto('/exercises')
+      await expect(retry.getByText(ready)).toBeVisible()
+      await expect(retry.locator('main details svg')).toHaveCount(8)
+      await retry.close()
+    }
+    await context.setOffline(true)
+    const offline = await context.newPage()
+    expect((await offline.goto('/exercises'))?.fromServiceWorker()).toBe(true)
+    await expect(offline.getByText(ready)).toBeVisible()
+    await expect(offline.locator('main details svg')).toHaveCount(8)
+  })
+}
 
 for (const mode of ['partial', 'same-size corrupt']) {
   test('rejects a ' + mode + ' module and retries after closing the tab', async ({ page, context }) => {
@@ -495,6 +565,20 @@ test('rejects a worker update with only the old module digest', async ({ page, c
     }
   })
   expect(rejected).toBe(true)
+  // Even a well-formed registration cannot pin an unrelated production module.
+  expect(await page.evaluate(async () => {
+    const current = (await navigator.serviceWorker.ready).active!.scriptURL
+    const wrong = new URL(current)
+    const hashes = wrong.searchParams.get('sha256')!.split('.')
+    hashes[1] = '0'.repeat(64)
+    wrong.searchParams.set('sha256', hashes.join('.'))
+    try {
+      await navigator.serviceWorker.register(wrong, { scope: '/' })
+      return false
+    } catch {
+      return (await navigator.serviceWorker.ready).active?.scriptURL === current
+    }
+  })).toBe(true)
   await page.close()
   await context.setOffline(true)
   const reopened = await context.newPage()
