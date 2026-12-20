@@ -146,6 +146,17 @@ input[type="checkbox"], input[type="radio"] {
   padding: 0;
 }
 
+/* Give the caption its own row if its longest word cannot fit beside the checkbox. */
+label:has(> input[type="checkbox"] + span) {
+  flex-wrap: wrap;
+}
+
+label > input[type="checkbox"] + span {
+  flex: 1 1 min-content;
+  max-inline-size: 100%;
+  overflow-wrap: break-word;
+}
+
 fieldset {
   margin: 0;
   border: 1px solid var(--border);
