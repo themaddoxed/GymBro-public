@@ -73,7 +73,7 @@ h1 {
   letter-spacing: -0.04em;
 }
 
-h1:has(+ .catalog), main:has(.workout-id) h1 {
+h1:has(+ .catalog), h1:has(+ .workout-card > a[href="/"]:last-child) {
   font-size: clamp(var(--title), 16cqi, var(--hero));
 }
 
