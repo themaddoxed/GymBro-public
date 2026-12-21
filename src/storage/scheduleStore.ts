@@ -69,13 +69,24 @@ function repairDoubleReservation(
   const origin = versions.findIndex(version => version.id === (original.retainedRevisionId ?? original.scheduleRevisionId))
   if (origin < 0 || origin === versions.length - 1) return
   const zone = versions[origin].timezone
-  const date = slotDate({ ...original, timezone: zone })
+  const recorded = { ...original, timezone: zone }
+  const date = slotDate(recorded)
+  let reservation: ScheduleRevision | undefined
   for (let i = origin + 1; i < versions.length; i++) {
     const version = versions[i]
-    if (version.effectiveFrom >= original.plannedAt || version.effectiveFrom > now) break
-    if (!original.retainedRevisionId && (startedAt === undefined || startedAt > version.effectiveFrom)) continue
-    if (!version.through || version.through < date || version.timezone === zone ||
-        workoutLocalDate(original.plannedAt, version.timezone) !== date) continue
+    if (version.effectiveFrom > now) break
+    // As in releaseRevision, the last edit before the original start fixes
+    // the reserved calendar. Later edits change only the replacement times.
+    if (version.effectiveFrom < original.plannedAt) reservation = version
+    if (!reservation) break
+    if (original.retainedRevisionId) {
+      // A release before a later edit no longer holds the original place.
+      if (reservation !== version &&
+          (original.releasedAt === undefined || original.releasedAt <= version.effectiveFrom)) break
+    } else if (startedAt === undefined || startedAt > reservation.effectiveFrom) continue
+    if (!version.through || version.through < date || reservation.timezone === zone ||
+        !keepsWeekday(reservation, recorded) ||
+        workoutLocalDate(original.plannedAt, reservation.timezone) !== date) continue
     const starts = occurrences({ ...version, through: null }, date, date).sort((a, b) => a.plannedAt - b.plannedAt)
     // An exact match was reserved twice at the same instant, leaving no gap.
     if (starts.length < 2 || starts.some(start => start.plannedAt === original.plannedAt)) continue

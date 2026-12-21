@@ -142,3 +142,59 @@ test('leaves a gap unresolved if a second released reservation may have moved aw
   slots.set(moved.id, moved)
   expect(await reopen()).toEqual([original, moved])
 })
+
+function editedAfterStart() {
+  const state = fixture('Europe/Moscow', true)
+  const { prior, current, versions } = state
+  const reservation = {
+    ...current, id: 'reservation', weekdays: prior.weekdays, localTime: prior.localTime,
+  }
+  versions.splice(1, 0, reservation)
+  current.revision = 3
+  current.effectiveFrom = at('09:00')
+  return { ...state, reservation }
+}
+
+test('replays a zone reservation that survived a second edit after the original start', async () => {
+  const { reopen, versions, original, current } = editedAfterStart()
+  const history = structuredClone(versions)
+  const day = await reopen(at('09:05'))
+  expect(day).toEqual([original, expect.objectContaining({
+    scheduleRevisionId: current.id, plannedAt: at('13:00'), status: 'planned',
+  })])
+  expect(await reopen(at('09:06'))).toEqual(day)
+  const elapsed = [original, { ...day[1], status: 'missed' }]
+  expect(await reopen(at('14:00'))).toEqual(elapsed)
+  expect(await reopen(at('14:01'))).toEqual(elapsed)
+  expect(versions).toEqual(history)
+})
+
+test('uses the reservation zone even when the later edit returned to the original zone', async () => {
+  const { reopen, original, current, prior } = editedAfterStart()
+  current.timezone = prior.timezone
+  current.localTime = ['15:00', '16:00']
+  expect(await reopen(at('09:05'))).toEqual([original, expect.objectContaining({
+    plannedAt: at('13:00'), timezone: current.timezone,
+  })])
+})
+
+for (const reason of ['same zone', 'different date', 'removed weekday', 'late result', 'no earlier edit']) {
+  test('does not infer a double reservation after the original start with ' + reason, async () => {
+    const { reopen, original, prior, reservation, session, versions } = editedAfterStart()
+    if (reason === 'same zone') reservation.timezone = prior.timezone
+    if (reason === 'different date') reservation.timezone = 'Pacific/Honolulu'
+    if (reason === 'removed weekday') reservation.weekdays = [1, 2]
+    if (reason === 'late result') session.startedAt = at('07:30')
+    if (reason === 'no earlier edit') versions.splice(1, 1)
+    expect(await reopen(at('09:05'))).toEqual([original])
+  })
+}
+
+test('does not extend a released reservation to a later edit after the start', async () => {
+  const { reopen, original, prior, reservation } = editedAfterStart()
+  Object.assign(original, {
+    linkedSessionId: null, status: 'missed', retainedRevisionId: prior.id, movedFromTimezone: prior.timezone,
+    releasedAt: at('07:05'), scheduleRevisionId: reservation.id, timezone: reservation.timezone,
+  })
+  expect(await reopen(at('09:05'))).toEqual([original])
+})
