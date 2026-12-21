@@ -83,6 +83,23 @@ function hasKnownMoveSource(slot: ScheduleSlot, versions: ScheduleRevision[], sl
   return false
 }
 
+// Only occurrences already present before generation can compete for a
+// place. Replay their recorded and release dates as of that revision, not
+// every date obtained by projecting a later result into an older calendar.
+function couldReserveDate(slot: ScheduleSlot, date: string, history: ScheduleRevision[]) {
+  const target = history.at(-1)!
+  for (const id of [slot.firstRevisionId, slot.retainedRevisionId, slot.scheduleRevisionId]) {
+    if (!id) continue
+    const source = history.find(version => version.id === id)
+    if (!source || source === target) continue
+    const recorded = { ...slot, scheduleRevisionId: source.id, timezone: source.timezone }
+    if (reservedDates(recorded, history).includes(date)) return true
+  }
+  // An explicit move can erase the revision of an earlier release.
+  return !!slot.movedFromTimezone && !slot.retainedRevisionId && !slot.firstRevisionId &&
+    (slotDate(slot) === date || workoutLocalDate(slot.plannedAt, target.timezone) === date)
+}
+
 // Older zone changes could reserve the earliest two alternatives for one
 // result. Replay only this specific gap, even if the cursor has passed it.
 function repairDoubleReservation(
@@ -115,6 +132,7 @@ function repairDoubleReservation(
     if (starts.length < 2 || starts.some(start => start.plannedAt === original.plannedAt)) continue
     // A move or cancellation still accounts for its original time. Another
     // retained result on this day could legitimately occupy the second time.
+    const history = versions.slice(0, i + 1)
     const accounted = new Set<number>()
     const ambiguous = slots.some(slot => {
       if (slot.id === original.id) return false
@@ -124,7 +142,7 @@ function repairDoubleReservation(
       if (slot.movedFrom !== null && workoutLocalDate(slot.movedFrom, version.timezone) === date &&
           !hasKnownMoveSource(slot, versions, slots)) return true
       if (!slot.linkedSessionId && !slot.retainedRevisionId && !slot.movedFromTimezone) return false
-      return slotDate(slot) === date || workoutLocalDate(slot.plannedAt, version.timezone) === date
+      return couldReserveDate(slot, date, history)
     })
     if (ambiguous || accounted.has(starts[0].plannedAt) || accounted.has(starts[1].plannedAt)) continue
     if (starts.slice(2).some(start => !accounted.has(start.plannedAt))) continue
