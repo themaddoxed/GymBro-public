@@ -237,10 +237,16 @@ for (const mode of ['invalid JS', 'valid JS', 'CSS', 'HTML', 'racing JS']) {
       const response = await route.fetch()
       const body = await response.body()
       if (mode === 'invalid JS') body[0] = 0
-      else {
-        const offset = body.indexOf(mode === 'CSS' ? '#f1f2f0' : 'GymBro')
+      else if (mode === 'CSS') {
+        // Latin-1 keeps match indices aligned with bytes even after UTF-8 text.
+        const color = /:\s*#[0-9a-f]{6}(?=\s*[;}])/i.exec(body.toString('latin1'))
+        if (!color) throw new Error('Expected a six-digit CSS color declaration')
+        const offset = color.index + color[0].length - 1
+        body[offset] = body[offset] === 48 ? 49 : 48
+      } else {
+        const offset = body.indexOf('GymBro')
         expect(offset).toBeGreaterThan(0)
-        body[offset + 1] = mode === 'CSS' ? 97 : 120
+        body[offset + 1] = 120
       }
       damaged.push(createHash('sha256').update(body).digest('hex'))
       await route.fulfill({ response, body })
