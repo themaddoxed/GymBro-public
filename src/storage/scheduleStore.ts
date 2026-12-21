@@ -36,7 +36,8 @@ function reservedDates(slot: ScheduleSlot, versions: ScheduleRevision[]) {
   const dates = [slotDate(slot)]
   const target = releaseRevision(slot, versions)
   if (target && slot.timezone !== target.timezone && keepsWeekday(target, slot)) {
-    dates.push(workoutLocalDate(slot.plannedAt, target.timezone))
+    const releasedDate = workoutLocalDate(slot.plannedAt, target.timezone)
+    if (releasedDate !== dates[0]) dates.push(releasedDate)
   }
   return dates
 }
@@ -56,6 +57,53 @@ function scheduledSlot(version: ScheduleRevision, occurrence: Pick<ScheduleSlot,
   return {
     ...occurrence, id: crypto.randomUUID(), scheduleId: version.scheduleId, scheduleRevisionId: version.id,
     timezone: version.timezone, movedFrom: null, linkedSessionId: null, status: 'planned',
+  }
+}
+
+// Older zone changes could reserve the earliest two alternatives for one
+// result. Replay only this specific gap, even if the cursor has passed it.
+function repairDoubleReservation(
+  original: ScheduleSlot, versions: ScheduleRevision[], slots: ScheduleSlot[], changed: Set<ScheduleSlot>,
+  now: number, eligibleAfter: number | null, startedAt: number | undefined,
+) {
+  const origin = versions.findIndex(version => version.id === (original.retainedRevisionId ?? original.scheduleRevisionId))
+  if (origin < 0 || origin === versions.length - 1) return
+  const zone = versions[origin].timezone
+  const date = slotDate({ ...original, timezone: zone })
+  for (let i = origin + 1; i < versions.length; i++) {
+    const version = versions[i]
+    if (version.effectiveFrom >= original.plannedAt || version.effectiveFrom > now) break
+    if (!original.retainedRevisionId && (startedAt === undefined || startedAt > version.effectiveFrom)) continue
+    if (!version.through || version.through < date || version.timezone === zone ||
+        workoutLocalDate(original.plannedAt, version.timezone) !== date) continue
+    const starts = occurrences({ ...version, through: null }, date, date).sort((a, b) => a.plannedAt - b.plannedAt)
+    // An exact match was reserved twice at the same instant, leaving no gap.
+    if (starts.length < 2 || starts.some(start => start.plannedAt === original.plannedAt)) continue
+    // A move or cancellation still accounts for its original time. Another
+    // retained result on this day could legitimately occupy the second time.
+    const accounted = new Set<number>()
+    const ambiguous = slots.some(slot => {
+      if (slot.id === original.id) return false
+      if (slot.scheduleRevisionId === version.id && slot.originalLocalDate === date) {
+        accounted.add(slot.movedFrom ?? slot.plannedAt)
+      }
+      // Moving a released reservation clears its revision metadata.
+      if (slot.movedFrom !== null && workoutLocalDate(slot.movedFrom, version.timezone) === date) return true
+      if (!slot.linkedSessionId && !slot.retainedRevisionId && !slot.movedFromTimezone) return false
+      return slotDate(slot) === date || workoutLocalDate(slot.plannedAt, version.timezone) === date
+    })
+    if (ambiguous || accounted.has(starts[0].plannedAt) || accounted.has(starts[1].plannedAt)) continue
+    if (starts.slice(2).some(start => !accounted.has(start.plannedAt))) continue
+    const slot = scheduledSlot(version, starts[1])
+    const next = versions[i + 1]
+    if (next && next.effectiveFrom < slot.plannedAt) {
+      slot.supersededAt = next.effectiveFrom
+      slot.status = 'cancelled'
+    } else {
+      slot.status = expired(slot, now, eligibleAfter)
+    }
+    slots.push(slot)
+    changed.add(slot)
   }
 }
 
@@ -159,6 +207,11 @@ export async function materialize(
     slot.linkedSessionId = linkedSessionId
     slot.status = status
     changed.add(slot)
+  }
+  for (const slot of slots) {
+    if (!slot.retainedRevisionId && (!slot.linkedSessionId || slot.supersededAt !== undefined)) continue
+    const session = slot.linkedSessionId ? existing.get(slot.linkedSessionId) : undefined
+    repairDoubleReservation(slot, versions, slots, changed, now, eligibleAfter, session?.startedAt)
   }
   const through = horizon(now, current.timezone)
   if (!current.through || current.through < through) {

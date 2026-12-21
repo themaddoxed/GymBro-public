@@ -1,0 +1,144 @@
+import { expect, test } from 'vitest'
+import type { Profile, WorkoutDatabase } from './workoutRepository'
+import { horizon, type ScheduleRevision, type ScheduleSlot } from '../workout/schedule'
+import { materialize } from './scheduleStore'
+
+const date = '2026-12-10'
+const at = (time: string) => Date.parse(date + 'T' + time + 'Z')
+const now = at('07:00:01')
+const profile = { id: 'profile', timezone: 'UTC' } as Profile
+
+function fixture(zone = 'Europe/Moscow', closed = false) {
+  const prior: ScheduleRevision = {
+    id: 'prior', scheduleId: profile.id, revision: 1, timezone: zone,
+    weekdays: [1, 4], localTime: ['10:00', '11:00'],
+    effectiveFrom: at('00:00') - (zone === 'UTC' ? 0 : 3 * 3600000), through: horizon(now, zone),
+  }
+  const current: ScheduleRevision = {
+    ...prior, id: 'current', revision: 2, timezone: 'UTC', effectiveFrom: now,
+    weekdays: [4, 4], localTime: ['12:00', '13:00'], through: closed ? horizon(now, 'UTC') : null,
+  }
+  const original: ScheduleSlot = {
+    id: 'original', scheduleId: profile.id, scheduleRevisionId: prior.id, timezone: zone,
+    plannedAt: at(zone === 'UTC' ? '11:00' : '08:00'), originalLocalDate: date,
+    movedFrom: null, linkedSessionId: 'session', status: 'completed',
+  }
+  const session = { id: 'session', slotId: original.id, startedAt: at('07:00'), localDate: date }
+  const slots = new Map([[original.id, original]])
+  const versions = [prior, current]
+  // Model separate reads so that only persisted changes survive reopening.
+  const db = {
+    sessions: { bulkGet: async (ids: string[]) => ids.map(id => id === session.id ? structuredClone(session) : undefined) },
+    scheduleRevisions: {
+      where: () => ({ equals: () => ({ sortBy: async () => structuredClone(versions) }) }),
+      put: async (version: ScheduleRevision) => Object.assign(current, version),
+    },
+    scheduleSlots: {
+      where: () => ({ equals: () => ({ toArray: async () => structuredClone([...slots.values()]) }) }),
+      bulkPut: async (items: ScheduleSlot[]) => items.forEach(item => slots.set(item.id, structuredClone(item))),
+    },
+  } as unknown as WorkoutDatabase
+  async function reopen(clock = now) {
+    await materialize(db, profile, clock, null)
+    return [...slots.values()].filter(item => item.originalLocalDate === date)
+  }
+  return { prior, current, original, session, slots, versions, reopen }
+}
+
+for (const zone of ['UTC', 'Europe/Moscow']) {
+  test('one result reserves one start on the same date from ' + zone, async () => {
+    const { reopen, original } = fixture(zone)
+    const day = await reopen()
+    expect(day).toEqual([original, expect.objectContaining({ plannedAt: at('13:00'), status: 'planned' })])
+    expect(await reopen()).toEqual(day)
+  })
+}
+
+test('retains both distinct dates across midnight', async () => {
+  const { current, original, prior, session, slots, reopen } = fixture()
+  prior.weekdays[1] = 5
+  prior.localTime[1] = '01:00'
+  original.originalLocalDate = session.localDate = '2026-12-11'
+  original.plannedAt = at('22:00')
+  session.startedAt = at('21:10')
+  current.effectiveFrom = at('21:15')
+  current.weekdays = [4, 4, 5, 5]
+  current.localTime = ['22:30', '23:00', '12:00', '13:00']
+  await reopen(current.effectiveFrom)
+  expect([...slots.values()].filter(s => s.plannedAt < at('23:59') + 86400000).map(s => s.plannedAt))
+    .toEqual([original.plannedAt, at('23:00'), Date.parse('2026-12-11T13:00Z')])
+})
+
+test('recovers the second start once inside a closed horizon and preserves the result', async () => {
+  const { reopen, original, current } = fixture('Europe/Moscow', true)
+  const before = structuredClone(current)
+  const day = await reopen(at('14:00'))
+  expect(day).toEqual([original, expect.objectContaining({ plannedAt: at('13:00'), status: 'missed' })])
+  expect(await reopen(at('14:00'))).toEqual(day)
+  expect(current).toEqual(before)
+  expect(await reopen(Date.parse('2026-12-17T14:00Z'))).toEqual(day)
+  expect(current.through).toBe('2027-02-11')
+})
+
+for (const moved of [false, true]) {
+  test('does not recreate a ' + (moved ? 'moved' : 'cancelled') + ' second start', async () => {
+    const { reopen, original, current, slots } = fixture('Europe/Moscow', true)
+    const second: ScheduleSlot = {
+      ...original, id: 'second', scheduleRevisionId: current.id, timezone: current.timezone, linkedSessionId: null,
+      status: moved ? 'planned' : 'cancelled', movedFrom: moved ? at('13:00') : null,
+      plannedAt: moved ? Date.parse('2026-12-12T15:00Z') : at('13:00'),
+    }
+    slots.set(second.id, second)
+    expect(await reopen()).toEqual([original, second])
+  })
+}
+
+test('a missing time without a zone change is not evidence of a double reservation', async () => {
+  const { original, reopen } = fixture('UTC', true)
+  expect(await reopen()).toEqual([original])
+})
+
+test('does not infer a second reservation when the original exactly matched a start', async () => {
+  const { current, original, reopen } = fixture('Europe/Moscow', true)
+  current.localTime[0] = '08:00'
+  expect(await reopen()).toEqual([original])
+})
+
+test('does not infer a reservation when additional starts are missing', async () => {
+  const { current, original, reopen } = fixture('Europe/Moscow', true)
+  current.weekdays.push(4)
+  current.localTime.push('14:00')
+  expect(await reopen()).toEqual([original])
+})
+
+test('preserves an intervening schedule change when repairing an older revision', async () => {
+  const { current, versions, original, reopen } = fixture('Europe/Moscow', true)
+  const change = at('10:00')
+  versions.push({ ...current, id: 'later', revision: 3, effectiveFrom: change, weekdays: [1, 2] })
+  const day = await reopen(at('11:00'))
+  expect(day).toEqual([original, expect.objectContaining({
+    plannedAt: at('13:00'), status: 'cancelled', supersededAt: change, scheduleRevisionId: current.id,
+  })])
+  expect(await reopen(at('11:00'))).toEqual(day)
+})
+
+test('can still identify a released reservation by its previous revision', async () => {
+  const { prior, current, original, reopen } = fixture('Europe/Moscow', true)
+  Object.assign(original, {
+    linkedSessionId: null, status: 'planned', retainedRevisionId: prior.id, movedFromTimezone: prior.timezone,
+    releasedAt: at('07:05'), scheduleRevisionId: current.id, timezone: current.timezone,
+  })
+  const day = await reopen(at('07:10'))
+  expect(day).toEqual([original, expect.objectContaining({ plannedAt: at('13:00'), status: 'planned' })])
+  expect(await reopen(at('07:10'))).toEqual(day)
+})
+
+test('leaves a gap unresolved if a second released reservation may have moved away', async () => {
+  const { current, original, slots, reopen } = fixture('Europe/Moscow', true)
+  const moved: ScheduleSlot = {
+    ...original, id: 'moved', scheduleRevisionId: current.id, timezone: current.timezone, linkedSessionId: null,
+    status: 'planned', movedFrom: at('09:00'), plannedAt: Date.parse('2026-12-12T15:00Z'),
+  }
+  slots.set(moved.id, moved)
+  expect(await reopen()).toEqual([original, moved])
+})
