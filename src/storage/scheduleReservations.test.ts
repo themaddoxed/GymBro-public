@@ -143,6 +143,40 @@ test('leaves a gap unresolved if a second released reservation may have moved aw
   expect(await reopen()).toEqual([original, moved])
 })
 
+function thirdStart(state: ReturnType<typeof fixture>) {
+  const { current, original, slots } = state
+  current.weekdays.push(4)
+  current.localTime.push('14:00')
+  const third: ScheduleSlot = {
+    ...original, id: 'third', scheduleRevisionId: current.id, timezone: current.timezone, linkedSessionId: null,
+    status: 'planned', movedFrom: at('14:00'), plannedAt: Date.parse('2026-12-11T15:00Z'),
+  }
+  slots.set(third.id, third)
+  return third
+}
+
+for (const action of ['move', 'cancel', 'move twice and cancel']) {
+  test('recovers only the missing second start after third start action: ' + action, async () => {
+    const state = fixture('Europe/Moscow', true)
+    const { reopen, versions, original, current } = state
+    const third = thirdStart(state)
+    if (action === 'cancel') Object.assign(third, { status: 'cancelled', plannedAt: at('14:00'), movedFrom: null })
+    if (action === 'move twice and cancel') Object.assign(third, {
+      status: 'cancelled', plannedAt: Date.parse('2026-12-12T16:00Z'),
+    })
+    const history = structuredClone(versions)
+    const day = await reopen(at('07:02'))
+    expect(day).toEqual([original, third, expect.objectContaining({
+      scheduleRevisionId: current.id, plannedAt: at('13:00'), movedFrom: null, status: 'planned',
+    })])
+    expect(await reopen(at('07:03'))).toEqual(day)
+    const elapsed = [original, third, { ...day[2], status: 'missed' }]
+    expect(await reopen(at('14:30'))).toEqual(elapsed)
+    expect(await reopen(at('14:31'))).toEqual(elapsed)
+    expect(versions).toEqual(history)
+  })
+}
+
 function editedAfterStart() {
   const state = fixture('Europe/Moscow', true)
   const { prior, current, versions } = state
@@ -154,6 +188,59 @@ function editedAfterStart() {
   current.effectiveFrom = at('09:00')
   return { ...state, reservation }
 }
+
+test('recovers after a second revision and another move of the third start', async () => {
+  const state = editedAfterStart()
+  const { reopen, original, current } = state
+  const third = thirdStart(state)
+  third.plannedAt = Date.parse('2026-12-12T16:00Z')
+  const day = await reopen(at('09:03'))
+  expect(day).toEqual([original, third, expect.objectContaining({
+    scheduleRevisionId: current.id, plannedAt: at('13:00'), status: 'planned',
+  })])
+  expect(await reopen(at('09:04'))).toEqual(day)
+})
+
+test('does not assume a move belongs to the latest revision when an earlier source is unresolved', async () => {
+  const state = editedAfterStart()
+  const { reservation, original, reopen, slots, current } = state
+  const third = thirdStart(state)
+  reservation.localTime = ['10:00', '14:00']
+  expect(await reopen(at('09:03'))).toEqual([original, third])
+
+  // An automatic cancellation in the earlier revision accounts for that source.
+  const prior: ScheduleSlot = {
+    ...third, id: 'superseded', scheduleRevisionId: reservation.id, movedFrom: null, plannedAt: at('14:00'),
+    status: 'cancelled', supersededAt: current.effectiveFrom,
+  }
+  slots.set(prior.id, prior)
+  expect(await reopen(at('09:04'))).toEqual([original, third, prior, expect.objectContaining({
+    scheduleRevisionId: current.id, plannedAt: at('13:00'), status: 'planned',
+  })])
+})
+
+test('leaves a move unresolved when another calendar could supply the same instant', async () => {
+  const state = fixture('Europe/Moscow', true)
+  const third = thirdStart(state)
+  state.prior.weekdays.push(4)
+  state.prior.localTime.push('17:00')
+  expect(await state.reopen()).toEqual([state.original, third])
+})
+
+test('leaves conflicting records of the same move unresolved', async () => {
+  const state = fixture('Europe/Moscow', true)
+  const third = thirdStart(state)
+  const other = { ...third, id: 'other', plannedAt: Date.parse('2026-12-12T16:00Z') }
+  state.slots.set(other.id, other)
+  expect(await state.reopen()).toEqual([state.original, third, other])
+})
+
+test('does not treat a moved release from another zone as the third start', async () => {
+  const state = fixture('Europe/Moscow', true)
+  const third = thirdStart(state)
+  third.movedFromTimezone = state.prior.timezone
+  expect(await state.reopen()).toEqual([state.original, third])
+})
 
 test('replays a zone reservation that survived a second edit after the original start', async () => {
   const { reopen, versions, original, current } = editedAfterStart()

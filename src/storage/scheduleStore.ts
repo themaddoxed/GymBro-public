@@ -60,6 +60,29 @@ function scheduledSlot(version: ScheduleRevision, occurrence: Pick<ScheduleSlot,
   }
 }
 
+// A repeated move keeps the first instant, but moving a released result
+// replaces its revision ID. Only trust a matching source if no earlier
+// occurrence could have supplied the same instant, even in another zone.
+function hasKnownMoveSource(slot: ScheduleSlot, versions: ScheduleRevision[], slots: ScheduleSlot[]) {
+  const date = slot.originalLocalDate
+  const time = slot.movedFrom
+  if (slot.movedFromTimezone || slot.retainedRevisionId || slot.firstRevisionId) return false
+  for (const version of versions) {
+    const source = version.id === slot.scheduleRevisionId
+    const matches = version.through && version.through >= date &&
+      occurrences({ ...version, through: null }, date, date).some(start => start.plannedAt === time)
+    if (!matches) {
+      if (source) return false
+      continue
+    }
+    const records = slots.filter(other => other.scheduleRevisionId === version.id &&
+      other.originalLocalDate === date && (other.movedFrom ?? other.plannedAt) === time)
+    if (records.length !== 1) return false
+    if (source) return version.timezone === slot.timezone
+  }
+  return false
+}
+
 // Older zone changes could reserve the earliest two alternatives for one
 // result. Replay only this specific gap, even if the cursor has passed it.
 function repairDoubleReservation(
@@ -98,8 +121,8 @@ function repairDoubleReservation(
       if (slot.scheduleRevisionId === version.id && slot.originalLocalDate === date) {
         accounted.add(slot.movedFrom ?? slot.plannedAt)
       }
-      // Moving a released reservation clears its revision metadata.
-      if (slot.movedFrom !== null && workoutLocalDate(slot.movedFrom, version.timezone) === date) return true
+      if (slot.movedFrom !== null && workoutLocalDate(slot.movedFrom, version.timezone) === date &&
+          !hasKnownMoveSource(slot, versions, slots)) return true
       if (!slot.linkedSessionId && !slot.retainedRevisionId && !slot.movedFromTimezone) return false
       return slotDate(slot) === date || workoutLocalDate(slot.plannedAt, version.timezone) === date
     })
