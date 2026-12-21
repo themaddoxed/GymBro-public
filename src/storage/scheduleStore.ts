@@ -1,7 +1,7 @@
 import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
 import { checkSchedule, readInitialSchedule, workoutLocalDate, type ScheduleSlot as WeeklyTime } from '../workout/stageA'
 import {
-  availableSlot, hasSlotAttempt, horizon, localInstant, matchesSlotDay, occurrences, releaseRevision,
+  availableSlot, hasSlotAttempt, horizon, localInstant, matchesSlotDay, occurrences, releaseRevision, retainedAtRevision,
   slotDate, slotsForSessionStart, slotStart,
   type ScheduleRevision, type ScheduleSlot,
 } from '../workout/schedule'
@@ -32,7 +32,7 @@ function keepsWeekday(version: ScheduleRevision, slot: ScheduleSlot) {
 
 // A linked result retains its recorded day. Reserve the day it would
 // occupy if released as well, so another edit cannot create a duplicate.
-function reservedDates(slot: ScheduleSlot, versions: ScheduleRevision[]) {
+export function reservedDates(slot: ScheduleSlot, versions: ScheduleRevision[]) {
   const dates = [slotDate(slot)]
   const target = releaseRevision(slot, versions)
   if (target && slot.timezone !== target.timezone && keepsWeekday(target, slot)) {
@@ -44,7 +44,7 @@ function reservedDates(slot: ScheduleSlot, versions: ScheduleRevision[]) {
 
 // A retained result takes one place in the new day's schedule. Match its
 // time if possible, otherwise use the earliest start, just as attachManual does.
-function replacementTime(version: ScheduleRevision, date: string, plannedAt: number, filled?: Set<number>) {
+export function replacementTime(version: ScheduleRevision, date: string, plannedAt: number, filled?: Set<number>) {
   // A delayed start can be at or before the edit. Match its exact time
   // even then, but only reserve an alternative that is still in the future.
   const effectiveFrom = Math.min(version.effectiveFrom, plannedAt - 1)
@@ -134,6 +134,7 @@ function repairDoubleReservation(
     // retained result on this day could legitimately occupy the second time.
     const history = versions.slice(0, i + 1)
     const accounted = new Set<number>()
+    let reserved = 1
     const ambiguous = slots.some(slot => {
       if (slot.id === original.id) return false
       if (slot.scheduleRevisionId === version.id && slot.originalLocalDate === date) {
@@ -141,12 +142,24 @@ function repairDoubleReservation(
       }
       if (slot.movedFrom !== null && workoutLocalDate(slot.movedFrom, version.timezone) === date &&
           !hasKnownMoveSource(slot, versions, slots)) return true
-      if (!slot.linkedSessionId && !slot.retainedRevisionId && !slot.movedFromTimezone) return false
+      if (!slot.linkedSessionId && !slot.retainedRevisionId && !slot.movedFromTimezone) {
+        // A free start can have expired since the edit. Replay its eligibility
+        // at generation, including a recovery delay. An exact match at or
+        // before the edit consumes no future alternative.
+        if (slot.status !== 'cancelled' && retainedAtRevision(slot, version, eligibleAfter) &&
+            couldReserveDate(slot, date, history) && replacementTime(version, date, slot.plannedAt) > version.effectiveFrom) {
+          reserved++
+        }
+        return false
+      }
       return couldReserveDate(slot, date, history)
     })
-    if (ambiguous || accounted.has(starts[0].plannedAt) || accounted.has(starts[1].plannedAt)) continue
-    if (starts.slice(2).some(start => !accounted.has(start.plannedAt))) continue
-    const slot = scheduledSlot(version, starts[1])
+    // The old generator consumed exactly one extra alternative. All starts
+    // through that gap must be absent and every later start accounted for.
+    if (ambiguous || reserved >= starts.length) continue
+    if (starts.slice(0, reserved + 1).some(start => accounted.has(start.plannedAt))) continue
+    if (starts.slice(reserved + 1).some(start => !accounted.has(start.plannedAt))) continue
+    const slot = scheduledSlot(version, starts[reserved])
     const next = versions[i + 1]
     if (next && next.effectiveFrom < slot.plannedAt) {
       slot.supersededAt = next.effectiveFrom

@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest'
 import type { Profile, WorkoutDatabase } from './workoutRepository'
 import { horizon, type ScheduleRevision, type ScheduleSlot } from '../workout/schedule'
-import { materialize } from './scheduleStore'
+import { editSchedule, materialize } from './scheduleStore'
 
 const date = '2026-12-10'
 const at = (time: string) => Date.parse(date + 'T' + time + 'Z')
@@ -30,7 +30,9 @@ function fixture(zone = 'Europe/Moscow', closed = false) {
   // Model separate reads so that only persisted changes survive reopening.
   const db = {
     sessions: { bulkGet: async (ids: string[]) => ids.map(id => structuredClone(sessions.get(id))) },
+    profiles: { put: async () => {} },
     scheduleRevisions: {
+      add: async (version: ScheduleRevision) => versions.push(structuredClone(version)),
       where: () => ({ equals: () => ({ sortBy: async () => structuredClone(versions) }) }),
       put: async (version: ScheduleRevision) => Object.assign(versions.at(-1)!, version),
     },
@@ -39,11 +41,11 @@ function fixture(zone = 'Europe/Moscow', closed = false) {
       bulkPut: async (items: ScheduleSlot[]) => items.forEach(item => slots.set(item.id, structuredClone(item))),
     },
   } as unknown as WorkoutDatabase
-  async function reopen(clock = now) {
-    await materialize(db, profile, clock, null)
+  async function reopen(clock = now, eligibleAfter: number | null = null) {
+    await materialize(db, profile, clock, eligibleAfter)
     return [...slots.values()].filter(item => item.originalLocalDate === date)
   }
-  return { prior, current, original, session, sessions, slots, versions, reopen }
+  return { db, prior, current, original, session, sessions, slots, versions, reopen }
 }
 
 for (const zone of ['UTC', 'Europe/Moscow']) {
@@ -365,3 +367,108 @@ test('leaves a gap unresolved when a move erased the source of a released reserv
   expect(await reopen()).toEqual([original])
   expect(slots.get(other.id)).toEqual(other)
 })
+
+for (const [editTime, deadline, reserved] of [
+  ['13:59:59', null, false],
+  ['14:00:00', null, true],
+  ['14:00:01', null, false],
+  ['14:10:00', '15:00', true],
+  ['15:00:00', '15:00', true],
+  ['15:00:01', '15:00', false],
+] as const) {
+  test('replays a free occurrence at the edit boundary ' + editTime + ' with deadline ' + deadline, async () => {
+    const eligibleAfter = deadline === null ? null : at(deadline)
+    const edit = at(editTime)
+    const { db, current, original, slots, versions, reopen } = fixture()
+    current.localTime = ['08:00', '14:00']
+    const [, free] = await reopen()
+    expect(free.plannedAt).toBe(at('14:00'))
+    await editSchedule(db, profile, current.id, {
+      kind: 'revise', timezone: 'UTC', times: [{ weekday: 4, time: '15:30' }, { weekday: 4, time: '16:00' }],
+    }, edit, eligibleAfter)
+    const generated = [...slots.values()].filter(slot => slot.originalLocalDate === date)
+    expect(generated.map(slot => slot.plannedAt)).toEqual(reserved
+      ? [original.plannedAt, free.plannedAt] : [original.plannedAt, free.plannedAt, at('16:00')])
+    const history = structuredClone(versions)
+    const expected = generated.map(slot => slot.id === free.id && slot.status === 'planned'
+      ? { ...slot, status: 'missed' } : slot)
+    expect(await reopen(edit + 1000, eligibleAfter)).toEqual(
+      eligibleAfter !== null && edit < eligibleAfter ? generated : expected)
+    expect(await reopen(at('15:05'), eligibleAfter)).toEqual(expected)
+    // Older databases had no second alternative even when the free occurrence
+    // had already expired or was superseded before its scheduled start.
+    const legacy = fixture('Europe/Moscow', true)
+    legacy.versions.splice(0, legacy.versions.length, ...structuredClone(history))
+    legacy.slots.set(free.id, structuredClone(generated[1]))
+    const upgraded = await legacy.reopen(at('15:06'), eligibleAfter)
+    expect(upgraded.map(slot => slot.plannedAt)).toEqual(expected.map(slot => slot.plannedAt))
+    expect(upgraded.slice(0, 2)).toEqual(expected.slice(0, 2))
+    expect(await legacy.reopen(at('15:07'), eligibleAfter)).toEqual(upgraded)
+    expect(legacy.versions).toEqual(history)
+  })
+}
+
+for (const cancelled of [false, true]) {
+  test('recovers when a prior start was ' + (cancelled ? 'explicitly cancelled' : 'matched exactly'), async () => {
+    const { reservation, current, original, slots, reopen } = editedAfterStart()
+    reservation.weekdays = [4, 4]
+    reservation.localTime = ['08:00', '09:00']
+    const earlier: ScheduleSlot = {
+      ...original, id: 'earlier', scheduleRevisionId: reservation.id, timezone: reservation.timezone,
+      linkedSessionId: null, plannedAt: current.effectiveFrom, status: cancelled ? 'cancelled' : 'missed',
+    }
+    slots.set(earlier.id, earlier)
+    if (!cancelled) {
+      current.weekdays.unshift(4)
+      current.localTime.unshift('09:00')
+    }
+    const day = await reopen(at('09:01'))
+    expect(day).toEqual([original, earlier, expect.objectContaining({ plannedAt: at('13:00'), status: 'planned' })])
+    expect(await reopen(at('09:02'))).toEqual(day)
+  })
+}
+
+for (const freeCount of [1, 2]) {
+  test('reserves one place per delayed start before repairing a three-start day: ' + freeCount, async () => {
+    const { db, current, slots, versions, reopen } = fixture()
+    current.localTime = freeCount === 1 ? ['08:00', '14:00'] : ['08:00', '13:00', '14:00']
+    current.weekdays = current.localTime.map(() => 4)
+    const earlier = await reopen()
+    const deadline = at('15:00')
+    await editSchedule(db, profile, current.id, {
+      kind: 'revise', timezone: 'UTC', times: ['15:30', '16:00', '17:00'].map(time => ({ weekday: 4, time })),
+    }, at('14:10'), deadline)
+    const generated = [...slots.values()].filter(slot => slot.originalLocalDate === date)
+    expect(generated.map(slot => slot.plannedAt)).toEqual([
+      ...earlier.map(slot => slot.plannedAt), ...(freeCount === 1 ? [at('17:00')] : []),
+    ])
+    const legacy = fixture('Europe/Moscow', true)
+    legacy.versions.splice(0, legacy.versions.length, ...structuredClone(versions))
+    for (const slot of earlier) legacy.slots.set(slot.id, structuredClone(slot))
+    for (const clock of ['14:11', '15:01', '17:01']) {
+      const fresh = await reopen(at(clock), deadline)
+      const upgraded = await legacy.reopen(at(clock), deadline)
+      expect(fresh.map(slot => slot.id)).toEqual(generated.map(slot => slot.id))
+      expect(upgraded.map(slot => ({ ...slot, id: undefined }))).toEqual(fresh.map(slot => ({ ...slot, id: undefined })))
+      expect(await legacy.reopen(at(clock), deadline)).toEqual(upgraded)
+    }
+  })
+}
+
+for (const moved of [false, true]) {
+  test('keeps a ' + (moved ? 'moved' : 'cancelled') + ' third start after two reservations', async () => {
+    const state = editedAfterStart()
+    const { reservation, original, current, slots, reopen } = state
+    reservation.weekdays = [4, 4]
+    reservation.localTime = ['08:00', '09:00']
+    const earlier: ScheduleSlot = {
+      ...original, id: 'earlier', scheduleRevisionId: reservation.id, timezone: reservation.timezone,
+      linkedSessionId: null, plannedAt: current.effectiveFrom, status: 'missed',
+    }
+    slots.set(earlier.id, earlier)
+    const third = thirdStart(state)
+    if (!moved) Object.assign(third, { status: 'cancelled', plannedAt: at('14:00'), movedFrom: null })
+    expect(await reopen(at('09:01'))).toEqual([original, earlier, third])
+    expect(await reopen(at('15:00'))).toEqual([original, earlier, third])
+  })
+}
