@@ -304,6 +304,27 @@ test.describe('exercise changes at 360×800', () => {
     expect(await page.evaluate(() => [innerWidth, innerHeight, navigator.maxTouchPoints]))
       .toEqual([360, 800, 1])
 
+    // Observe the trusted click on window even when the guard stops propagation.
+    async function tapSkip(point: { x: number; y: number }) {
+      const click = await skip.evaluateHandle(button => {
+        const observed = { at: 0, hit: false }
+        window.addEventListener('click', event => {
+          observed.at = performance.now()
+          observed.hit = event.isTrusted && event.composedPath().includes(button)
+        }, { capture: true, once: true })
+        return observed
+      })
+      await page.touchscreen.tap(point.x, point.y)
+      const { at, hit } = await click.jsonValue()
+      await click.dispose()
+      expect(hit).toBe(true)
+      return at
+    }
+
+    // Keep database and rendering latency outside the 300 ms repeat window.
+    await expect(extrasStep(page, 6)).toBeVisible()
+    await page.clock.pauseAt(await page.evaluate(() => Date.now()) + 350)
+    let previousRepeat = 0
     for (const ordinal of [6, 7, 8]) {
       await expect(extrasStep(page, ordinal)).toBeVisible()
       await skip.scrollIntoViewIfNeeded()
@@ -315,8 +336,8 @@ test.describe('exercise changes at 360×800', () => {
         : 0
       const point = { x: box.x + box.width / 2, y: box.y + (box.height + shift) / 2 }
       expect(await hitArea(point), `Set ${ordinal} at ${JSON.stringify(point)}`).toMatchObject({ hit: true })
-      const touchAt = performance.now()
-      await page.touchscreen.tap(point.x, point.y)
+      const touchAt = await tapSkip(point)
+      if (ordinal === 8) expect(touchAt - previousRepeat).toBe(350)
       await expect(extrasStep(page, ordinal + 1)).toBeVisible()
       const committed = await readDatabase(page)
       const { sessions: [session], setLogs } = committed
@@ -334,9 +355,9 @@ test.describe('exercise changes at 360×800', () => {
       expect(nextHitArea, `Set ${ordinal + 1} at ${JSON.stringify(point)}`).toMatchObject({ hit: true })
 
       // Repeat the actual touch point after IndexedDB and the UI have both advanced.
-      const remaining = 105 - (performance.now() - touchAt)
-      if (remaining > 0) await page.waitForTimeout(remaining)
-      await page.touchscreen.tap(point.x, point.y)
+      await page.clock.fastForward(105)
+      previousRepeat = await tapSkip(point)
+      expect(previousRepeat - touchAt).toBe(105)
       expect(await readDatabase(page)).toEqual(committed)
       await expect(extrasStep(page, ordinal + 1)).toBeVisible()
 
@@ -344,7 +365,8 @@ test.describe('exercise changes at 360×800', () => {
         // A small offset still hits the next skip button, outside the same-point guard.
         const shiftedPoint = { x: point.x + 16, y: point.y }
         expect(await hitArea(shiftedPoint)).toMatchObject({ hit: true })
-        await page.touchscreen.tap(shiftedPoint.x, shiftedPoint.y)
+        await page.clock.fastForward(105)
+        expect(await tapSkip(shiftedPoint) - touchAt).toBe(210)
         expect(await readDatabase(page)).toEqual(committed)
       }
 
@@ -354,7 +376,7 @@ test.describe('exercise changes at 360×800', () => {
         expect(await readDatabase(page)).toEqual(committed)
       } else {
         // The next loop deliberately skips set 8 on the same page after the guard expires.
-        await page.waitForTimeout(350)
+        await page.clock.fastForward(350)
       }
     }
 
