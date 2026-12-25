@@ -10,6 +10,13 @@ export type ScheduleRevision = {
   effectiveFrom: number
   revision: number
   through: string | null
+  // Missing on older revisions. An explicit null means no recovery delay.
+  generationEligibleAfter?: number | null
+  reservationDecisions?: {
+    originalLocalDate: string
+    plannedAt: number
+    action: 'keep' | 'restore'
+  }[]
 }
 
 export type ScheduleSlot = {

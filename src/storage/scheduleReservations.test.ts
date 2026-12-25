@@ -3,7 +3,7 @@ import type { Profile, Session, SetLog, WorkoutDatabase } from './workoutReposit
 import { recoveryDeadline } from '../workout/progression'
 import { pullUpId } from '../workout/stageA'
 import { horizon, type ScheduleRevision, type ScheduleSlot } from '../workout/schedule'
-import { attachManual, editSchedule, materialize } from './scheduleStore'
+import { attachManual, editSchedule, materialize, reservationQuestions } from './scheduleStore'
 
 const date = '2026-12-10'
 const at = (time: string) => Date.parse(date + 'T' + time + 'Z')
@@ -36,7 +36,7 @@ function fixture(zone = 'Europe/Moscow', closed = false) {
     scheduleRevisions: {
       add: async (version: ScheduleRevision) => versions.push(structuredClone(version)),
       where: () => ({ equals: () => ({ sortBy: async () => structuredClone(versions) }) }),
-      put: async (version: ScheduleRevision) => Object.assign(versions.at(-1)!, version),
+      put: async (version: ScheduleRevision) => Object.assign(versions.find(item => item.id === version.id)!, structuredClone(version)),
     },
     scheduleSlots: {
       get: async (id: string) => structuredClone(slots.get(id)),
@@ -589,8 +589,9 @@ for (const [earlier, later, reserved] of [
     const expected = before.map(slot => slot.id === original.id ? slot : { ...slot, status: 'missed' })
     expect(await reopen(next, latest)).toEqual(expected)
     expect(await reopen(next + 60000, latest)).toEqual(expected)
-    if (later === 'squat_bodyweight') expect(reads).toBe(0)
-    if (reserved && later === pullUpId) expect(reads).toBe(2)
+    // The generation snapshot survives later workouts without rereading history.
+    expect(versions.at(-1)?.generationEligibleAfter).toBe(deadline)
+    expect(reads).toBe(0)
     expect(slots.get(original.id)?.linkedSessionId).toBe(session.id)
     if (!reserved) {
       // A closed legacy horizon can still lack the legitimate second alternative.
@@ -647,8 +648,10 @@ for (const [exerciseId, laterPull] of [
   })
 }
 
-test('repairs a genuine closed gap when a backdated pull was saved after the edit', async () => {
+for (const performed of ['2026-12-09T07:00Z', '2026-12-08T16:00Z']) {
+  test('repairs a genuine closed gap with a known null deadline after backdating ' + performed, async () => {
   const { db, reservation, current, original, slots, reopen } = editedAfterStart()
+  current.generationEligibleAfter = null
   reservation.weekdays = [4, 4]
   reservation.localTime = ['08:00', '14:00']
   current.effectiveFrom = at('14:10')
@@ -661,7 +664,7 @@ test('repairs a genuine closed gap when a backdated pull was saved after the edi
   const { workouts, record } = workoutHistory(db)
   const next = Date.parse('2026-12-11T07:00Z')
   record('earlier', 'squat_bodyweight', Date.parse('2026-12-08T15:00Z'))
-  record('backdated', pullUpId, Date.parse('2026-12-09T07:00Z'), next)
+  record('backdated', pullUpId, Date.parse(performed), next)
   const deadline = recoveryDeadline(workouts)
   const repaired = await reopen(next, deadline)
   expect(repaired).toEqual([original, free, expect.objectContaining({
@@ -670,6 +673,156 @@ test('repairs a genuine closed gap when a backdated pull was saved after the edi
   expect(await reopen(next + 60000, deadline)).toEqual(repaired)
   workouts.pop()
   expect(await reopen(next + 120000, recoveryDeadline(workouts))).toEqual(repaired)
+  })
+}
+
+function uncertainDay() {
+  const state = editedAfterStart()
+  const { reservation, current, original, slots, versions, session } = state
+  reservation.weekdays = [4, 4]
+  reservation.localTime = ['08:00', '14:00']
+  current.effectiveFrom = at('14:10')
+  current.localTime = ['15:30', '16:00']
+  const free: ScheduleSlot = {
+    ...original, id: 'free', scheduleRevisionId: reservation.id, timezone: reservation.timezone,
+    linkedSessionId: null, plannedAt: at('14:00'), status: 'missed',
+  }
+  slots.set(free.id, free)
+  const clock = Date.parse('2026-12-11T07:00Z')
+  const questions = () => reservationQuestions(versions, [...slots.values()], new Map([[session.id, session as Session]]), clock)
+  return { ...state, free, clock, questions }
+}
+
+for (const change of ['delete', 'squats', 'resave', 'later pull', 'backdated pull', 'correct time']) {
+  test('generation recovery survives a history change: ' + change, async () => {
+    const { db, current, original, versions, reopen, session, slots } = fixture()
+    current.localTime = ['08:00', '14:00']
+    const { workouts, record } = workoutHistory(db)
+    const performed = Date.parse('2026-12-08T15:00Z')
+    const earlier = record('earlier', pullUpId, performed)
+    record(session.id, 'squat_bodyweight', session.startedAt).slotId = original.id
+    const initial = recoveryDeadline(workouts)
+    await reopen(now, initial)
+    await editSchedule(db, profile, current.id, {
+      kind: 'revise', timezone: 'UTC', times: ['15:30', '16:00'].map(time => ({ weekday: 4, time })),
+    }, at('14:10'), initial)
+    const version = versions.at(-1)!
+    expect(version.generationEligibleAfter).toBe(at('15:00'))
+    const next = Date.parse('2026-12-11T07:00Z')
+    const before = await reopen(next, initial)
+    expect(before.map(slot => slot.plannedAt)).toEqual([at('08:00'), at('14:00')])
+    const history = structuredClone(versions)
+    if (change === 'delete') workouts.shift()
+    else if (change === 'backdated pull') record('backdated', pullUpId, performed + 3600000, next)
+    else {
+      const set = workouts[0].sets[0]
+      set.savedAt = next
+      if (change === 'squats') set.exerciseId = 'squat_bodyweight'
+      if (change === 'correct time') earlier.startedAt = set.performedAt = performed - 2 * 3600000
+      if (change === 'later pull') record('later', pullUpId, next)
+    }
+    const latest = recoveryDeadline(workouts)
+    expect(await reopen(next + 60000, latest)).toEqual(before)
+    expect(await reopen(next + 120000, latest)).toEqual(before)
+    expect(versions).toEqual(history)
+    expect(reservationQuestions(versions, [...slots.values()], new Map([[session.id, session as Session]]), next)).toEqual([])
+  })
+}
+
+for (const deadline of [null, at('13:00'), at('15:00'), at('16:00'), Date.parse('2026-12-11T07:00Z')]) {
+  test('unknown generation recovery requires a choice regardless of current recovery ' + deadline, async () => {
+    const { db, current, original, free, versions, reopen, questions, clock } = uncertainDay()
+    const { record } = workoutHistory(db)
+    if (deadline !== null) record('pull', pullUpId, deadline - 48 * 3600000, clock)
+    const before = structuredClone(versions)
+    expect(current).not.toHaveProperty('generationEligibleAfter')
+    expect(await reopen(clock, deadline)).toEqual([original, free])
+    expect(await reopen(clock + 60000, deadline)).toEqual([original, free])
+    expect(questions()).toEqual([expect.objectContaining({
+      revisionId: current.id, originalLocalDate: date, plannedAt: at('16:00'), timezone: 'UTC', delayedIds: [free.id],
+    })])
+    expect(current).not.toHaveProperty('reservationDecisions')
+    expect(versions.slice(0, -1)).toEqual(before.slice(0, -1))
+    expect(current).toEqual({ ...before.at(-1), through: horizon(clock, 'UTC') })
+  })
+}
+
+for (const action of ['keep', 'restore'] as const) {
+  test('persists a reservation choice and rejects a competing answer: ' + action, async () => {
+    const { db, current, original, free, reopen, questions, clock } = uncertainDay()
+    await reopen(clock)
+    const [question] = questions()
+    const revision = structuredClone(current)
+    await editSchedule(db, profile, current.id, { kind: 'resolve', question, action }, clock, null)
+    expect(current).toEqual({ ...revision, reservationDecisions: [{ originalLocalDate: date, plannedAt: at('16:00'), action }] })
+    expect(questions()).toEqual([])
+    const saved = await reopen(clock + 60000)
+    expect(saved).toEqual(action === 'keep' ? [original, free] : [original, free, expect.objectContaining({
+      plannedAt: at('16:00'), scheduleRevisionId: current.id, status: 'missed', linkedSessionId: null,
+    })])
+    await expect(editSchedule(db, profile, current.id, {
+      kind: 'resolve', question, action: action === 'keep' ? 'restore' : 'keep',
+    }, clock + 120000, null)).rejects.toThrow('Расписание изменилось')
+    expect(await reopen(clock + 180000, at('15:00'))).toEqual(saved)
+    expect(await reopen(clock + 240000, null)).toEqual(saved)
+    expect(questions()).toEqual([])
+  })
+}
+
+for (const moved of [false, true]) {
+  test('rejects a stale reservation choice after a ' + (moved ? 'move' : 'cancellation'), async () => {
+    const { db, current, original, free, slots, questions, reopen, clock } = uncertainDay()
+    const [question] = questions()
+    const existing: ScheduleSlot = {
+      ...free, id: 'existing', scheduleRevisionId: current.id, status: moved ? 'planned' : 'cancelled',
+      plannedAt: moved ? Date.parse('2026-12-12T10:00Z') : at('16:00'), movedFrom: moved ? at('16:00') : null,
+    }
+    slots.set(existing.id, existing)
+    await expect(editSchedule(db, profile, current.id, { kind: 'resolve', question, action: 'restore' }, clock, null))
+      .rejects.toThrow('Расписание изменилось')
+    expect(await reopen(clock)).toEqual([original, free, existing])
+    expect(questions()).toEqual([])
+    expect(current).not.toHaveProperty('reservationDecisions')
+  })
+}
+
+test('a provable third start is restored once when one possible delay cannot fill the whole day', async () => {
+  const { current, original, free, reopen, questions, clock } = uncertainDay()
+  current.weekdays.push(4)
+  current.localTime.push('17:00')
+  const day = await reopen(clock)
+  expect(day).toEqual([original, free, expect.objectContaining({ plannedAt: at('17:00'), status: 'missed' })])
+  expect(questions()).toEqual([])
+  expect(await reopen(clock + 60000)).toEqual(day)
+  expect(questions()).toEqual([])
+})
+
+test('two starts delayed together cannot supply exactly one additional reservation', async () => {
+  const { reservation, current, original, free, slots, questions, reopen, clock } = uncertainDay()
+  reservation.weekdays.push(4)
+  reservation.localTime.push('13:00')
+  current.weekdays.push(4)
+  current.localTime.push('17:00')
+  const other = { ...free, id: 'other-free', plannedAt: at('13:00') }
+  slots.set(other.id, other)
+  expect(await reopen(clock)).toEqual([original, free, other])
+  expect(questions()).toEqual([])
+  expect(await reopen(clock + 60000)).toEqual([original, free, other])
+})
+
+test('a choice for an older revision preserves the newer revision and its cancellation boundary', async () => {
+  const { db, versions, current, questions, reopen, clock } = uncertainDay()
+  const later = { ...current, id: 'latest', revision: 4, effectiveFrom: at('15:00'), weekdays: [1, 2], through: horizon(clock, 'UTC') }
+  versions.push(later)
+  const before = structuredClone(later)
+  const [question] = questions()
+  expect(question.supersededAt).toBe(later.effectiveFrom)
+  await editSchedule(db, profile, later.id, { kind: 'resolve', question, action: 'restore' }, clock, null)
+  const day = await reopen(clock)
+  expect(day.at(-1)).toMatchObject({ scheduleRevisionId: current.id, status: 'cancelled', supersededAt: later.effectiveFrom })
+  expect(current.reservationDecisions).toEqual([{ originalLocalDate: date, plannedAt: at('16:00'), action: 'restore' }])
+  expect(later).toEqual(before)
+  expect(await reopen(clock + 60000)).toEqual(day)
 })
 
 test('replays a reattached result once in a closed horizon and respects subsequent cancellation', async () => {
