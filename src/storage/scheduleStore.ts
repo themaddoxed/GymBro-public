@@ -134,6 +134,23 @@ function possibleReservations(delayed: ScheduleSlot[], version: ScheduleRevision
 
 type ReservationGap = ReservationQuestion & { automatic: boolean }
 
+// A correction can expose the same reserved place in several calendars.
+// Follow its recorded ownership even while an intermediate occurrence is
+// linked. An explicit move or cancellation ends that relationship.
+function replacementIds(original: ScheduleSlot, slots: ScheduleSlot[]) {
+  const ids = new Set([original.id])
+  let added = true
+  while (added) {
+    added = false
+    for (const slot of slots) {
+      if (!slot.restoredFor || !ids.has(slot.restoredFor) || ids.has(slot.id) || slot.movedFrom !== null) continue
+      ids.add(slot.id)
+      added = true
+    }
+  }
+  return ids
+}
+
 // Inspect the persisted calendar without changing it. The same analysis is
 // used by the live calendar and by the transaction accepting a decision.
 function inspectReservations(
@@ -145,6 +162,7 @@ function inspectReservations(
   const zone = versions[origin].timezone
   const recorded = { ...original, timezone: zone }
   const date = slotDate(recorded)
+  const replacements = replacementIds(original, slots)
   let reservation: ScheduleRevision | undefined
   for (let i = origin + 1; i < versions.length; i++) {
     const version = versions[i]
@@ -157,7 +175,12 @@ function inspectReservations(
       // A release before a later edit no longer holds the original place.
       if (reservation !== version &&
           (original.releasedAt === undefined || original.releasedAt <= version.effectiveFrom)) break
-    } else if (startedAt === undefined || startedAt > reservation.effectiveFrom) continue
+    } else if (startedAt === undefined) {
+      // A detached original is evidence only in calendars where its own
+      // replacement was actually exposed by the correction.
+      if (!original.retainedFor || !slots.some(slot => slot.id !== original.id && replacements.has(slot.id) &&
+          slot.scheduleRevisionId === version.id && slot.originalLocalDate === date)) continue
+    } else if (startedAt > reservation.effectiveFrom) continue
     if (!version.through || version.through < date || reservation.timezone === zone ||
         version.reservationDecisions?.some(decision => decision.originalLocalDate === date) ||
         !keepsWeekday(reservation, recorded) ||
@@ -172,7 +195,9 @@ function inspectReservations(
     const delayed: ScheduleSlot[] = []
     let reserved = 1
     const ambiguous = slots.some(slot => {
-      if (slot.id === original.id) return false
+      // These rows represent the original reservation itself. Counting one
+      // as an independent start would shorten the missing prefix twice.
+      if (replacements.has(slot.id)) return false
       if (slot.scheduleRevisionId === version.id && slot.originalLocalDate === date) {
         accounted.add(slot.movedFrom ?? slot.plannedAt)
       }
@@ -222,7 +247,8 @@ function reservationGaps(
   const gaps: ReservationGap[] = []
   for (const slot of slots) {
     const session = slot.linkedSessionId ? sessions.get(slot.linkedSessionId) : undefined
-    if (!slot.retainedRevisionId && !(session && holdsReservation(slot, session))) continue
+    if (!slot.retainedRevisionId && !(session && holdsReservation(slot, session)) &&
+        !(slot.retainedFor && slot.supersededAt !== undefined && !slot.linkedSessionId)) continue
     inspectReservations(slot, versions, slots, now, session?.startedAt, gaps)
   }
   return gaps
@@ -289,6 +315,9 @@ async function materializeSchedule(
     if (slot.retainedSessionId) linked.add(slot.retainedSessionId)
   }
   const existing = new Map((await db.sessions.bulkGet([...linked])).map(session => [session?.id, session]))
+  // Capture the evidence before a release changes the source revision or
+  // exposes a replacement. Only the complete pass may commit a repair.
+  const pending = reservationGaps(versions, slots, existing, now)
   for (const slot of slots) {
     // A displaced workout can be deleted on another day. Forget only
     // that reservation, even when someone else is using the occurrence.
@@ -330,7 +359,7 @@ async function materializeSchedule(
         (slot.supersededAt === undefined || slot.retainedFor === released.id)) {
       // finishSlot has already detached an edited session. Its reservation
       // must survive a correction back to the original day, just as on deletion.
-      restoreDay(slots, versions, slot, slotDate(slot), now, changed, slot.id === releasedDaySlotId)
+      restoreDay(slots, versions, slot, slotDate(slot), now, changed, slot.id === releasedDaySlotId, pending)
     }
     // A round trip may have filled gaps in several revisions. Even if a
     // replacement has already elapsed, it was reserved by this same result.
@@ -429,6 +458,23 @@ async function materializeSchedule(
     }
   }
   const revisions = new Map(versions.map(version => [version.id, version]))
+  const releasedOwner = releasedDaySlotId && slots.find(slot => slot.id === releasedDaySlotId)
+  if (releasedOwner && releasedOwner.restoredFor && !releasedOwner.linkedSessionId &&
+      releasedOwner.status !== 'cancelled' && !releasedOwner.retainedRevisionId) {
+    // Deleting an intermediate result leaves its elapsed occurrence in
+    // place. Its covered alternatives must not become additional misses.
+    const root = slots.find(slot => slot.id === releasedOwner.restoredFor)
+    if (root?.retainedFor) {
+      const replacements = replacementIds(root, slots)
+      for (const item of slots) {
+        if (!item.covered || !replacements.has(item.id) || item.linkedSessionId ||
+            item.plannedAt <= releasedOwner.plannedAt || slotDate(item) !== slotDate(releasedOwner)) continue
+        item.covered = false
+        item.status = 'cancelled'
+        changed.add(item)
+      }
+    }
+  }
   for (const slot of slots) {
     if (slot.linkedSessionId || slot.movedFrom !== null || (slot.status === 'cancelled' && !slot.covered)) continue
     const performed = results.get(slotDate(slot))
@@ -614,7 +660,14 @@ function restoreDay(
   for (let i = index + 1; i < versions.length; i++) {
     const version = versions[i]
     if (workoutLocalDate(version.effectiveFrom, version.timezone) !== date) continue
-    for (const occurrence of occurrences({ ...version, through: null }, date)) {
+    // Release exactly the place occupied by this result. Other missing
+    // times may belong to earlier free starts delayed at generation.
+    // Their eligibility is evaluated by inspectReservations using this
+    // revision's saved deadline, or all possible deadlines for old data.
+    const replacement = replacementTime(version, date, original.plannedAt)
+    if (!Number.isFinite(replacement) || replacement <= version.effectiveFrom) continue
+    for (const occurrence of occurrences({ ...version, through: null }, date, date)) {
+      if (occurrence.plannedAt !== replacement) continue
       // Match the particular time even if a different start on this day
       // already exists or this occurrence was explicitly cancelled or moved.
       const existing = slots.find(slot => slot.scheduleRevisionId === version.id && slot.originalLocalDate === date &&
@@ -634,7 +687,7 @@ function restoreDay(
           pending.some(item => !item.automatic && item.revisionId === version.id &&
             item.originalLocalDate === date && item.plannedAt === occurrence.plannedAt)) continue
       const slot = scheduledSlot(version, occurrence)
-      if (slot.plannedAt === replacementTime(version, date, original.plannedAt)) slot.restoredFor = original.id
+      slot.restoredFor = original.id
       const next = versions[i + 1]
       if (next && next.effectiveFrom < slot.plannedAt) {
         slot.supersededAt = next.effectiveFrom

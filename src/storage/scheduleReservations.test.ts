@@ -866,6 +866,83 @@ test('replays a reattached result once in a closed horizon and respects subseque
   expect(legacy.session).toEqual(session)
 })
 
+for (const later of ['16:00', '17:20']) {
+  for (const recovery of ['delayed', 'unknown', 'none'] as const) {
+    test(`replays a corrected reservation at ${later} with ${recovery} recovery`, async () => {
+      const state = uncertainDay()
+      const { db, session, current, original, free, clock, questions, reopen, versions } = state
+      current.localTime = ['15:30', later]
+      if (recovery !== 'unknown') current.generationEligibleAfter = recovery === 'none' ? null : at('15:00')
+      const before = await reopen(clock)
+      const legitimate = recovery === 'none'
+      expect(before.map(slot => slot.plannedAt)).toEqual([at('08:00'), at('14:00'), ...(legitimate ? [at(later)] : [])])
+      const expected = questions()
+      expect(expected).toHaveLength(recovery === 'unknown' ? 1 : 0)
+      if (expected.length) expect(expected[0]).toMatchObject({ originalId: original.id, plannedAt: at(later), delayedIds: [free.id] })
+      const history = structuredClone(versions)
+      let time = clock
+      const links = new Map<string, string>()
+      for (const performed of ['07:03', '07:00', '07:03', '07:00']) {
+        const previous = { ...session, profileId: profile.id, timezoneAtStart: state.prior.timezone, status: 'completed' } as Session
+        const updated = { ...previous, startedAt: at(performed), slotId: null }
+        time += 60000
+        await attachManual(db, profile, updated, time, null, previous)
+        Object.assign(session, updated)
+        const day = await reopen(time)
+        const visible = day.filter(slot => slot.status !== 'cancelled').sort((a, b) => a.plannedAt - b.plannedAt)
+        expect(visible.map(slot => slot.plannedAt)).toEqual(before.map(slot => slot.plannedAt))
+        expect(visible[0]).toMatchObject({ linkedSessionId: session.id, status: 'completed' })
+        expect(visible.slice(1)).toEqual(before.slice(1))
+        expect(session.slotId).toBe(visible[0].id)
+        if (performed === '07:00') expect(session.slotId).toBe(original.id)
+        else expect(session.slotId).not.toBe(original.id)
+        if (links.has(performed)) expect(session.slotId).toBe(links.get(performed))
+        links.set(performed, session.slotId)
+        expect(questions()).toEqual(expected)
+        expect(await reopen(time + 1000, at('15:00'))).toEqual(day)
+        expect(questions()).toEqual(expected)
+        expect(versions).toEqual(history)
+      }
+    })
+  }
+}
+
+for (const action of ['keep', 'restore'] as const) {
+  test('answers a deferred question after crossing the revision twice: ' + action, async () => {
+    const state = uncertainDay()
+    const { db, session, original, current, free, reopen, questions, clock } = state
+    await reopen(clock)
+    const [question] = questions()
+    let time = clock
+    async function correct(performed: string) {
+      const previous = { ...session, profileId: profile.id, timezoneAtStart: state.prior.timezone, status: 'completed' } as Session
+      const updated = { ...previous, startedAt: at(performed), slotId: null }
+      time += 60000
+      await attachManual(db, profile, updated, time, null, previous)
+      Object.assign(session, updated)
+      return reopen(time)
+    }
+    await correct('07:03')
+    expect(questions()).toEqual([question])
+    await correct('07:00')
+    expect(questions()).toEqual([question])
+    expect(current.reservationDecisions).toBeUndefined()
+    await editSchedule(db, profile, current.id, { kind: 'resolve', question, action }, time, null)
+    const saved = await reopen(time)
+    const extra = saved.filter(slot => slot.plannedAt === question.plannedAt)
+    expect(extra).toHaveLength(action === 'restore' ? 1 : 0)
+    for (const performed of ['07:03', '07:00']) {
+      const day = await correct(performed)
+      expect(day.filter(slot => slot.plannedAt === question.plannedAt)).toEqual(extra)
+      expect(day.find(slot => slot.id === free.id)).toEqual(free)
+      expect(questions()).toEqual([])
+      expect(await reopen(time + 1000)).toEqual(day)
+    }
+    expect(session.slotId).toBe(original.id)
+    expect(current.reservationDecisions).toEqual([{ originalLocalDate: date, plannedAt: question.plannedAt, action }])
+  })
+}
+
 test('a late link on a superseded occurrence does not establish a reservation', async () => {
   const { current, original, reopen } = fixture('Europe/Moscow', true)
   original.supersededAt = current.effectiveFrom
