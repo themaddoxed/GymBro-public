@@ -1,5 +1,7 @@
 import { expect, test } from 'vitest'
-import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
+import type { Profile, Session, SetLog, WorkoutDatabase } from './workoutRepository'
+import { recoveryDeadline } from '../workout/progression'
+import { pullUpId } from '../workout/stageA'
 import { horizon, type ScheduleRevision, type ScheduleSlot } from '../workout/schedule'
 import { attachManual, editSchedule, materialize } from './scheduleStore'
 
@@ -508,6 +510,74 @@ test('resaving a manual result preserves a second reservation delayed by recover
   expect(await reopen(at('15:01'), deadline)).toEqual([before[0], { ...before[1], status: 'missed' }])
   expect(versions).toEqual(history)
 })
+
+for (const [earlier, later, reserved] of [
+  [pullUpId, pullUpId, true],
+  [pullUpId, 'squat_bodyweight', true],
+  ['squat_bodyweight', pullUpId, false],
+] as const) {
+  test('replays recovery at the edit after ' + earlier + ' followed by ' + later, async () => {
+    const state = fixture()
+    const { current, db, original, session, slots, versions, reopen } = state
+    current.effectiveFrom = at('07:01')
+    current.localTime = ['08:00', '14:00']
+    const workouts: { session: Session; sets: SetLog[] }[] = []
+    function record(id: string, exerciseId: string, performedAt: number) {
+      const workout = {
+        id, profileId: profile.id, startedAt: performedAt, status: 'completed', mode: 'manual',
+        slotId: id === session.id ? original.id : null,
+      } as Session
+      const set = {
+        id: id + ':1', sessionId: id, exerciseId, attempted: true, status: 'done', performedAt, savedAt: performedAt,
+      } as SetLog
+      workouts.push({ session: workout, sets: [set] })
+    }
+    let reads = 0
+    Object.assign(db.sessions, {
+      where: () => ({ equals: (id: string) => ({
+        toArray: async () => structuredClone(workouts.map(item => item.session).filter(item => item.profileId === id)),
+      }) }),
+    })
+    Object.assign(db, { setLogs: { toArray: async () => {
+      reads++
+      return structuredClone(workouts.flatMap(item => item.sets))
+    } } })
+    record('earlier', earlier, Date.parse('2026-12-08T15:00Z'))
+    record(session.id, 'squat_bodyweight', session.startedAt)
+    const deadline = recoveryDeadline(workouts)
+    await reopen(current.effectiveFrom, deadline)
+    await editSchedule(db, profile, current.id, {
+      kind: 'revise', timezone: 'UTC', times: ['15:30', '16:00'].map(time => ({ weekday: 4, time })),
+    }, at('14:10'), deadline)
+    expect(reads).toBe(0)
+    const before = await resave(state, '14:12', '07:00', deadline)
+    expect(reads).toBe(0)
+    const times = reserved ? [at('08:00'), at('14:00')] : [at('08:00'), at('14:00'), at('16:00')]
+    expect(before.map(slot => slot.plannedAt)).toEqual(times)
+    const history = structuredClone(versions)
+    const next = Date.parse('2026-12-11T07:00Z')
+    record('later', later, next)
+    const latest = recoveryDeadline(workouts)
+    const expected = before.map(slot => slot.id === original.id ? slot : { ...slot, status: 'missed' })
+    expect(await reopen(next, latest)).toEqual(expected)
+    expect(await reopen(next + 60000, latest)).toEqual(expected)
+    if (later === 'squat_bodyweight') expect(reads).toBe(0)
+    if (reserved && later === pullUpId) expect(reads).toBe(2)
+    expect(slots.get(original.id)?.linkedSessionId).toBe(session.id)
+    if (!reserved) {
+      // A closed legacy horizon can still lack the legitimate second alternative.
+      const legacy = fixture('Europe/Moscow', true)
+      legacy.versions.splice(0, legacy.versions.length, ...structuredClone(history))
+      legacy.slots.set(before[1].id, structuredClone(before[1]))
+      Object.assign(legacy.db.sessions, { where: db.sessions.where })
+      Object.assign(legacy.db, { setLogs: db.setLogs })
+      const repaired = await legacy.reopen(next, latest)
+      expect(repaired.map(slot => slot.plannedAt)).toEqual(times)
+      expect(repaired[2].status).toBe('missed')
+      expect(await legacy.reopen(next + 60000, latest)).toEqual(repaired)
+    }
+  })
+}
 
 test('replays a reattached result once in a closed horizon and respects subsequent cancellation', async () => {
   const state = fixture()

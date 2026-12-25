@@ -1,4 +1,5 @@
-import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
+import type { Profile, Session, SetLog, WorkoutDatabase } from './workoutRepository'
+import { recoveryDeadline } from '../workout/progression'
 import { checkSchedule, readInitialSchedule, workoutLocalDate, type ScheduleSlot as WeeklyTime } from '../workout/stageA'
 import {
   availableSlot, hasSlotAttempt, horizon, localInstant, matchesSlotDay, occurrences, releaseRevision, retainedAtRevision,
@@ -100,11 +101,38 @@ function couldReserveDate(slot: ScheduleSlot, date: string, history: ScheduleRev
     (slotDate(slot) === date || workoutLocalDate(slot.plannedAt, target.timezone) === date)
 }
 
+// Read the profile's attempts only if a gap depends on a delayed start.
+// A later pull must not replace the deadline in force when the schedule changed.
+function revisionDeadlines(db: WorkoutDatabase, profileId: string, eligibleAfter: number | null) {
+  let workouts: { session: Session; sets: SetLog[] }[] | undefined
+  const deadlines = new Map<number, number | null>()
+  return async (at: number) => {
+    // Recovery lasts 48 hours. A later attempt would put the deadline beyond this boundary.
+    if (eligibleAfter === null || eligibleAfter <= at + 48 * 3600000) return eligibleAfter
+    if (!workouts) {
+      const sessions = await db.sessions.where('profileId').equals(profileId).toArray()
+      const logs = new Map<string, SetLog[]>()
+      for (const log of await db.setLogs.toArray()) {
+        if (!logs.has(log.sessionId)) logs.set(log.sessionId, [])
+        logs.get(log.sessionId)!.push(log)
+      }
+      workouts = sessions.map(session => ({ session, sets: logs.get(session.id) ?? [] }))
+    }
+    if (!deadlines.has(at)) {
+      const prior = workouts.filter(({ session }) => session.startedAt <= at)
+        .map(({ session, sets }) => ({ session, sets: sets.filter(set => set.performedAt !== null && set.performedAt <= at) }))
+      deadlines.set(at, recoveryDeadline(prior))
+    }
+    return deadlines.get(at)!
+  }
+}
+
 // Older zone changes could reserve the earliest two alternatives for one
 // result. Replay only this specific gap, even if the cursor has passed it.
-function repairDoubleReservation(
+async function repairDoubleReservation(
   original: ScheduleSlot, versions: ScheduleRevision[], slots: ScheduleSlot[], changed: Set<ScheduleSlot>,
   now: number, eligibleAfter: number | null, startedAt: number | undefined,
+  deadlineAt: ReturnType<typeof revisionDeadlines>,
 ) {
   const origin = versions.findIndex(version => version.id === (original.retainedRevisionId ?? original.scheduleRevisionId))
   if (origin < 0 || origin === versions.length - 1) return
@@ -134,6 +162,7 @@ function repairDoubleReservation(
     // retained result on this day could legitimately occupy the second time.
     const history = versions.slice(0, i + 1)
     const accounted = new Set<number>()
+    const delayed: ScheduleSlot[] = []
     let reserved = 1
     const ambiguous = slots.some(slot => {
       if (slot.id === original.id) return false
@@ -146,9 +175,10 @@ function repairDoubleReservation(
         // A free start can have expired since the edit. Replay its eligibility
         // at generation, including a recovery delay. An exact match at or
         // before the edit consumes no future alternative.
-        if (slot.status !== 'cancelled' && retainedAtRevision(slot, version, eligibleAfter) &&
+        if (slot.status !== 'cancelled' && retainedAtRevision(slot, version, version.effectiveFrom) &&
             couldReserveDate(slot, date, history) && replacementTime(version, date, slot.plannedAt) > version.effectiveFrom) {
-          reserved++
+          if (slot.plannedAt === version.effectiveFrom) reserved++
+          else delayed.push(slot)
         }
         return false
       }
@@ -157,8 +187,14 @@ function repairDoubleReservation(
     // The old generator consumed exactly one extra alternative. All starts
     // through that gap must be absent and every later start accounted for.
     if (ambiguous || reserved >= starts.length) continue
-    if (starts.slice(0, reserved + 1).some(start => accounted.has(start.plannedAt))) continue
-    if (starts.slice(reserved + 1).some(start => !accounted.has(start.plannedAt))) continue
+    const missing = starts.filter(start => !accounted.has(start.plannedAt)).length
+    if (missing < reserved + 1 || missing > reserved + delayed.length + 1) continue
+    if (starts.slice(0, missing).some(start => accounted.has(start.plannedAt))) continue
+    if (delayed.length) {
+      const deadline = await deadlineAt(version.effectiveFrom)
+      reserved += delayed.filter(slot => retainedAtRevision(slot, version, deadline)).length
+    }
+    if (missing !== reserved + 1) continue
     const slot = scheduledSlot(version, starts[reserved])
     const next = versions[i + 1]
     if (next && next.effectiveFrom < slot.plannedAt) {
@@ -290,10 +326,11 @@ async function materializeSchedule(
   // Wait for the final pass in this transaction with the full recovery
   // deadline before persisting a repair inside an already generated day.
   if (phase === 'complete') {
+    const deadlineAt = revisionDeadlines(db, profile.id, eligibleAfter)
     for (const slot of slots) {
       const session = slot.linkedSessionId ? existing.get(slot.linkedSessionId) : undefined
       if (!slot.retainedRevisionId && !(session && holdsReservation(slot, session))) continue
-      repairDoubleReservation(slot, versions, slots, changed, now, eligibleAfter, session?.startedAt)
+      await repairDoubleReservation(slot, versions, slots, changed, now, eligibleAfter, session?.startedAt, deadlineAt)
     }
   }
   const through = horizon(now, current.timezone)
