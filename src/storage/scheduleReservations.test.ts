@@ -432,6 +432,33 @@ for (const cancelled of [false, true]) {
   })
 }
 
+function workoutHistory(db: WorkoutDatabase) {
+  const workouts: { session: Session; sets: SetLog[] }[] = []
+  function record(id: string, exerciseId: string, performedAt: number, savedAt = performedAt) {
+    const session = {
+      id, profileId: profile.id, mode: 'manual', status: 'completed', startedAt: performedAt,
+      endedAt: performedAt, localDate: new Date(performedAt).toISOString().slice(0, 10),
+      timezoneAtStart: 'UTC', slotId: null,
+    } as Session
+    const set = {
+      id: id + ':1', sessionId: id, exerciseId, attempted: true, status: 'done', performedAt, savedAt,
+    } as SetLog
+    workouts.push({ session, sets: [set] })
+    return session
+  }
+  Object.assign(db.sessions, {
+    where: () => ({ equals: (id: string) => ({
+      toArray: async () => structuredClone(workouts.map(item => item.session).filter(item => item.profileId === id)),
+      first: async () => undefined,
+      filter: (predicate: (session: Session) => boolean) => ({
+        first: async () => workouts.map(item => item.session).find(item => item.profileId === id && predicate(item)),
+      }),
+    }) }),
+  })
+  Object.assign(db, { setLogs: { toArray: async () => structuredClone(workouts.flatMap(item => item.sets)) } })
+  return { workouts, record }
+}
+
 for (const freeCount of [1, 2]) {
   test('reserves one place per delayed start before repairing a three-start day: ' + freeCount, async () => {
     const { db, current, slots, versions, reopen } = fixture()
@@ -449,6 +476,7 @@ for (const freeCount of [1, 2]) {
     const legacy = fixture('Europe/Moscow', true)
     legacy.versions.splice(0, legacy.versions.length, ...structuredClone(versions))
     for (const slot of earlier) legacy.slots.set(slot.id, structuredClone(slot))
+    workoutHistory(legacy.db).record('earlier', pullUpId, Date.parse('2026-12-08T15:00Z'))
     for (const clock of ['14:11', '15:01', '17:01']) {
       const fresh = await reopen(at(clock), deadline)
       const upgraded = await legacy.reopen(at(clock), deadline)
@@ -578,6 +606,71 @@ for (const [earlier, later, reserved] of [
     }
   })
 }
+
+for (const [exerciseId, laterPull] of [
+  [pullUpId, false],
+  ['squat_bodyweight', false],
+  [pullUpId, true],
+] as const) {
+  test('preserves the edit reservation after backdating ' + exerciseId + ' with later pull ' + laterPull, async () => {
+    const { db, current, original, session, slots, reopen } = fixture()
+    current.effectiveFrom = at('07:01')
+    current.localTime = ['08:00', '14:00']
+    const { workouts, record } = workoutHistory(db)
+    record('earlier', pullUpId, Date.parse('2026-12-08T15:00Z'))
+    record(session.id, 'squat_bodyweight', session.startedAt).slotId = original.id
+    const deadline = recoveryDeadline(workouts)
+    expect(deadline).toBe(at('15:00'))
+    await reopen(current.effectiveFrom, deadline)
+    await editSchedule(db, profile, current.id, {
+      kind: 'revise', timezone: 'UTC', times: ['15:30', '16:00'].map(time => ({ weekday: 4, time })),
+    }, at('14:10'), deadline)
+    const next = Date.parse('2026-12-11T07:00Z')
+    const before = await reopen(next, deadline)
+    expect(before).toEqual([original, expect.objectContaining({ plannedAt: at('14:00'), status: 'missed' })])
+    if (laterPull) record('later', pullUpId, next)
+    const savedAt = next + 60000
+    const performedAt = Date.parse('2026-12-09T07:00Z')
+    const entry = record('backdated', exerciseId, performedAt, savedAt)
+    await attachManual(db, profile, entry, savedAt, deadline)
+    expect(entry.slotId).toBeNull()
+    const latest = recoveryDeadline(workouts)
+    expect(latest).toBe(laterPull ? next + 48 * 3600000 : exerciseId === pullUpId ? next : deadline)
+    expect(await reopen(savedAt, latest)).toEqual(before)
+    expect(await reopen(savedAt + 60000, latest)).toEqual(before)
+    expect(await reopen(savedAt + 120000, latest)).toEqual(before)
+    expect(workouts.pop()?.session.id).toBe(entry.id)
+    const restored = recoveryDeadline(workouts)
+    expect(await reopen(savedAt + 180000, restored)).toEqual(before)
+    expect(await reopen(savedAt + 240000, restored)).toEqual(before)
+    expect(slots.get(original.id)?.linkedSessionId).toBe(session.id)
+  })
+}
+
+test('repairs a genuine closed gap when a backdated pull was saved after the edit', async () => {
+  const { db, reservation, current, original, slots, reopen } = editedAfterStart()
+  reservation.weekdays = [4, 4]
+  reservation.localTime = ['08:00', '14:00']
+  current.effectiveFrom = at('14:10')
+  current.localTime = ['15:30', '16:00']
+  const free: ScheduleSlot = {
+    ...original, id: 'free', scheduleRevisionId: reservation.id, timezone: reservation.timezone,
+    linkedSessionId: null, plannedAt: at('14:00'), status: 'missed',
+  }
+  slots.set(free.id, free)
+  const { workouts, record } = workoutHistory(db)
+  const next = Date.parse('2026-12-11T07:00Z')
+  record('earlier', 'squat_bodyweight', Date.parse('2026-12-08T15:00Z'))
+  record('backdated', pullUpId, Date.parse('2026-12-09T07:00Z'), next)
+  const deadline = recoveryDeadline(workouts)
+  const repaired = await reopen(next, deadline)
+  expect(repaired).toEqual([original, free, expect.objectContaining({
+    scheduleRevisionId: current.id, plannedAt: at('16:00'), status: 'missed',
+  })])
+  expect(await reopen(next + 60000, deadline)).toEqual(repaired)
+  workouts.pop()
+  expect(await reopen(next + 120000, recoveryDeadline(workouts))).toEqual(repaired)
+})
 
 test('replays a reattached result once in a closed horizon and respects subsequent cancellation', async () => {
   const state = fixture()

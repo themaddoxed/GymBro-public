@@ -107,8 +107,9 @@ function revisionDeadlines(db: WorkoutDatabase, profileId: string, eligibleAfter
   let workouts: { session: Session; sets: SetLog[] }[] | undefined
   const deadlines = new Map<number, number | null>()
   return async (at: number) => {
-    // Recovery lasts 48 hours. A later attempt would put the deadline beyond this boundary.
-    if (eligibleAfter === null || eligibleAfter <= at + 48 * 3600000) return eligibleAfter
+    // Removing later entries can only move the deadline earlier. Even a
+    // pre-edit attempt may have been entered after the schedule changed.
+    if (eligibleAfter === null || eligibleAfter < at) return eligibleAfter
     if (!workouts) {
       const sessions = await db.sessions.where('profileId').equals(profileId).toArray()
       const logs = new Map<string, SetLog[]>()
@@ -120,7 +121,9 @@ function revisionDeadlines(db: WorkoutDatabase, profileId: string, eligibleAfter
     }
     if (!deadlines.has(at)) {
       const prior = workouts.filter(({ session }) => session.startedAt <= at)
-        .map(({ session, sets }) => ({ session, sets: sets.filter(set => set.performedAt !== null && set.performedAt <= at) }))
+        .map(({ session, sets }) => ({
+          session, sets: sets.filter(set => set.performedAt !== null && set.performedAt <= at && set.savedAt <= at),
+        }))
       deadlines.set(at, recoveryDeadline(prior))
     }
     return deadlines.get(at)!
@@ -191,6 +194,11 @@ async function repairDoubleReservation(
     if (missing < reserved + 1 || missing > reserved + delayed.length + 1) continue
     if (starts.slice(0, missing).some(start => accounted.has(start.plannedAt))) continue
     if (delayed.length) {
+      // A deadline on another local day can conceal an earlier delay.
+      // Replay history before filling a gap, unless the current deadline
+      // already accounts for every missing start within the recovery window.
+      if (eligibleAfter !== null && eligibleAfter <= version.effectiveFrom + 48 * 3600000 &&
+          missing <= reserved + delayed.filter(slot => retainedAtRevision(slot, version, eligibleAfter)).length) continue
       const deadline = await deadlineAt(version.effectiveFrom)
       reserved += delayed.filter(slot => retainedAtRevision(slot, version, deadline)).length
     }
