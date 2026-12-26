@@ -136,14 +136,16 @@ type ReservationGap = ReservationQuestion & { automatic: boolean }
 
 // A correction can expose the same reserved place in several calendars.
 // Follow its recorded ownership even while an intermediate occurrence is
-// linked. An explicit move or cancellation ends that relationship.
-function replacementIds(original: ScheduleSlot, slots: ScheduleSlot[]) {
+// linked. A cancelled replacement still documents the original reservation,
+// but an explicit cancellation ends its participation in live coverage.
+function replacementIds(original: ScheduleSlot, slots: ScheduleSlot[], live = false) {
   const ids = new Set([original.id])
   let added = true
   while (added) {
     added = false
     for (const slot of slots) {
       if (!slot.restoredFor || !ids.has(slot.restoredFor) || ids.has(slot.id) || slot.movedFrom !== null) continue
+      if (live && slot.status === 'cancelled' && slot.covered === undefined && slot.supersededAt === undefined) continue
       ids.add(slot.id)
       added = true
     }
@@ -474,7 +476,7 @@ async function materializeSchedule(
     // place. Its covered alternatives must not become additional misses.
     const root = slots.find(slot => slot.id === releasedOwner.restoredFor)
     if (root?.retainedFor) {
-      const replacements = replacementIds(root, slots)
+      const replacements = replacementIds(root, slots, true)
       for (const item of slots) {
         if (!item.covered || !replacements.has(item.id) || item.linkedSessionId ||
             item.plannedAt <= releasedOwner.plannedAt || slotDate(item) !== slotDate(releasedOwner)) continue
@@ -559,7 +561,9 @@ export async function editSchedule(
     throw new RangeError('Перенос и отмена доступны только для будущего свободного занятия')
   }
   if (edit.kind === 'cancel') {
-    await db.scheduleSlots.put({ ...slot, status: 'cancelled', restoredFor: undefined })
+    // Keep provenance for historical replay. Only automatic uncovering leaves
+    // covered === false, which permits restoreDay to reuse the same ID.
+    await db.scheduleSlots.put({ ...slot, status: 'cancelled', covered: undefined })
     return
   }
   const plannedAt = localInstant(edit.date, edit.time, current.timezone)
@@ -682,7 +686,7 @@ function restoreDay(
       const existing = slots.find(slot => slot.scheduleRevisionId === version.id && slot.originalLocalDate === date &&
         (slot.movedFrom ?? slot.plannedAt) === occurrence.plannedAt)
       if (existing) {
-        if (existing.restoredFor === original.id && !existing.covered &&
+        if (existing.restoredFor === original.id && existing.covered === false && existing.movedFrom === null &&
             existing.status === 'cancelled' && existing.supersededAt === undefined) {
           existing.status = 'planned'
           changes.add(existing)

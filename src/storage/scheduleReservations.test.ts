@@ -554,29 +554,14 @@ for (const [earlier, later, reserved] of [
     const { current, db, original, session, slots, versions, reopen } = state
     current.effectiveFrom = at('07:01')
     current.localTime = ['08:00', '14:00']
-    const workouts: { session: Session; sets: SetLog[] }[] = []
-    function record(id: string, exerciseId: string, performedAt: number) {
-      const workout = {
-        id, profileId: profile.id, startedAt: performedAt, status: 'completed', mode: 'manual',
-        slotId: id === session.id ? original.id : null,
-      } as Session
-      const set = {
-        id: id + ':1', sessionId: id, exerciseId, attempted: true, status: 'done', performedAt, savedAt: performedAt,
-      } as SetLog
-      workouts.push({ session: workout, sets: [set] })
-    }
+    const { workouts, record } = workoutHistory(db)
     let reads = 0
-    Object.assign(db.sessions, {
-      where: () => ({ equals: (id: string) => ({
-        toArray: async () => structuredClone(workouts.map(item => item.session).filter(item => item.profileId === id)),
-      }) }),
-    })
     Object.assign(db, { setLogs: { toArray: async () => {
       reads++
       return structuredClone(workouts.flatMap(item => item.sets))
     } } })
     record('earlier', earlier, Date.parse('2026-12-08T15:00Z'))
-    record(session.id, 'squat_bodyweight', session.startedAt)
+    record(session.id, 'squat_bodyweight', session.startedAt).slotId = original.id
     const deadline = recoveryDeadline(workouts)
     await reopen(current.effectiveFrom, deadline)
     await reviseAfternoon(db, current.id, deadline)
@@ -944,9 +929,9 @@ test('a recovery deadline on another day leaves the legitimate second start inta
   expect(await reopen(at('16:01'), deadline)).toEqual([before[0], before[1], { ...before[2], status: 'missed' }])
 })
 
-for (const action of ['unchanged', 'cancel', 'move', 'move and cancel', 'replacement']) {
+for (const action of ['unchanged', 'cancel', 'move', 'move and cancel', 'replacement', 'move replacement']) {
   test('uses only an independent third start as evidence against a delay: ' + action, async () => {
-    const { current, original, free, slots, reopen, questions, clock } = uncertainDay()
+    const { db, current, original, free, slots, reopen, questions, clock } = uncertainDay()
     current.weekdays.push(4)
     current.localTime.push('17:00')
     const moved = action.startsWith('move')
@@ -955,14 +940,28 @@ for (const action of ['unchanged', 'cancel', 'move', 'move and cancel', 'replace
       plannedAt: moved ? Date.parse('2026-12-12T10:00Z') : at('17:00'),
       movedFrom: moved ? at('17:00') : null, status: action.endsWith('cancel') ? 'cancelled' : 'planned',
     }
-    if (action === 'replacement') third.restoredFor = free.id
+    if (action.endsWith('replacement')) third.restoredFor = free.id
     slots.set(third.id, third)
     const before = structuredClone([original, free, third])
     const day = await reopen(at('14:59'))
-    if (action === 'replacement') {
+    if (third.restoredFor) {
       expect(day).toEqual(before)
+      const [question] = questions()
       expect(questions()).toEqual([expect.objectContaining({ plannedAt: at('16:00') })])
       expect(current.reservationDecisions).toBeUndefined()
+      await editSchedule(db, profile, current.id, { kind: 'cancel', slot: third }, at('14:59'), null)
+      const cancelled = [original, free, { ...third, status: 'cancelled' }]
+      for (const time of [at('14:59'), clock, clock + 1]) {
+        expect(await reopen(time)).toEqual(cancelled)
+        expect(questions()).toEqual([question])
+        expect(current.reservationDecisions).toBeUndefined()
+      }
+      const choice = moved ? 'keep' : 'restore'
+      await editSchedule(db, profile, current.id, { kind: 'resolve', question, action: choice }, clock + 2, null)
+      const saved = await reopen(clock + 3)
+      expect(saved).toEqual(moved ? cancelled : [...cancelled, expect.objectContaining({ plannedAt: at('16:00'), status: 'missed' })])
+      expect(questions()).toEqual([])
+      expect(await reopen(clock + 4)).toEqual(saved)
       return
     }
     expect(day).toEqual([...before, expect.objectContaining({ plannedAt: at('16:00'), status: 'planned' })])
