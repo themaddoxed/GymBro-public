@@ -2,7 +2,7 @@ import { downloadCalendar } from './calendarExport'
 import { weeklyMetrics } from './campaign'
 import { useEffect, useState } from 'react'
 import type { Profile, SetLog, WorkoutRepository } from '../storage/workoutRepository'
-import type { ScheduleEdit } from '../storage/scheduleStore'
+import type { ReservationQuestion, ScheduleEdit } from '../storage/scheduleStore'
 import { availableSlot, hasSlotAttempt, slotStart, weekSummary, type ScheduleRevision, type ScheduleSlot as Occurrence } from './schedule'
 import { checkSchedule, readInitialSchedule, weekdayOptions, workoutLocalDate, type ScheduleSlot } from './stageA'
 
@@ -71,6 +71,7 @@ function format(at: number, timezone: string) {
 
 type Calendar = {
   current: ScheduleRevision; versions: ScheduleRevision[]; slots: Occurrence[]; openSets: SetLog[]; eligibleAfter: number | null
+  questions: ReservationQuestion[]
 }
 
 function useCalendar(repository: WorkoutRepository, profileId: string, now: number) {
@@ -78,8 +79,8 @@ function useCalendar(repository: WorkoutRepository, profileId: string, now: numb
   const [failed, setFailed] = useState(false)
   useEffect(() => {
     const subscription = repository.observeSchedule(profileId).subscribe({
-      next({ current, versions, slots, openSets, eligibleAfter }) {
-        if (current) setCalendar({ current, versions, slots, openSets, eligibleAfter })
+      next({ current, versions, slots, openSets, eligibleAfter, questions }) {
+        if (current) setCalendar({ current, versions, slots, openSets, eligibleAfter, questions })
       },
       error: () => setFailed(true),
     })
@@ -190,6 +191,50 @@ function CalendarExport({ repository, profileId }: { repository: WorkoutReposito
   </details>
 }
 
+function ReservationReview({ question, revisionId, repository, profileId, now }: {
+  question: ReservationQuestion
+  revisionId: string
+  repository: WorkoutRepository
+  profileId: string
+  now: number
+}) {
+  const [deferred, setDeferred] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState('')
+  const when = `${format(question.plannedAt, question.timezone)} · ${question.timezone}`
+  async function resolve(action: 'keep' | 'restore') {
+    if (busy) return
+    setBusy(true)
+    setMessage('')
+    try {
+      await repository.updateSchedule(profileId, revisionId, { kind: 'resolve', question, action }, Date.now())
+    } catch (error) {
+      setMessage(error instanceof RangeError ? error.message : 'Не удалось сохранить выбор. Проверьте расписание.')
+    } finally {
+      setBusy(false)
+    }
+  }
+  if (deferred) return <button type="button" className="secondary" onClick={() => setDeferred(false)}>
+    Вернуться к проверке занятия {when}
+  </button>
+  return <fieldset className="workout-form">
+    <legend>Проверьте старое расписание</legend>
+    <strong>{when}</strong>
+    <p>После смены часового пояса в расписании могло потеряться занятие. Срок восстановления за тот день не сохранился.</p>
+    <p>Если это время занимало предыдущее занятие, оставьте расписание как есть.
+      Если на это время было назначено отдельное занятие, восстановите его.</p>
+    <p>{question.supersededAt !== undefined
+      ? 'После восстановления занятие останется отменённым из-за следующего изменения расписания.'
+      : question.plannedAt < now
+        ? 'Прошедшее занятие без результата будет учитываться как пропущенное.'
+        : 'Занятие появится в расписании.'}</p>
+    <button type="button" disabled={busy} onClick={() => resolve('restore')}>Восстановить отдельное занятие</button>
+    <button type="button" className="secondary" disabled={busy} onClick={() => resolve('keep')}>Оставить расписание как есть</button>
+    <button type="button" className="secondary" disabled={busy} onClick={() => setDeferred(true)}>Решить позже</button>
+    {message && <p role="alert">{message}</p>}
+  </fieldset>
+}
+
 export function TrainingCalendar({ repository, profile, now, showRestHint }: {
   repository: WorkoutRepository
   profile: Profile
@@ -236,6 +281,9 @@ export function TrainingCalendar({ repository, profile, now, showRestHint }: {
         <summary style={{ minHeight: 44 }}>Расписание по неделям</summary>
         <div className="workout-form"><Week calendar={calendar} now={now} onSelect={select} /></div>
       </details>}
+      {calendar?.questions.map(question => <ReservationReview
+        key={`${question.revisionId}-${question.plannedAt}`}
+        question={question} revisionId={calendar.current.id} repository={repository} profileId={profile.id} now={now} />)}
       {calendar && <CalendarExport repository={repository} profileId={profile.id} />}
       <button type="button" className="secondary" onClick={() => select('schedule')}>
         {calendar ? 'Изменить расписание' : 'Настроить расписание'}
