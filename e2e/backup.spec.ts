@@ -5,6 +5,7 @@ import { catalogVersion, getCatalog } from '../src/catalog'
 import Dexie from 'dexie'
 import { exportBackup } from '../src/storage/backup'
 import { algorithmVersion, createInitialProfile } from '../src/workout/stageA'
+import type { ScheduleRevision, ScheduleSlot } from '../src/workout/schedule'
 
 async function readRecords(page: Page) {
   return page.evaluate(async () => {
@@ -206,6 +207,129 @@ test('both open tabs retain the last successful export after a later failure', a
   await other.reload()
   await expectExportTime(other, success)
 })
+
+for (const action of ['keep', 'restore'] as const) {
+  test('exports generation recovery and the durable calendar choice after reopening: ' + action, async ({ page, context }) => {
+    const clock = (iso: string) => page.clock.setFixedTime(new Date(iso))
+    const button = (tab: Page, name: string) => tab.getByRole('button', { name, exact: true })
+    const click = (name: string) => button(page, name).click()
+    const ready = (tab: Page) => expect(button(tab, 'Изменить расписание')).toBeVisible()
+    const day = '2026-12-10'
+    const at = (time: string) => Date.parse(`${day}T${time}Z`)
+    await clock('2026-12-08T15:00Z')
+    await page.goto('/')
+    await click('Настроить профиль')
+    await page.getByLabel('Занятий в неделю').selectOption('2')
+    await page.getByLabel('Часовой пояс').fill('Europe/Moscow')
+    await page.getByLabel('Время занятия 1').fill('10:00')
+    await page.getByLabel('День занятия 2').selectOption('4')
+    await page.getByLabel('Время занятия 2').fill('11:00')
+    await click('Сохранить профиль')
+    await ready(page)
+    await clock('2026-12-10T07:00Z')
+    await page.goto('/progress')
+    await click('Добавить выполненное вручную')
+    const local = await page.evaluate(instant => {
+      const date = new Date(instant)
+      const pad = (value: number) => String(value).padStart(2, '0')
+      return {
+        date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+        time: `${pad(date.getHours())}:${pad(date.getMinutes())}`,
+      }
+    }, at('07:00'))
+    await page.getByLabel('Дата выполнения').fill(local.date)
+    await page.getByLabel(/Время выполнения/).fill(local.time)
+    await page.getByRole('spinbutton').fill('3')
+    await page.getByRole('checkbox').check()
+    await click('Проверить запись')
+    await click('Подтвердить сохранение')
+    await expect(button(page, 'Исправить запись')).toBeVisible()
+    await page.goto('/')
+    async function revise(time: string, first: string, second: string) {
+      await clock(`${day}T${time}Z`)
+      await click('Изменить расписание')
+      await page.getByLabel('Часовой пояс').fill('UTC')
+      await page.getByLabel('День занятия 1').selectOption('4')
+      await page.getByLabel('Время занятия 1').fill(first)
+      await page.getByLabel('Время занятия 2').fill(second)
+      await click('Сохранить расписание')
+      await ready(page)
+    }
+    await revise('07:01', '08:00', '14:00')
+    // At the exact boundary the free occurrence legitimately retains a place.
+    await revise('14:00', '15:30', '16:00')
+    const generated = await download(page)
+    const revisions: ScheduleRevision[] = generated.scheduleRevisions
+    const latest = revisions.find(item => item.revision === 3)!
+    expect(revisions.find(item => item.revision === 1)?.generationEligibleAfter).toBeNull()
+    expect(latest.generationEligibleAfter).toBe(at('07:00') + 48 * 3600000)
+    const daySlots = (records: { scheduleSlots: ScheduleSlot[] }) => records.scheduleSlots
+      .filter(slot => slot.originalLocalDate === day).sort((a, b) => a.plannedAt - b.plannedAt)
+    expect(daySlots(generated).map(slot => slot.plannedAt)).toEqual([at('08:00'), at('14:00')])
+    // Project the same closed calendar into the old format. The old generator
+    // also omitted both alternatives ten minutes after the free start expired.
+    await page.evaluate(async ({ id, effectiveFrom }) => {
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('gymbro')
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      try {
+        const tx = database.transaction('scheduleRevisions', 'readwrite')
+        const store = tx.objectStore('scheduleRevisions')
+        const request = store.get(id)
+        request.onsuccess = () => {
+          const { generationEligibleAfter: _, ...legacy } = request.result as ScheduleRevision
+          store.put({ ...legacy, effectiveFrom })
+        }
+        await new Promise<void>((resolve, reject) => {
+          tx.oncomplete = () => resolve()
+          tx.onabort = () => reject(tx.error)
+        })
+      } finally { database.close() }
+    }, { id: latest.id, effectiveFrom: at('14:10') })
+    const next = new Date('2026-12-11T07:00Z')
+    await page.clock.setFixedTime(next)
+    await page.reload()
+    const review = (tab: Page) => tab.getByRole('group', { name: 'Проверьте старое расписание' })
+    await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
+    const before = await download(page)
+    expect(daySlots(before).map(slot => slot.status)).toEqual(['completed', 'missed'])
+    expect(before.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id)).not.toHaveProperty('generationEligibleAfter')
+    await click('Решить позже')
+    await expect(review(page)).toHaveCount(0)
+    await page.getByRole('button', { name: /^Вернуться к проверке занятия/ }).click()
+    await expect(review(page)).toBeVisible()
+    const deferred = await download(page)
+    expect(deferred.scheduleSlots).toEqual(before.scheduleSlots)
+    expect(deferred.scheduleRevisions).toEqual(before.scheduleRevisions)
+    await page.reload()
+    await expect(review(page)).toBeVisible()
+    const other = await context.newPage()
+    await other.clock.setFixedTime(next)
+    await other.goto('/')
+    await expect(review(other)).toBeVisible()
+    await click(action === 'restore' ? 'Восстановить отдельное занятие' : 'Оставить расписание как есть')
+    await expect(review(page)).toHaveCount(0)
+    await expect(review(other)).toHaveCount(0)
+    const decided = await download(other)
+    const saved = decided.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id)
+    expect(saved.reservationDecisions).toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action }])
+    expect(saved).not.toHaveProperty('generationEligibleAfter')
+    expect(decided.sessions).toEqual(before.sessions)
+    expect(decided.setLogs).toEqual(before.setLogs)
+    expect(daySlots(decided)).toEqual(action === 'keep' ? daySlots(before) : [
+      ...daySlots(before), expect.objectContaining({ plannedAt: at('16:00'), status: 'missed', linkedSessionId: null }),
+    ])
+    await page.reload()
+    await ready(page)
+    await expect(review(page)).toHaveCount(0)
+    const reopened = await download(page)
+    expect(reopened.scheduleSlots).toEqual(decided.scheduleSlots)
+    expect(reopened.scheduleRevisions).toEqual(decided.scheduleRevisions)
+    await other.close()
+  })
+}
 
 function initialRecords(maxReps: number) {
   const { profile, calibration } = createInitialProfile({
