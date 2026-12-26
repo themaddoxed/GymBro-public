@@ -208,8 +208,10 @@ test('both open tabs retain the last successful export after a later failure', a
   await expectExportTime(other, success)
 })
 
-for (const action of ['keep', 'restore'] as const) {
+for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved'] as const) {
   test('exports generation recovery and the durable calendar choice after reopening: ' + action, async ({ page, context }) => {
+    const successive = action === 'successive'
+    const replay = action !== 'keep' && action !== 'restore'
     const clock = (iso: string) => page.clock.setFixedTime(new Date(iso))
     const button = (tab: Page, name: string) => tab.getByRole('button', { name, exact: true })
     const click = (name: string) => button(page, name).click()
@@ -249,15 +251,16 @@ for (const action of ['keep', 'restore'] as const) {
       await clock(`${day}T${time}Z`)
       await click('Изменить расписание')
       await page.getByLabel('Часовой пояс').fill('UTC')
-      await page.getByLabel('День занятия 1').selectOption('4')
+      await page.getByLabel('День занятия 1').selectOption(successive ? '1' : '4')
       await page.getByLabel('Время занятия 1').fill(first)
       await page.getByLabel('Время занятия 2').fill(second)
       await click('Сохранить расписание')
       await ready(page)
     }
-    await revise('07:01', '08:00', '14:00')
-    // At the exact boundary the free occurrence legitimately retains a place.
-    await revise('14:00', '15:30', '16:00')
+    // For the successive legacy fixture, generate only the occupied Thursday
+    // in both calendars before projecting the missing alternatives below.
+    await revise('07:01', '08:00', successive ? '08:00' : '14:00')
+    await revise(successive ? '13:00' : '14:00', '15:30', successive ? '15:30' : '16:00')
     const generated = await download(page)
     const revisions: ScheduleRevision[] = generated.scheduleRevisions
     const latest = revisions.find(item => item.revision === 3)!
@@ -265,33 +268,132 @@ for (const action of ['keep', 'restore'] as const) {
     expect(latest.generationEligibleAfter).toBe(at('07:00') + 48 * 3600000)
     const daySlots = (records: { scheduleSlots: ScheduleSlot[] }) => records.scheduleSlots
       .filter(slot => slot.originalLocalDate === day).sort((a, b) => a.plannedAt - b.plannedAt)
-    expect(daySlots(generated).map(slot => slot.plannedAt)).toEqual([at('08:00'), at('14:00')])
-    // Project the same closed calendar into the old format. The old generator
-    // also omitted both alternatives ten minutes after the free start expired.
-    await page.evaluate(async ({ id, effectiveFrom }) => {
+    expect(daySlots(generated).map(slot => slot.plannedAt)).toEqual(successive ? [at('08:00')] : [at('08:00'), at('14:00')])
+    // Project closed calendars into the legacy format without removing rows.
+    await page.evaluate(async ({ id, effectiveFrom, successive, replay }) => {
       const database = await new Promise<IDBDatabase>((resolve, reject) => {
         const request = indexedDB.open('gymbro')
         request.onsuccess = () => resolve(request.result)
         request.onerror = () => reject(request.error)
       })
       try {
-        const tx = database.transaction('scheduleRevisions', 'readwrite')
+        const tx = database.transaction(['scheduleRevisions', 'setLogs'], 'readwrite')
         const store = tx.objectStore('scheduleRevisions')
-        const request = store.get(id)
+        const request = store.getAll()
         request.onsuccess = () => {
-          const { generationEligibleAfter: _, ...legacy } = request.result as ScheduleRevision
-          store.put({ ...legacy, effectiveFrom })
+          for (const item of request.result as ScheduleRevision[]) {
+            if (item.id !== id && !(successive && item.revision === 2)) continue
+            const { generationEligibleAfter: _, ...legacy } = item
+            if (successive) {
+              legacy.weekdays = [4, 4]
+              legacy.localTime = item.revision === 2 ? ['12:00', '13:00'] : ['15:30', '16:00']
+            }
+            store.put({ ...legacy, effectiveFrom: item.id === id ? effectiveFrom : item.effectiveFrom })
+          }
+        }
+        if (replay) {
+          const logs = tx.objectStore('setLogs')
+          const sets = logs.getAll()
+          sets.onsuccess = () => {
+            for (const set of sets.result) logs.put({ ...set, exerciseId: 'squat_bodyweight' })
+          }
         }
         await new Promise<void>((resolve, reject) => {
           tx.oncomplete = () => resolve()
           tx.onabort = () => reject(tx.error)
         })
       } finally { database.close() }
-    }, { id: latest.id, effectiveFrom: at('14:10') })
+    }, { id: latest.id, effectiveFrom: at(successive ? '13:00' : '14:10'), successive, replay })
     const next = new Date('2026-12-11T07:00Z')
-    await page.clock.setFixedTime(next)
+    await page.clock.setFixedTime(replay && !successive ? new Date(at('15:59')) : next)
     await page.reload()
     const review = (tab: Page) => tab.getByRole('group', { name: 'Проверьте старое расписание' })
+    if (replay) {
+      await ready(page)
+      const visible = (records: { scheduleSlots: ScheduleSlot[] }) => daySlots(records).filter(slot => slot.status !== 'cancelled')
+      const times = (records: { scheduleSlots: ScheduleSlot[] }) => visible(records).map(slot => slot.plannedAt)
+      const original = daySlots(generated)[0]
+      let dependent: ScheduleSlot | undefined
+      if (!successive) {
+        await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
+        const before = await download(page)
+        expect(times(before)).toEqual([at('08:00'), at('14:00')])
+        await click('Решить позже')
+        expect((await download(page)).scheduleSlots).toEqual(before.scheduleSlots)
+        await clock(`${day}T16:00Z`)
+        const answer = async () => {
+          const resume = page.getByRole('button', { name: /^Вернуться к проверке занятия/ })
+          if (await resume.isVisible()) await resume.click()
+          await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
+          await click(action === 'declined' ? 'Оставить расписание как есть' : 'Восстановить отдельное занятие')
+          await expect(review(page)).toHaveCount(0)
+        }
+        if (action === 'immediate') await answer()
+        await revise('16:00', '18:00', '19:00')
+        const edited = await download(page)
+        expect(edited.scheduleRevisions.find((item: ScheduleRevision) => item.revision === 4).generationEligibleAfter).toBeNull()
+        dependent = daySlots(edited).find(slot => slot.plannedAt === at('19:00'))
+        if (action === 'immediate') {
+          expect(dependent).toBeUndefined()
+        } else {
+          expect(dependent).toMatchObject({ status: 'planned', linkedSessionId: null })
+          expect(times(edited)).toEqual([at('08:00'), at('14:00'), at('19:00')])
+          if (action === 'cancelled' || action === 'moved') {
+            await page.getByText('Расписание по неделям', { exact: true }).click()
+            await click('Изменить занятие 10.12.2026, 19:00')
+            if (action === 'cancelled') await click('Отменить это занятие')
+            else {
+              await page.getByLabel('Новая дата').fill('2026-12-12')
+              await page.getByLabel('Новое время').fill('10:00')
+              await click('Сохранить перенос')
+            }
+            await ready(page)
+            dependent = daySlots(await download(page)).find(slot => slot.id === dependent!.id)
+            expect(dependent).toMatchObject(action === 'cancelled' ? { status: 'cancelled' } : { movedFrom: at('19:00') })
+          }
+          if (action === 'cascade') await revise('19:00', '21:00', '22:00')
+          if (action === 'elapsed') await page.clock.setFixedTime(next)
+          await page.reload()
+          await ready(page)
+          await answer()
+        }
+        const decided = await download(page)
+        expect(decided.sessions).toEqual(before.sessions)
+        expect(decided.setLogs).toEqual(before.setLogs)
+        expect(decided.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id).reservationDecisions)
+          .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: action === 'declined' ? 'keep' : 'restore' }])
+        if (dependent) {
+          const saved = daySlots(decided).find(slot => slot.id === dependent!.id)
+          if (action === 'cancelled' || action === 'moved' || action === 'declined') expect(saved).toEqual(dependent)
+          else expect(saved).toEqual({ ...dependent, status: 'cancelled' })
+        }
+        expect(times(decided)).toEqual([at('08:00'), at('14:00'), at(action === 'declined' ? '19:00' : '16:00'),
+          ...(action === 'cascade' ? [at('22:00')] : []),
+          ...(action === 'moved' ? [Date.parse('2026-12-12T10:00Z')] : []),
+        ])
+        await page.clock.setFixedTime(next)
+        await page.reload()
+        await ready(page)
+      }
+      const expected = successive ? [at('08:00'), at('13:00')] : [at('08:00'), at('14:00'),
+        at(action === 'declined' ? '19:00' : '16:00'), ...(action === 'cascade' ? [at('22:00')] : []),
+        ...(action === 'moved' ? [Date.parse('2026-12-12T10:00Z')] : []),
+      ]
+      await expect.poll(async () => visible(await readRecords(page)).map(slot => [slot.plannedAt, slot.status]))
+        .toEqual(expected.map((time, index) => [time, index === 0 ? 'completed' : time > +next ? 'planned' : 'missed']))
+      await expect(review(page)).toHaveCount(0)
+      const saved = await download(page)
+      expect(visible(saved)[0]).toEqual(original)
+      expect(times(saved)).toEqual(expected)
+      expect(saved.scheduleSlots).toEqual((await readRecords(page)).scheduleSlots)
+      await page.reload()
+      await ready(page)
+      await expect(review(page)).toHaveCount(0)
+      const reopened = await download(page)
+      expect(reopened.scheduleSlots).toEqual(saved.scheduleSlots)
+      expect(reopened.scheduleRevisions).toEqual(saved.scheduleRevisions)
+      return
+    }
     await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
     const before = await download(page)
     expect(daySlots(before).map(slot => slot.status)).toEqual(['completed', 'missed'])

@@ -134,6 +134,16 @@ function possibleReservations(delayed: ScheduleSlot[], version: ScheduleRevision
 
 type ReservationGap = ReservationQuestion & { automatic: boolean }
 
+type ReservationReplay = {
+  added: Set<string>
+  excess: Set<ScheduleSlot>
+}
+
+function independentStart(slot: ScheduleSlot | null | undefined) {
+  return slot && !slot.restoredFor && !slot.retainedRevisionId && !slot.firstRevisionId &&
+    !slot.movedFromTimezone && !slot.covered
+}
+
 // A correction can expose the same reserved place in several calendars.
 // Follow its recorded ownership even while an intermediate occurrence is
 // linked. A cancelled replacement still documents the original reservation,
@@ -157,7 +167,7 @@ function replacementIds(original: ScheduleSlot, slots: ScheduleSlot[], live = fa
 // used by the live calendar and by the transaction accepting a decision.
 function inspectReservations(
   original: ScheduleSlot, versions: ScheduleRevision[], slots: ScheduleSlot[],
-  now: number, startedAt: number | undefined, gaps: ReservationGap[],
+  now: number, startedAt: number | undefined, gaps: ReservationGap[], replay?: ReservationReplay,
 ) {
   const origin = versions.findIndex(version => version.id === (original.retainedRevisionId ?? original.scheduleRevisionId))
   if (origin < 0 || origin === versions.length - 1) return
@@ -194,8 +204,19 @@ function inspectReservations(
     // retained result on this day could legitimately occupy the second time.
     const history = versions.slice(0, i + 1)
     const accounted = new Map<number, ScheduleSlot | null>()
+    // A pending earlier occurrence may itself occupy a place at this edit.
+    // Wait for its answer before inferring another missing occurrence.
+    if (gaps.some(gap => !gap.automatic && gap.originalId === original.id &&
+        gap.originalLocalDate === date && gap.supersededAt === undefined &&
+        gap.plannedAt <= version.effectiveFrom &&
+        (gap.plannedAt === version.effectiveFrom || (version.generationEligibleAfter === undefined
+          ? workoutLocalDate(version.effectiveFrom, gap.timezone) === date
+          : version.generationEligibleAfter !== null && version.generationEligibleAfter >= version.effectiveFrom &&
+            workoutLocalDate(version.generationEligibleAfter, gap.timezone) === date)) &&
+        replacementTime(version, date, gap.plannedAt) > version.effectiveFrom)) continue
     const delayed: ScheduleSlot[] = []
     let reserved = 1
+    let addedReservations = 0
     const ambiguous = slots.some(slot => {
       // These rows represent the original reservation itself. Counting one
       // as an independent start would shorten the missing prefix twice.
@@ -215,6 +236,9 @@ function inspectReservations(
             couldReserveDate(slot, date, history) && replacementTime(version, date, slot.plannedAt) > version.effectiveFrom) {
           if (slot.plannedAt === version.effectiveFrom) reserved++
           else if (workoutLocalDate(version.effectiveFrom, slot.timezone) === slotDate(slot)) delayed.push(slot)
+          if (replay?.added.has(slot.id) && retainedAtRevision(slot, version, version.generationEligibleAfter ?? null)) {
+            addedReservations++
+          }
         }
         return false
       }
@@ -222,23 +246,35 @@ function inspectReservations(
     })
     // The old generator consumed exactly one extra alternative. All starts
     // through that gap must be absent and every later start accounted for.
-    if (ambiguous || reserved >= starts.length) continue
+    if (ambiguous) continue
+    const deadline = version.generationEligibleAfter
+    const counts = deadline === undefined ? possibleReservations(delayed, version) :
+      new Set([delayed.filter(slot => retainedAtRevision(slot, version, deadline)).length])
+    // A deferred answer can arrive after this revision was generated. Only
+    // retire untouched occurrences newly occupied by a proven reservation.
+    // Keep the row and its ID, including when it has already elapsed.
+    if (replay && addedReservations) {
+      const occupied = reserved + Math.min(...counts)
+      for (const start of starts.slice(occupied - addedReservations, occupied)) {
+        const slot = accounted.get(start.plannedAt)
+        if (slot && independentStart(slot) && slot.movedFrom === null && !slot.linkedSessionId &&
+            !slot.retainedFor && !slot.retainedSessionId && slot.releasedAt === undefined &&
+            slot.covered === undefined && slot.supersededAt === undefined &&
+            (slot.status === 'planned' || slot.status === 'missed')) replay.excess.add(slot)
+      }
+    }
+    if (reserved >= starts.length) continue
     const missing = starts.filter(start => !accounted.has(start.plannedAt)).length
     if (missing < reserved + 1 || missing > reserved + delayed.length + 1) continue
     if (starts.slice(0, missing).some(start => accounted.has(start.plannedAt))) continue
     // A genuine double reservation consumes exactly one additional place.
     // When every start is absent, any larger legitimate count also fills the day.
-    const deadline = version.generationEligibleAfter
-    const counts = deadline === undefined ? possibleReservations(delayed, version) :
-      new Set([delayed.filter(slot => retainedAtRevision(slot, version, deadline)).length])
     if (!counts.has(missing - reserved - 1)) continue
     // The old generator always took the extra place, even with a delay.
     // A surviving independent start immediately after the gap rules out
     // any delay that would have consumed it. A later replacement cannot
     // prove this. Moves have already passed the source check above.
-    const tail = missing < starts.length && accounted.get(starts[missing].plannedAt)
-    const generatedTail = tail && !tail.restoredFor && !tail.retainedRevisionId &&
-      !tail.firstRevisionId && !tail.movedFromTimezone && !tail.covered
+    const generatedTail = missing < starts.length && independentStart(accounted.get(starts[missing].plannedAt))
     const uncertain = !generatedTail && [...counts].some(count => Math.min(starts.length, reserved + count) === missing)
     const candidate = starts[missing - 1]
     const next = versions[i + 1]
@@ -253,14 +289,14 @@ function inspectReservations(
 
 function reservationGaps(
   versions: ScheduleRevision[], slots: ScheduleSlot[], sessions: ReadonlyMap<string | undefined, Session | undefined>,
-  now: number,
+  now: number, replay?: ReservationReplay,
 ) {
   const gaps: ReservationGap[] = []
   for (const slot of slots) {
     const session = slot.linkedSessionId ? sessions.get(slot.linkedSessionId) : undefined
     if (!slot.retainedRevisionId && !(session && holdsReservation(slot, session)) &&
         !(slot.retainedFor && slot.supersededAt !== undefined && !slot.linkedSessionId)) continue
-    inspectReservations(slot, versions, slots, now, session?.startedAt, gaps)
+    inspectReservations(slot, versions, slots, now, session?.startedAt, gaps, replay)
   }
   return gaps
 }
@@ -308,7 +344,7 @@ export async function materialize(
 
 async function materializeSchedule(
   db: WorkoutDatabase, profile: Profile, now: number, eligibleAfter: number | null,
-  releasedDaySlotId: string | null | undefined, phase: 'attaching' | 'complete',
+  releasedDaySlotId: string | null | undefined, phase: 'attaching' | 'complete', restoredId?: string,
 ) {
   const versions = await db.scheduleRevisions.where('scheduleId').equals(profile.id).sortBy('revision')
   let current = versions.at(-1)
@@ -411,21 +447,38 @@ async function materializeSchedule(
   }
   // A manual edit can temporarily detach a result. Only the complete pass
   // may commit a repair. Never infer a historical deadline from today's logs.
-  const gaps = reservationGaps(versions, slots, existing, now)
+  const replay: ReservationReplay = { added: new Set(restoredId ? [restoredId] : []), excess: new Set() }
+  let gaps = reservationGaps(versions, slots, existing, now, replay)
   if (phase === 'complete') {
-    for (const gap of gaps) {
-      if (!gap.automatic) continue
-      const version = versions.find(item => item.id === gap.revisionId)!
-      if (slots.some(slot => slot.scheduleRevisionId === version.id &&
-          slot.originalLocalDate === gap.originalLocalDate && (slot.movedFrom ?? slot.plannedAt) === gap.plannedAt)) continue
-      const slot = restoredSlot(version, gap, now, eligibleAfter)
-      slots.push(slot)
-      changed.add(slot)
-      // After a provable repair on a three-start day the remaining prefix
-      // can look ambiguous. Preserve the evidence that this gap was closed.
-      if (version.generationEligibleAfter === undefined && gap.delayedIds.length) {
-        rememberDecision(version, gap, 'restore')
-        await db.scheduleRevisions.put(version)
+    // Each boundary sees the committed prefix of the calendar. Recompute
+    // only after a change, since even an elapsed repair can reserve a place
+    // at a later boundary, and retiring that place can expose another gap.
+    for (const version of versions) {
+      let revised = false
+      for (const slot of replay.excess) {
+        if (slot.scheduleRevisionId !== version.id) continue
+        slot.status = 'cancelled'
+        changed.add(slot)
+        revised = true
+      }
+      for (const gap of gaps) {
+        if (!gap.automatic || gap.revisionId !== version.id) continue
+        if (slots.some(slot => slot.scheduleRevisionId === version.id &&
+            slot.originalLocalDate === gap.originalLocalDate && (slot.movedFrom ?? slot.plannedAt) === gap.plannedAt)) continue
+        const slot = restoredSlot(version, gap, now, eligibleAfter)
+        slots.push(slot)
+        changed.add(slot)
+        replay.added.add(slot.id)
+        revised = true
+        // A repaired three-start day can otherwise look ambiguous again.
+        if (version.generationEligibleAfter === undefined && gap.delayedIds.length) {
+          rememberDecision(version, gap, 'restore')
+          await db.scheduleRevisions.put(version)
+        }
+      }
+      if (revised) {
+        replay.excess.clear()
+        gaps = reservationGaps(versions, slots, existing, now, replay)
       }
     }
   }
@@ -530,9 +583,10 @@ export async function editSchedule(
     const version = state.versions.find(item => item.id === gap.revisionId)!
     rememberDecision(version, gap, edit.action)
     await db.scheduleRevisions.put(version)
-    if (edit.action === 'restore') {
-      await db.scheduleSlots.put(restoredSlot(version, gap, now, eligibleAfter))
-    }
+    const restored = edit.action === 'restore' ? restoredSlot(version, gap, now, eligibleAfter) : undefined
+    if (restored) await db.scheduleSlots.put(restored)
+    // Both answers unblock dependent revisions inside the same transaction.
+    await materializeSchedule(db, profile, now, eligibleAfter, undefined, 'complete', restored?.id)
     return
   }
   const editable = (slot: ScheduleSlot) => slot.status === 'planned' && !slot.linkedSessionId && slot.plannedAt > now

@@ -61,6 +61,15 @@ for (const zone of ['UTC', 'Europe/Moscow']) {
   })
 }
 
+test('replays a repaired start at the next boundary', async () => {
+  const { current, versions, reopen } = fixture('Europe/Moscow', true)
+  versions.push({ ...current, id: 'later', revision: 3, effectiveFrom: at('13:00'), localTime: ['15:30', '16:00'] })
+  const day = await reopen(now + 86400000)
+  expect(day.map(s => s.plannedAt)).toEqual([at('08:00'), at('13:00')])
+  expect(day[1].status).toBe('missed')
+  expect(await reopen(now + 86400001)).toEqual(day)
+})
+
 test('retains both distinct dates across midnight', async () => {
   const { current, original, prior, session, slots, reopen } = fixture()
   prior.weekdays[1] = 5
