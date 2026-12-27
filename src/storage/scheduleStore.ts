@@ -2,7 +2,7 @@ import type { Profile, Session, WorkoutDatabase } from './workoutRepository'
 import { checkSchedule, readInitialSchedule, workoutLocalDate, type ScheduleSlot as WeeklyTime } from '../workout/stageA'
 import {
   availableSlot, hasSlotAttempt, horizon, localInstant, matchesSlotDay, occurrences, releaseRevision, retainedAtRevision,
-  slotDate, slotsForSessionStart, slotStart,
+  reservationCases, slotDate, slotsForSessionStart, slotStart,
   type ScheduleRevision, type ScheduleSlot,
 } from '../workout/schedule'
 
@@ -113,23 +113,11 @@ function couldReserveDate(slot: ScheduleSlot, date: string, history: ScheduleRev
     (slotDate(slot) === date || workoutLocalDate(slot.plannedAt, target.timezone) === date)
 }
 
-// All candidates have already reached their planned instant. A common recovery
-// deadline can retain them only until the end of their respective local days.
-// As that deadline advances, groups sharing a day boundary expire together.
-function possibleReservations(delayed: ScheduleSlot[], version: ScheduleRevision) {
-  const at = version.effectiveFrom
-  const boundaries = new Set<number>([at])
-  for (const slot of delayed) {
-    if (!retainedAtRevision(slot, version, at)) continue
-    const tomorrow = new Date(Date.parse(slotDate(slot)) + 86400000).toISOString().slice(0, 10)
-    const end = localInstant(tomorrow, '00:00', slot.timezone)
-    if (end > at && end <= at + 48 * 3600000) boundaries.add(end)
-  }
-  const counts = new Set<number>([0])
-  for (const deadline of boundaries) {
-    counts.add(delayed.filter(slot => retainedAtRevision(slot, version, deadline)).length)
-  }
-  return counts
+function untouched(slot: ScheduleSlot | null | undefined): slot is ScheduleSlot {
+  return !!slot && !!independentStart(slot) && slot.movedFrom === null && !slot.linkedSessionId &&
+    !slot.retainedFor && !slot.retainedSessionId && slot.releasedAt === undefined &&
+    slot.covered === undefined && slot.supersededAt === undefined &&
+    (slot.status === 'planned' || slot.status === 'missed')
 }
 
 type ReservationGap = ReservationQuestion & { automatic: boolean }
@@ -167,7 +155,7 @@ function replacementIds(original: ScheduleSlot, slots: ScheduleSlot[], live = fa
 // used by the live calendar and by the transaction accepting a decision.
 function inspectReservations(
   original: ScheduleSlot, versions: ScheduleRevision[], slots: ScheduleSlot[],
-  now: number, startedAt: number | undefined, gaps: ReservationGap[], replay?: ReservationReplay,
+  now: number, startedAt: number | undefined, gaps: ReservationGap[], dependent: Set<string>, replay?: ReservationReplay,
 ) {
   const origin = versions.findIndex(version => version.id === (original.retainedRevisionId ?? original.scheduleRevisionId))
   if (origin < 0 || origin === versions.length - 1) return
@@ -175,6 +163,9 @@ function inspectReservations(
   const recorded = { ...original, timezone: zone }
   const date = slotDate(recorded)
   const replacements = replacementIds(original, slots)
+  // Reconstruct possible repairs from the closed prefix on every read. A row
+  // inserted by an earlier upgrade has no dedicated provenance field.
+  const repaired = new Set<string>()
   let reservation: ScheduleRevision | undefined
   for (let i = origin + 1; i < versions.length; i++) {
     const version = versions[i]
@@ -193,30 +184,35 @@ function inspectReservations(
       if (!original.retainedFor || !slots.some(slot => slot.id !== original.id && replacements.has(slot.id) &&
           slot.scheduleRevisionId === version.id && slot.originalLocalDate === date)) continue
     } else if (startedAt > reservation.effectiveFrom) continue
-    if (!version.through || version.through < date || reservation.timezone === zone ||
-        version.reservationDecisions?.some(decision => decision.originalLocalDate === date) ||
+    const decision = version.reservationDecisions?.find(item => item.originalLocalDate === date)
+    if (decision?.action === 'restore') {
+      for (const slot of slots) {
+        if (slot.scheduleRevisionId === version.id && slot.originalLocalDate === date &&
+            (slot.movedFrom ?? slot.plannedAt) === decision.plannedAt) repaired.add(slot.id)
+      }
+    }
+    if (!version.through || version.through < date || reservation.timezone === zone || decision ||
         !keepsWeekday(reservation, recorded) ||
         workoutLocalDate(original.plannedAt, reservation.timezone) !== date) continue
-    const starts = occurrences({ ...version, through: null }, date, date).sort((a, b) => a.plannedAt - b.plannedAt)
-    // An exact match was reserved twice at the same instant, leaving no gap.
-    if (starts.length < 2 || starts.some(start => start.plannedAt === original.plannedAt)) continue
+    // Match the original against the full day, including an exact past start.
+    // Such a match consumes no alternative but later repairs still compete.
+    const exact = replacementTime(version, date, original.plannedAt) === original.plannedAt
+    const starts = occurrences({ ...version, through: null }, date, date)
+      .filter(start => start.plannedAt !== original.plannedAt).sort((a, b) => a.plannedAt - b.plannedAt)
+    if (!starts.length) continue
     // A move or cancellation still accounts for its original time. Another
     // retained result on this day could legitimately occupy the second time.
     const history = versions.slice(0, i + 1)
     const accounted = new Map<number, ScheduleSlot | null>()
-    // A pending earlier occurrence may itself occupy a place at this edit.
-    // Wait for its answer before inferring another missing occurrence.
-    if (gaps.some(gap => !gap.automatic && gap.originalId === original.id &&
-        gap.originalLocalDate === date && gap.supersededAt === undefined &&
-        gap.plannedAt <= version.effectiveFrom &&
-        (gap.plannedAt === version.effectiveFrom || (version.generationEligibleAfter === undefined
-          ? workoutLocalDate(version.effectiveFrom, gap.timezone) === date
-          : version.generationEligibleAfter !== null && version.generationEligibleAfter >= version.effectiveFrom &&
-            workoutLocalDate(version.generationEligibleAfter, gap.timezone) === date)) &&
-        replacementTime(version, date, gap.plannedAt) > version.effectiveFrom)) continue
-    const delayed: ScheduleSlot[] = []
-    let reserved = 1
-    let addedReservations = 0
+    // Project unanswered repairs without writing a slot or a decision.
+    const pending = gaps.filter(gap => !gap.automatic && gap.originalId === original.id &&
+      gap.originalLocalDate === date && gap.supersededAt === undefined && gap.plannedAt <= version.effectiveFrom &&
+      replacementTime(version, date, gap.plannedAt) > version.effectiveFrom).map(gap => ({
+        ...recorded, plannedAt: gap.plannedAt, timezone: gap.timezone, originalLocalDate: date,
+        movedFrom: null, movedFromTimezone: undefined,
+      } as ScheduleSlot))
+    const free: ScheduleSlot[] = []
+    const reserved = exact ? 0 : 1
     const ambiguous = slots.some(slot => {
       // These rows represent the original reservation itself. Counting one
       // as an independent start would shorten the missing prefix twice.
@@ -234,11 +230,7 @@ function inspectReservations(
         // before the edit consumes no future alternative.
         if (slot.status !== 'cancelled' && retainedAtRevision(slot, version, version.effectiveFrom) &&
             couldReserveDate(slot, date, history) && replacementTime(version, date, slot.plannedAt) > version.effectiveFrom) {
-          if (slot.plannedAt === version.effectiveFrom) reserved++
-          else if (workoutLocalDate(version.effectiveFrom, slot.timezone) === slotDate(slot)) delayed.push(slot)
-          if (replay?.added.has(slot.id) && retainedAtRevision(slot, version, version.generationEligibleAfter ?? null)) {
-            addedReservations++
-          }
+          free.push(slot)
         }
         return false
       }
@@ -247,35 +239,34 @@ function inspectReservations(
     // The old generator consumed exactly one extra alternative. All starts
     // through that gap must be absent and every later start accounted for.
     if (ambiguous) continue
-    const deadline = version.generationEligibleAfter
-    const counts = deadline === undefined ? possibleReservations(delayed, version) :
-      new Set([delayed.filter(slot => retainedAtRevision(slot, version, deadline)).length])
-    // A deferred answer can arrive after this revision was generated. Only
-    // retire untouched occurrences newly occupied by a proven reservation.
-    // Keep the row and its ID, including when it has already elapsed.
-    if (replay && addedReservations) {
-      const occupied = reserved + Math.min(...counts)
-      for (const start of starts.slice(occupied - addedReservations, occupied)) {
-        const slot = accounted.get(start.plannedAt)
-        if (slot && independentStart(slot) && slot.movedFrom === null && !slot.linkedSessionId &&
-            !slot.retainedFor && !slot.retainedSessionId && slot.releasedAt === undefined &&
-            slot.covered === undefined && slot.supersededAt === undefined &&
-            (slot.status === 'planned' || slot.status === 'missed')) replay.excess.add(slot)
-      }
+    const cases = reservationCases([...free, ...pending], version).map(active => {
+      const actual = active.filter(slot => !pending.includes(slot))
+      const occupied = reserved + actual.length
+      const before = occupied - actual.filter(slot => replay?.added.has(slot.id)).length
+      const legacy = occupied - actual.filter(slot => repaired.has(slot.id) || replay?.added.has(slot.id)).length
+      const alternate = reserved + active.filter(slot => !dependent.has(slot.id)).length
+      return { occupied, before, legacy, alternate }
+    })
+    // Retire only places displaced under every admissible deadline. Pending
+    // places remain editable and can themselves affect a subsequent edit.
+    for (const [index, start] of starts.entries()) {
+      const slot = accounted.get(start.plannedAt)
+      if (!untouched(slot)) continue
+      if (cases.every(item => index >= item.before && index < item.occupied)) replay?.excess.add(slot)
+      if (cases.some(item => index >= item.occupied && index < item.alternate)) dependent.add(slot.id)
     }
-    if (reserved >= starts.length) continue
+    if (exact || starts.length < 2 || cases.some(item => item.occupied !== item.alternate)) continue
     const missing = starts.filter(start => !accounted.has(start.plannedAt)).length
-    if (missing < reserved + 1 || missing > reserved + delayed.length + 1) continue
     if (starts.slice(0, missing).some(start => accounted.has(start.plannedAt))) continue
-    // A genuine double reservation consumes exactly one additional place.
-    // When every start is absent, any larger legitimate count also fills the day.
-    if (!counts.has(missing - reserved - 1)) continue
-    // The old generator always took the extra place, even with a delay.
-    // A surviving independent start immediately after the gap rules out
-    // any delay that would have consumed it. A later replacement cannot
-    // prove this. Moves have already passed the source check above.
-    const generatedTail = missing < starts.length && independentStart(accounted.get(starts[missing].plannedAt))
-    const uncertain = !generatedTail && [...counts].some(count => Math.min(starts.length, reserved + count) === missing)
+    const tail = missing < starts.length ? accounted.get(starts[missing].plannedAt) : undefined
+    // Classify this tail using only evidence available before this revision.
+    const generatedTail = !!tail && independentStart(tail) && !repaired.has(tail.id) && !replay?.added.has(tail.id)
+    // A possible repair affects legacy occupancy only at later boundaries.
+    if (tail && missing > 0 && cases.some(item => item.occupied === missing)) repaired.add(tail.id)
+    if (!cases.some(item => item.occupied + 1 === missing)) continue
+    const uncertain = cases.some(item => Math.min(starts.length, item.occupied) === missing &&
+      (!generatedTail || item.legacy + 1 <= missing))
+    const delayed = free.filter(slot => slot.plannedAt < version.effectiveFrom)
     const candidate = starts[missing - 1]
     const next = versions[i + 1]
     gaps.push({
@@ -289,23 +280,23 @@ function inspectReservations(
 
 function reservationGaps(
   versions: ScheduleRevision[], slots: ScheduleSlot[], sessions: ReadonlyMap<string | undefined, Session | undefined>,
-  now: number, replay?: ReservationReplay,
+  now: number, replay?: ReservationReplay, dependent = new Set<string>(),
 ) {
   const gaps: ReservationGap[] = []
   for (const slot of slots) {
     const session = slot.linkedSessionId ? sessions.get(slot.linkedSessionId) : undefined
     if (!slot.retainedRevisionId && !(session && holdsReservation(slot, session)) &&
         !(slot.retainedFor && slot.supersededAt !== undefined && !slot.linkedSessionId)) continue
-    inspectReservations(slot, versions, slots, now, session?.startedAt, gaps, replay)
+    inspectReservations(slot, versions, slots, now, session?.startedAt, gaps, dependent, replay)
   }
   return gaps
 }
 
 export function reservationQuestions(
   versions: ScheduleRevision[], slots: ScheduleSlot[], sessions: ReadonlyMap<string | undefined, Session | undefined>,
-  now: number,
+  now: number, dependent = new Set<string>(),
 ): ReservationQuestion[] {
-  return reservationGaps(versions, slots, sessions, now).filter(gap => !gap.automatic)
+  return reservationGaps(versions, slots, sessions, now, undefined, dependent).filter(gap => !gap.automatic)
     .map(({ revisionId, originalLocalDate, plannedAt, timezone, originalId, delayedIds, supersededAt }) => ({
       revisionId, originalLocalDate, plannedAt, timezone, originalId, delayedIds, supersededAt,
     }))
@@ -364,7 +355,8 @@ async function materializeSchedule(
   const existing = new Map((await db.sessions.bulkGet([...linked])).map(session => [session?.id, session]))
   // Capture the evidence before a release changes the source revision or
   // exposes a replacement. Only the complete pass may commit a repair.
-  const pending = reservationGaps(versions, slots, existing, now)
+  const dependent = new Set<string>()
+  const pending = reservationGaps(versions, slots, existing, now, undefined, dependent)
   for (const slot of slots) {
     // A displaced workout can be deleted on another day. Forget only
     // that reservation, even when someone else is using the occurrence.
@@ -433,7 +425,8 @@ async function materializeSchedule(
       slot.retainedRevisionId ??= slot.scheduleRevisionId
       slot.scheduleRevisionId = released.id
     }
-    let status: ScheduleSlot['status'] = expired(slot, now, eligibleAfter)
+    let status: ScheduleSlot['status'] = dependent.has(slot.id) && untouched(slot)
+      ? 'planned' : expired(slot, now, eligibleAfter)
     if (session) {
       // An empty start can expire without losing the link needed to resume it.
       const sets = await db.setLogs.where('sessionId').equals(session.id).toArray()
@@ -488,7 +481,7 @@ async function materializeSchedule(
     for (const slot of slots) {
       const session = slot.linkedSessionId ? existing.get(slot.linkedSessionId) : undefined
       if (!holdsReservation(slot, session)) continue
-      if (!session && slot.status !== 'planned') continue
+      if (!session && (slot.status !== 'planned' || slotStart(slot, eligibleAfter) < now)) continue
       // An earlier revision can still hold this result's place after the
       // original start has passed. Reserve one time, never the whole day.
       const retain = session && releaseRevision(slot, versions)
@@ -557,6 +550,19 @@ async function materializeSchedule(
     slot.covered = covered
     slot.status = covered ? 'cancelled' : expired(slot, now, eligibleAfter)
     changed.add(slot)
+  }
+  // Generation or an earlier repair may have changed the dependency graph.
+  // Keep the persisted row available for either answer without recording a miss.
+  if (gaps.some(gap => !gap.automatic) || dependent.size) {
+    const unresolved = new Set<string>()
+    reservationGaps(versions, slots, existing, now, undefined, unresolved)
+    for (const slot of slots) {
+      if ((!dependent.has(slot.id) && !unresolved.has(slot.id)) || !untouched(slot)) continue
+      const status = unresolved.has(slot.id) ? 'planned' : expired(slot, now, eligibleAfter)
+      if (slot.status === status) continue
+      slot.status = status
+      changed.add(slot)
+    }
   }
   if (changed.size) await db.scheduleSlots.bulkPut([...changed])
   return { current, slots, versions, gaps, existing }

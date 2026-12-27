@@ -103,6 +103,25 @@ export function retainedAtRevision(slot: ScheduleSlot, revision: ScheduleRevisio
   return slot.plannedAt <= revision.effectiveFrom && slotStart(slot, eligibleAfter) >= revision.effectiveFrom
 }
 
+// Evaluate every competing occurrence against the same deadline at this edit.
+// A missing snapshot admits several histories. Null is a known absence of delay.
+export function reservationCases(slots: ScheduleSlot[], revision: ScheduleRevision) {
+  const at = revision.effectiveFrom
+  const deadlines = new Set<number | null>()
+  if (revision.generationEligibleAfter !== undefined) {
+    deadlines.add(revision.generationEligibleAfter)
+  } else {
+    deadlines.add(null)
+    deadlines.add(at)
+    for (const slot of slots) {
+      if (!retainedAtRevision(slot, revision, at)) continue
+      const end = localInstant(dateKey(Date.parse(slotDate(slot)) + day), '00:00', slot.timezone)
+      if (end > at && end <= at + 2 * day) deadlines.add(end)
+    }
+  }
+  return [...deadlines].map(deadline => slots.filter(slot => retainedAtRevision(slot, revision, deadline)))
+}
+
 // Only revisions made while the occurrence was still in the future apply.
 // The calendar at the planned instant is independent of when the result is removed.
 export function releaseRevision(slot: ScheduleSlot, versions: readonly ScheduleRevision[]) {
@@ -173,6 +192,7 @@ export function hasSlotAttempt(slot: ScheduleSlot, sets: readonly Pick<SetLog, '
 export function weekSummary(
   slots: ScheduleSlot[], today: string, now: number, offset: number, eligibleAfter: number | null = null,
   openSets: readonly Pick<SetLog, 'sessionId' | 'status' | 'attempted'>[] = [],
+  pendingIds?: ReadonlySet<string>,
 ) {
   const start = monday(Date.parse(today)) + offset * 7 * day
   const from = dateKey(start)
@@ -180,7 +200,8 @@ export function weekSummary(
   const unique = [...new Map(slots.map(slot => [slot.id, slot])).values()]
   const hasLaterMove = unique.some(slot => slot.movedFrom !== null && slot.status !== 'cancelled' && slotDate(slot) >= until)
   const week = unique
-    .filter(slot => slot.status !== 'cancelled' && slotDate(slot) >= from && slotDate(slot) < until)
+    .filter(slot => slot.status !== 'cancelled' && slotDate(slot) >= from && slotDate(slot) < until &&
+      (!pendingIds?.has(slot.id) || slotStart(slot, eligibleAfter) > now))
     .sort((a, b) => a.plannedAt - b.plannedAt)
   const passed = week.filter(slot => slotStart(slot, eligibleAfter) <= now)
   const started = passed.filter(slot => slot.linkedSessionId && (

@@ -72,6 +72,7 @@ function format(at: number, timezone: string) {
 type Calendar = {
   current: ScheduleRevision; versions: ScheduleRevision[]; slots: Occurrence[]; openSets: SetLog[]; eligibleAfter: number | null
   questions: ReservationQuestion[]
+  pendingIds: ReadonlySet<string>
 }
 
 function useCalendar(repository: WorkoutRepository, profileId: string, now: number) {
@@ -79,8 +80,8 @@ function useCalendar(repository: WorkoutRepository, profileId: string, now: numb
   const [failed, setFailed] = useState(false)
   useEffect(() => {
     const subscription = repository.observeSchedule(profileId).subscribe({
-      next({ current, versions, slots, openSets, eligibleAfter, questions }) {
-        if (current) setCalendar({ current, versions, slots, openSets, eligibleAfter, questions })
+      next({ current, versions, slots, openSets, eligibleAfter, questions, pendingIds }) {
+        if (current) setCalendar({ current, versions, slots, openSets, eligibleAfter, questions, pendingIds })
       },
       error: () => setFailed(true),
     })
@@ -88,7 +89,7 @@ function useCalendar(repository: WorkoutRepository, profileId: string, now: numb
   }, [repository, profileId])
 
   const date = calendar && workoutLocalDate(now, calendar.current.timezone)
-  const expired = calendar?.slots.some(slot => slot.status === 'planned' &&
+  const expired = calendar?.slots.some(slot => slot.status === 'planned' && !calendar.pendingIds.has(slot.id) &&
     slotStart(slot, calendar.eligibleAfter) < now && !hasSlotAttempt(slot, calendar.openSets))
   useEffect(() => {
     void repository.refreshSchedule(profileId, Date.now()).catch(() => setFailed(true))
@@ -97,7 +98,9 @@ function useCalendar(repository: WorkoutRepository, profileId: string, now: numb
 }
 
 function Week({ calendar, now, onSelect, workouts }: {
-  calendar: Pick<Calendar, 'slots' | 'eligibleAfter' | 'openSets'> & { current: { timezone: string } }
+  calendar: Pick<Calendar, 'slots' | 'eligibleAfter' | 'openSets'> & {
+    current: { timezone: string }; pendingIds?: ReadonlySet<string>
+  }
   workouts?: Parameters<typeof weeklyMetrics>[1]
   now: number
   onSelect?: (slot: Occurrence) => void
@@ -105,7 +108,7 @@ function Week({ calendar, now, onSelect, workouts }: {
   const [offset, setOffset] = useState(0)
   const today = workoutLocalDate(now, calendar.current.timezone)
   const summary = weekSummary(
-    calendar.slots, today, now, offset, calendar.eligibleAfter, calendar.openSets,
+    calendar.slots, today, now, offset, calendar.eligibleAfter, calendar.openSets, calendar.pendingIds,
   )
   const { from, week, hasLaterMove, passed, started } = summary
   const metrics = workouts && weeklyMetrics(summary, workouts)

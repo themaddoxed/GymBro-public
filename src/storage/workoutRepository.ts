@@ -148,12 +148,14 @@ export class WorkoutRepository {
       const versions = await scheduleRevisions.where('scheduleId').equals(profileId).sortBy('revision')
       const slots = await scheduleSlots.where('scheduleId').equals(profileId).toArray()
       const sessions = new Map(workouts.map(({ session }) => [session.id, session]))
+      const pendingIds = new Set<string>()
+      const questions = reservationQuestions(versions, slots, sessions, Date.now(), pendingIds)
       return {
         eligibleAfter: recoveryDeadline(workouts),
         current: versions.at(-1),
         versions,
         slots,
-        questions: reservationQuestions(versions, slots, sessions, Date.now()),
+        questions, pendingIds,
         openSets: open?.session.slotId ? open.sets : [],
       }
     }))
