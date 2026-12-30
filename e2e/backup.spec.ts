@@ -209,6 +209,7 @@ test('both open tabs retain the last successful export after a later failure', a
 })
 
 for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved',
+  'reuseEarlyRestore', 'reuseLateRestore', 'reuseEarlyKeep', 'reuseLateKeep',
   'thirdEarlyRestore', 'thirdLateRestore', 'thirdEarlyKeep', 'thirdLateKeep',
   'matchEarlyRestore', 'matchLateRestore', 'matchEarlyKeep', 'matchLateKeep',
   'releaseEarlyRestore', 'releaseLateRestore', 'releaseEarlyKeep', 'releaseLateKeep',
@@ -393,6 +394,75 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           await click(action === 'declined' || action === 'elapsedKeep' || action.endsWith('Keep')
             ? 'Оставить расписание как есть' : 'Восстановить отдельное занятие')
           await expect(review(page)).toHaveCount(0)
+        }
+        if (action.startsWith('reuse')) {
+          const early = action.includes('Early')
+          const restore = action.endsWith('Restore')
+          if (early) await answer()
+          await revise('16:00', '18:00', '19:00')
+          await revise('19:01', '21:00', '22:00')
+          await revise('19:02', '20:00', '21:00')
+          await clock(`${day}T19:03Z`)
+          const edited = await download(page)
+          const target = daySlots(edited).find(slot => slot.plannedAt === at('21:00'))!
+          const prior = daySlots(edited).find(slot => slot.plannedAt === at('19:00'))
+          const superseded = daySlots(edited).find(slot => slot.plannedAt === at('22:00'))!
+          expect(superseded).toMatchObject({ status: 'cancelled', supersededAt: at('19:02') })
+          await page.getByText('Расписание по неделям', { exact: true }).click()
+          await click('Изменить занятие 10.12.2026, 21:00')
+          await page.getByLabel('Новая дата').fill('2026-12-12')
+          await page.getByLabel('Новое время').fill('10:00')
+          await click('Сохранить перенос')
+          await ready(page)
+          const moved = { ...target, movedFrom: at('21:00'), plannedAt: Date.parse('2026-12-12T10:00Z') }
+          const after = await download(page)
+          expect(daySlots(after).find(slot => slot.id === target.id)).toEqual(moved)
+          const metric = (count: number) => expect(page.getByText(
+            `Начато по расписанию — 1 из ${count}`, { exact: true },
+          )).toBeVisible()
+          await page.clock.setFixedTime(next)
+          await page.reload()
+          await ready(page)
+          if (!early) {
+            await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
+            await page.getByText('Расписание по неделям', { exact: true }).click()
+            await metric(2)
+            await expect(page.getByText(/10\.12\.2026, 19:00 · UTC · Пропущено/)).toHaveCount(0)
+            const pending = await download(page)
+            expect(prior).toMatchObject({ status: 'planned', linkedSessionId: null })
+            expect(daySlots(pending)).toEqual(daySlots(after))
+            expect(daySlots(pending).find(slot => slot.id === prior!.id)).toEqual(prior)
+            expect(pending.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id))
+              .not.toHaveProperty('reservationDecisions')
+            await page.goto('/progress')
+            await metric(2)
+            await page.goto('/')
+            await ready(page)
+            const again = await download(page)
+            expect(again.scheduleSlots).toEqual(pending.scheduleSlots)
+            expect(again.scheduleRevisions).toEqual(pending.scheduleRevisions)
+            await answer()
+          }
+          const saved = await download(page)
+          expect(visible(saved)).toEqual([...visible(before), expect.objectContaining({
+            plannedAt: at(restore ? '16:00' : '19:00'), status: 'missed',
+          }), moved])
+          expect(daySlots(saved).find(slot => slot.id === superseded.id)).toEqual(superseded)
+          if (prior) expect(daySlots(saved).find(slot => slot.id === prior.id))
+            .toEqual({ ...prior, status: restore ? 'cancelled' : 'missed' })
+          expect(saved.sessions).toEqual(before.sessions)
+          expect(saved.setLogs).toEqual(before.setLogs)
+          expect(saved.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id).reservationDecisions)
+            .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: restore ? 'restore' : 'keep' }])
+          await page.reload()
+          await ready(page)
+          await expect(review(page)).toHaveCount(0)
+          await page.getByText('Расписание по неделям', { exact: true }).click()
+          await metric(3)
+          const reopened = await download(page)
+          expect(reopened.scheduleSlots).toEqual(saved.scheduleSlots)
+          expect(reopened.scheduleRevisions).toEqual(saved.scheduleRevisions)
+          return
         }
         if (action.startsWith('third')) {
           const early = action.includes('Early')

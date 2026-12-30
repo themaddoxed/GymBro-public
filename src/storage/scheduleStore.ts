@@ -74,9 +74,12 @@ function scheduledSlot(version: ScheduleRevision, occurrence: Pick<ScheduleSlot,
 }
 
 // A repeated move keeps the first instant, but moving a released result
-// replaces its revision ID. Only trust a matching source if no earlier
-// occurrence could have supplied the same instant, even in another zone.
-function hasKnownMoveSource(slot: ScheduleSlot, versions: ScheduleRevision[], slots: ScheduleSlot[]) {
+// replaces its revision ID. An unresolved source in the replayed history
+// matters even across zones. Sources confined to later revisions cannot
+// have displaced a start at this boundary.
+function moveAllowsReplay(
+  slot: ScheduleSlot, versions: ScheduleRevision[], slots: ScheduleSlot[], history: ScheduleRevision[],
+) {
   const date = slot.originalLocalDate
   const time = slot.movedFrom
   if (slot.movedFromTimezone || slot.retainedRevisionId || slot.firstRevisionId) return false
@@ -90,6 +93,7 @@ function hasKnownMoveSource(slot: ScheduleSlot, versions: ScheduleRevision[], sl
     }
     const records = slots.filter(other => other.scheduleRevisionId === version.id &&
       other.originalLocalDate === date && (other.movedFrom ?? other.plannedAt) === time)
+    if (!source && !records.length && !history.includes(version)) continue
     if (records.length !== 1) return false
     if (source) return version.timezone === slot.timezone
   }
@@ -225,7 +229,7 @@ function inspectReservations(
         accounted.set(time, accounted.has(time) ? null : slot)
       }
       if (slot.movedFrom !== null && workoutLocalDate(slot.movedFrom, version.timezone) === date &&
-          !hasKnownMoveSource(slot, versions, slots)) return true
+          !moveAllowsReplay(slot, versions, slots, history)) return true
       if (!slot.linkedSessionId && !slot.retainedRevisionId && !slot.movedFromTimezone) {
         // A free start can have expired since the edit. Replay its eligibility
         // at generation, including a recovery delay. An exact match at or
