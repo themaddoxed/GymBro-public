@@ -209,12 +209,14 @@ test('both open tabs retain the last successful export after a later failure', a
 })
 
 for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved',
+  'delayedReuseEarlyRestore', 'delayedReuseLateRestore', 'delayedReuseEarlyKeep', 'delayedReuseLateKeep',
   'reuseEarlyRestore', 'reuseLateRestore', 'reuseEarlyKeep', 'reuseLateKeep',
   'thirdEarlyRestore', 'thirdLateRestore', 'thirdEarlyKeep', 'thirdLateKeep',
   'matchEarlyRestore', 'matchLateRestore', 'matchEarlyKeep', 'matchLateKeep',
   'releaseEarlyRestore', 'releaseLateRestore', 'releaseEarlyKeep', 'releaseLateKeep',
   'exactEarly', 'exactLate', 'lostKeep', 'lostRestore', 'elapsedKeep'] as const) {
   test('exports generation recovery and the durable calendar choice after reopening: ' + action, async ({ page, context }) => {
+    const delayedReuse = action.startsWith('delayedReuse')
     const release = action.startsWith('release')
     const lost = action === 'lostKeep' || action === 'lostRestore'
     const exact = action === 'exactEarly' || action === 'exactLate'
@@ -283,7 +285,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
       .filter(slot => slot.originalLocalDate === day).sort((a, b) => a.plannedAt - b.plannedAt)
     expect(daySlots(generated).map(slot => slot.plannedAt)).toEqual(successive ? [at('08:00')] : [at('08:00'), at('14:00')])
     // Project closed calendars into the legacy format without removing rows.
-    await page.evaluate(async ({ id, effectiveFrom, successive, replay, lost, third, release }) => {
+    await page.evaluate(async ({ id, effectiveFrom, successive, replay, lost, third, release, priorPull }) => {
       const database = await new Promise<IDBDatabase>((resolve, reject) => {
         const request = indexedDB.open('gymbro')
         request.onsuccess = () => resolve(request.result)
@@ -317,7 +319,8 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           const logs = tx.objectStore('setLogs')
           const sets = logs.getAll()
           sets.onsuccess = () => {
-            for (const set of sets.result) logs.put({ ...set, exerciseId: 'squat_bodyweight' })
+            for (const set of sets.result) logs.put(priorPull
+              ? { ...set, performedAt: priorPull } : { ...set, exerciseId: 'squat_bodyweight' })
           }
         }
         await new Promise<void>((resolve, reject) => {
@@ -326,6 +329,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
         })
       } finally { database.close() }
     }, {
+      priorPull: delayedReuse ? at('16:30') - 48 * 3600000 : null,
       id: latest.id, effectiveFrom: at(lost ? '13:10' : successive ? '13:00' : '14:10'), successive, replay, lost, release,
       third: {
         id: 'legacy-third', scheduleId: latest.scheduleId, scheduleRevisionId: latest.id, timezone: 'UTC',
@@ -395,26 +399,38 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
             ? 'Оставить расписание как есть' : 'Восстановить отдельное занятие')
           await expect(review(page)).toHaveCount(0)
         }
-        if (action.startsWith('reuse')) {
+        if (delayedReuse || action.startsWith('reuse')) {
           const early = action.includes('Early')
           const restore = action.endsWith('Restore')
           if (early) await answer()
-          await revise('16:00', '18:00', '19:00')
-          await revise('19:01', '21:00', '22:00')
-          await revise('19:02', '20:00', '21:00')
-          await clock(`${day}T19:03Z`)
+          if (delayedReuse) {
+            await revise('16:00', '23:00', '23:30')
+            await revise('16:01', '17:00', '18:00', '19:00')
+            await revise('19:00', '20:00', '21:00', '23:00')
+            await clock(`${day}T19:02Z`)
+          } else {
+            await revise('16:00', '18:00', '19:00')
+            await revise('19:01', '21:00', '22:00')
+            await revise('19:02', '20:00', '21:00')
+            await clock(`${day}T19:03Z`)
+          }
           const edited = await download(page)
-          const target = daySlots(edited).find(slot => slot.plannedAt === at('21:00'))!
+          const reused = delayedReuse ? '23:00' : '21:00'
+          const target = daySlots(edited).find(slot => slot.plannedAt === at(reused))!
           const prior = daySlots(edited).find(slot => slot.plannedAt === at('19:00'))
-          const superseded = daySlots(edited).find(slot => slot.plannedAt === at('22:00'))!
-          expect(superseded).toMatchObject({ status: 'cancelled', supersededAt: at('19:02') })
+          const superseded = daySlots(edited).find(slot => slot.plannedAt === at('22:00'))
+          if (delayedReuse) {
+            expect(edited.scheduleRevisions.slice().sort((a: ScheduleRevision, b: ScheduleRevision) => a.revision - b.revision)
+              .slice(-3).map((item: ScheduleRevision) => item.generationEligibleAfter)).toEqual(Array(3).fill(at('16:30')))
+            expect(daySlots(edited).filter(slot => slot.plannedAt === at(reused))).toHaveLength(1)
+          } else expect(superseded).toMatchObject({ status: 'cancelled', supersededAt: at('19:02') })
           await page.getByText('Расписание по неделям', { exact: true }).click()
-          await click('Изменить занятие 10.12.2026, 21:00')
+          await click(`Изменить занятие 10.12.2026, ${reused}`)
           await page.getByLabel('Новая дата').fill('2026-12-12')
           await page.getByLabel('Новое время').fill('10:00')
           await click('Сохранить перенос')
           await ready(page)
-          const moved = { ...target, movedFrom: at('21:00'), plannedAt: Date.parse('2026-12-12T10:00Z') }
+          const moved = { ...target, movedFrom: at(reused), plannedAt: Date.parse('2026-12-12T10:00Z') }
           const after = await download(page)
           expect(daySlots(after).find(slot => slot.id === target.id)).toEqual(moved)
           const metric = (count: number) => expect(page.getByText(
@@ -444,10 +460,12 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
             await answer()
           }
           const saved = await download(page)
-          expect(visible(saved)).toEqual([...visible(before), expect.objectContaining({
-            plannedAt: at(restore ? '16:00' : '19:00'), status: 'missed',
-          }), moved])
-          expect(daySlots(saved).find(slot => slot.id === superseded.id)).toEqual(superseded)
+          const missed = restore ? (delayedReuse ? ['16:00', '21:00'] : ['16:00']) : ['19:00']
+          expect(visible(saved)).toEqual([
+            visible(before)[0], { ...visible(before)[1], status: 'missed' },
+            ...missed.map(time => expect.objectContaining({ plannedAt: at(time), status: 'missed' })), moved,
+          ])
+          if (superseded) expect(daySlots(saved).find(slot => slot.id === superseded.id)).toEqual(superseded)
           if (prior) expect(daySlots(saved).find(slot => slot.id === prior.id))
             .toEqual({ ...prior, status: restore ? 'cancelled' : 'missed' })
           expect(saved.sessions).toEqual(before.sessions)
@@ -458,7 +476,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           await ready(page)
           await expect(review(page)).toHaveCount(0)
           await page.getByText('Расписание по неделям', { exact: true }).click()
-          await metric(3)
+          await metric(2 + missed.length)
           const reopened = await download(page)
           expect(reopened.scheduleSlots).toEqual(saved.scheduleSlots)
           expect(reopened.scheduleRevisions).toEqual(saved.scheduleRevisions)

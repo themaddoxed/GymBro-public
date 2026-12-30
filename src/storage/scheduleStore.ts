@@ -79,9 +79,10 @@ function scheduledSlot(version: ScheduleRevision, occurrence: Pick<ScheduleSlot,
 // have displaced a start at this boundary.
 function moveAllowsReplay(
   slot: ScheduleSlot, versions: ScheduleRevision[], slots: ScheduleSlot[], history: ScheduleRevision[],
+  occupiedTimes: Map<ScheduleRevision, Set<number>>,
 ) {
   const date = slot.originalLocalDate
-  const time = slot.movedFrom
+  const time = slot.movedFrom!
   if (slot.movedFromTimezone || slot.retainedRevisionId || slot.firstRevisionId) return false
   for (const version of versions) {
     const source = version.id === slot.scheduleRevisionId
@@ -93,7 +94,7 @@ function moveAllowsReplay(
     }
     const records = slots.filter(other => other.scheduleRevisionId === version.id &&
       other.originalLocalDate === date && (other.movedFrom ?? other.plannedAt) === time)
-    if (!source && !records.length && !history.includes(version)) continue
+    if (!source && !records.length && (!history.includes(version) || occupiedTimes.get(version)?.has(time))) continue
     if (records.length !== 1) return false
     if (source) return version.timezone === slot.timezone
   }
@@ -174,6 +175,7 @@ function inspectReservations(
   // Only the alternative history contains these starts. They can reserve
   // a place at a later edit without becoming persisted slots or questions.
   const projected: ScheduleSlot[] = []
+  const occupiedTimes = new Map<ScheduleRevision, Set<number>>()
   let reservation: ScheduleRevision | undefined
   for (let i = origin + 1; i < versions.length; i++) {
     const version = versions[i]
@@ -219,6 +221,7 @@ function inspectReservations(
     const reserved = exact || released ? 0 : 1
     if (released && !exact && original.status !== 'cancelled' &&
         retainedAtRevision(original, version, version.effectiveFrom)) free.push(original)
+    const moves: ScheduleSlot[] = []
     const ambiguous = slots.some(slot => {
       // These rows represent the original reservation itself. Counting one
       // as an independent start would shorten the missing prefix twice.
@@ -228,8 +231,7 @@ function inspectReservations(
         // Duplicate records cannot establish a unique source.
         accounted.set(time, accounted.has(time) ? null : slot)
       }
-      if (slot.movedFrom !== null && workoutLocalDate(slot.movedFrom, version.timezone) === date &&
-          !moveAllowsReplay(slot, versions, slots, history)) return true
+      if (slot.movedFrom !== null && workoutLocalDate(slot.movedFrom, version.timezone) === date) moves.push(slot)
       if (!slot.linkedSessionId && !slot.retainedRevisionId && !slot.movedFromTimezone) {
         // A free start can have expired since the edit. Replay its eligibility
         // at generation, including a recovery delay. An exact match at or
@@ -253,6 +255,17 @@ function inspectReservations(
       const alternate = reserved + active.filter(slot => !dependent.has(slot.id) && !replay?.retired.has(slot.id)).length
       return { occupied, before, legacy, alternate }
     })
+    // A time reserved at generation had no row to move. Only exclude it as
+    // a source when the saved deadline and both histories prove occupancy.
+    // Unknown snapshots and conflicting records still require caution.
+    if (version.generationEligibleAfter !== undefined && !released && startedAt !== undefined) {
+      const count = Math.min(...cases.map(item => Math.min(item.before, item.legacy, item.occupied, item.alternate)))
+      occupiedTimes.set(version, new Set(starts.slice(0, count).map(start => start.plannedAt)))
+    }
+    if (moves.some(slot => !moveAllowsReplay(slot, versions, slots, history, occupiedTimes))) {
+      occupiedTimes.delete(version)
+      continue
+    }
     // Retire only places displaced under every admissible deadline. Pending
     // places remain editable and can themselves affect a subsequent edit.
     const next = versions[i + 1]
