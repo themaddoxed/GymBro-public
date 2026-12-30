@@ -211,14 +211,40 @@ test('both open tabs retain the last successful export after a later failure', a
 const day = '2026-12-10'
 const at = (time: string) => Date.parse(`${day}T${time}Z`)
 
+// Listen for the calendar render in the page, without polling from the test
+// runner. The text is only a signal. Playwright still checks role and visibility.
+async function calendarText(page: Page, text: string, present = true) {
+  await page.evaluate(({ text, present }) => {
+    const rendered = () => document.body.textContent!.includes(text) === present
+    if (rendered()) return
+    return new Promise<void>((resolve, reject) => {
+      const observer = new MutationObserver(() => {
+        if (!rendered()) return
+        observer.disconnect()
+        clearTimeout(timer)
+        resolve()
+      })
+      const timer = setTimeout(() => {
+        observer.disconnect()
+        reject(new Error(`Expected calendar text to ${present ? 'appear' : 'disappear'}: ${text}`))
+      }, 5000)
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+    })
+  }, { text, present })
+}
+
 function calendarControls(page: Page, successive: boolean) {
   const clock = (iso: string) => page.clock.setFixedTime(new Date(iso))
   const button = (tab: Page, name: string) => tab.getByRole('button', { name, exact: true })
   const click = (name: string) => button(page, name).click()
-  const ready = (tab: Page) => expect(button(tab, 'Изменить расписание')).toBeVisible()
+  const edit = 'Изменить расписание'
+  async function ready(tab: Page) {
+    await calendarText(tab, edit)
+    await expect(button(tab, edit)).toBeVisible()
+  }
   async function revise(time: string, first: string, second: string, third?: string) {
     await clock(`${day}T${time}Z`)
-    await click('Изменить расписание')
+    await click(edit)
     await page.getByLabel('Часовой пояс').fill('UTC')
     await page.getByLabel('День занятия 1').selectOption(successive ? '1' : '4')
     await page.getByLabel('Время занятия 1').fill(first)
@@ -373,7 +399,17 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
     const next = new Date('2026-12-11T07:00Z')
     await page.clock.setFixedTime(replay && !successive ? new Date(at('15:59')) : next)
     await page.reload()
-    const review = (tab: Page) => tab.getByRole('group', { name: 'Проверьте старое расписание' })
+    const legend = 'Проверьте старое расписание'
+    const review = (tab: Page) => tab.getByRole('group', { name: legend })
+    async function expectAnswered(tab: Page) {
+      await calendarText(tab, legend, false)
+      await expect(review(tab)).toHaveCount(0)
+    }
+    async function metric(count: number) {
+      const text = `Начато по расписанию — ${release ? 0 : 1} из ${count}`
+      await calendarText(page, text)
+      await expect(page.getByText(text, { exact: true })).toBeVisible()
+    }
     if (replay) {
       await ready(page)
       const visible = (records: { scheduleSlots: ScheduleSlot[] }) => daySlots(records).filter(slot => slot.status !== 'cancelled')
@@ -400,7 +436,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
         expect(pending.scheduleRevisions).toEqual(before.scheduleRevisions)
         const restore = action === 'lostRestore'
         await click(restore ? 'Восстановить отдельное занятие' : 'Оставить расписание как есть')
-        await expect(review(page)).toHaveCount(0)
+        await expectAnswered(page)
         const saved = await download(page)
         expect(version(saved)).toEqual({ ...version(before), reservationDecisions: [{
           originalLocalDate: day, plannedAt: at('16:00'), action: restore ? 'restore' : 'keep',
@@ -431,7 +467,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
           await click(action === 'declined' || action === 'elapsedKeep' || action.endsWith('Keep')
             ? 'Оставить расписание как есть' : 'Восстановить отдельное занятие')
-          await expect(review(page)).toHaveCount(0)
+          await expectAnswered(page)
         }
         if (delayedReuse || action.startsWith('reuse')) {
           const early = action.includes('Early')
@@ -467,9 +503,6 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           const moved = { ...target, movedFrom: at(reused), plannedAt: Date.parse('2026-12-12T10:00Z') }
           const after = await download(page)
           expect(daySlots(after).find(slot => slot.id === target.id)).toEqual(moved)
-          const metric = (count: number) => expect(page.getByText(
-            `Начато по расписанию — 1 из ${count}`, { exact: true },
-          )).toBeVisible()
           await page.clock.setFixedTime(next)
           await page.reload()
           await ready(page)
@@ -526,9 +559,6 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           const edited = await download(page)
           const displaced = daySlots(edited).filter(slot => [at('19:00'), at('23:30')].includes(slot.plannedAt))
           expect(displaced.map(slot => slot.plannedAt)).toEqual(early && restore ? [] : [at('19:00'), at('23:30')])
-          const metric = (count: number) => expect(page.getByText(
-            `Начато по расписанию — 1 из ${count}`, { exact: true },
-          )).toBeVisible()
           await page.clock.setFixedTime(next)
           await page.reload()
           await ready(page)
@@ -586,9 +616,6 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           await page.clock.setFixedTime(next)
           await page.reload()
           await ready(page)
-          const metric = (count: number) => expect(page.getByText(
-            `Начато по расписанию — ${release ? 0 : 1} из ${count}`, { exact: true },
-          )).toBeVisible()
           if (!early) {
             await expect(review(page)).toBeVisible()
             await page.getByText('Расписание по неделям', { exact: true }).click()
@@ -702,7 +729,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
             expect(pending.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id))
               .not.toHaveProperty('reservationDecisions')
             await page.goto('/progress')
-            await expect(page.getByText('Начато по расписанию — 1 из 2', { exact: true })).toBeVisible()
+            await metric(2)
             await expect(page.getByText(/10\.12\.2026, 19:00 · UTC · Пропущено/)).toHaveCount(0)
             await page.goto('/')
             await ready(page)
@@ -789,8 +816,8 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
     await other.goto('/')
     await expect(review(other)).toBeVisible()
     await click(action === 'restore' ? 'Восстановить отдельное занятие' : 'Оставить расписание как есть')
-    await expect(review(page)).toHaveCount(0)
-    await expect(review(other)).toHaveCount(0)
+    await expectAnswered(page)
+    await expectAnswered(other)
     const decided = await download(other)
     const saved = decided.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id)
     expect(saved.reservationDecisions).toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action }])
