@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Browser, type Page } from '@playwright/test'
 import manifest from '../package.json' with { type: 'json' }
 import { catalogVersion, getCatalog } from '../src/catalog'
 import Dexie from 'dexie'
@@ -208,26 +208,38 @@ test('both open tabs retain the last successful export after a later failure', a
   await expectExportTime(other, success)
 })
 
-for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved',
-  'delayedReuseEarlyRestore', 'delayedReuseLateRestore', 'delayedReuseEarlyKeep', 'delayedReuseLateKeep',
-  'reuseEarlyRestore', 'reuseLateRestore', 'reuseEarlyKeep', 'reuseLateKeep',
-  'thirdEarlyRestore', 'thirdLateRestore', 'thirdEarlyKeep', 'thirdLateKeep',
-  'matchEarlyRestore', 'matchLateRestore', 'matchEarlyKeep', 'matchLateKeep',
-  'releaseEarlyRestore', 'releaseLateRestore', 'releaseEarlyKeep', 'releaseLateKeep',
-  'exactEarly', 'exactLate', 'lostKeep', 'lostRestore', 'elapsedKeep'] as const) {
-  test('exports generation recovery and the durable calendar choice after reopening: ' + action, async ({ page, context }) => {
-    const delayedReuse = action.startsWith('delayedReuse')
-    const release = action.startsWith('release')
-    const lost = action === 'lostKeep' || action === 'lostRestore'
-    const exact = action === 'exactEarly' || action === 'exactLate'
-    const successive = action === 'successive' || lost
-    const replay = action !== 'keep' && action !== 'restore'
-    const clock = (iso: string) => page.clock.setFixedTime(new Date(iso))
-    const button = (tab: Page, name: string) => tab.getByRole('button', { name, exact: true })
-    const click = (name: string) => button(page, name).click()
-    const ready = (tab: Page) => expect(button(tab, 'Изменить расписание')).toBeVisible()
-    const day = '2026-12-10'
-    const at = (time: string) => Date.parse(`${day}T${time}Z`)
+const day = '2026-12-10'
+const at = (time: string) => Date.parse(`${day}T${time}Z`)
+
+function calendarControls(page: Page, successive: boolean) {
+  const clock = (iso: string) => page.clock.setFixedTime(new Date(iso))
+  const button = (tab: Page, name: string) => tab.getByRole('button', { name, exact: true })
+  const click = (name: string) => button(page, name).click()
+  const ready = (tab: Page) => expect(button(tab, 'Изменить расписание')).toBeVisible()
+  async function revise(time: string, first: string, second: string, third?: string) {
+    await clock(`${day}T${time}Z`)
+    await click('Изменить расписание')
+    await page.getByLabel('Часовой пояс').fill('UTC')
+    await page.getByLabel('День занятия 1').selectOption(successive ? '1' : '4')
+    await page.getByLabel('Время занятия 1').fill(first)
+    await page.getByLabel('Время занятия 2').fill(second)
+    if (third) {
+      await page.getByLabel('Занятий в неделю').selectOption('3')
+      await page.getByLabel('День занятия 3').selectOption('4')
+      await page.getByLabel('Время занятия 3').fill(third)
+    }
+    await click('Сохранить расписание')
+    await ready(page)
+  }
+  return { clock, button, click, ready, revise }
+}
+
+// Build the two common calendars through the UI in disposable contexts.
+// Only the state before the first export is shared, never a live page or a download.
+async function prepareCalendar(browser: Browser, successive: boolean) {
+  const page = await browser.newPage()
+  try {
+    const { clock, button, click, ready, revise } = calendarControls(page, successive)
     await clock('2026-12-08T15:00Z')
     await page.goto('/')
     await click('Настроить профиль')
@@ -257,25 +269,47 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
     await click('Подтвердить сохранение')
     await expect(button(page, 'Исправить запись')).toBeVisible()
     await page.goto('/')
-    async function revise(time: string, first: string, second: string, third?: string) {
-      await clock(`${day}T${time}Z`)
-      await click('Изменить расписание')
-      await page.getByLabel('Часовой пояс').fill('UTC')
-      await page.getByLabel('День занятия 1').selectOption(successive ? '1' : '4')
-      await page.getByLabel('Время занятия 1').fill(first)
-      await page.getByLabel('Время занятия 2').fill(second)
-      if (third) {
-        await page.getByLabel('Занятий в неделю').selectOption('3')
-        await page.getByLabel('День занятия 3').selectOption('4')
-        await page.getByLabel('Время занятия 3').fill(third)
-      }
-      await click('Сохранить расписание')
-      await ready(page)
-    }
     // For the successive legacy fixture, generate only the occupied Thursday
     // in both calendars before projecting the missing alternatives below.
     await revise('07:01', '08:00', successive ? '08:00' : '14:00')
     await revise(successive ? '13:00' : '14:00', '15:30', successive ? '15:30' : '16:00')
+    return {
+      state: JSON.stringify(await page.context().storageState({ indexedDB: true })),
+      records: await readRecords(page),
+      time: await page.evaluate(() => Date.now()),
+    }
+  } finally {
+    await page.close()
+  }
+}
+
+const calendars = new Map<boolean, Awaited<ReturnType<typeof prepareCalendar>>>()
+
+for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved',
+  'delayedReuseEarlyRestore', 'delayedReuseLateRestore', 'delayedReuseEarlyKeep', 'delayedReuseLateKeep',
+  'reuseEarlyRestore', 'reuseLateRestore', 'reuseEarlyKeep', 'reuseLateKeep',
+  'thirdEarlyRestore', 'thirdLateRestore', 'thirdEarlyKeep', 'thirdLateKeep',
+  'matchEarlyRestore', 'matchLateRestore', 'matchEarlyKeep', 'matchLateKeep',
+  'releaseEarlyRestore', 'releaseLateRestore', 'releaseEarlyKeep', 'releaseLateKeep',
+  'exactEarly', 'exactLate', 'lostKeep', 'lostRestore', 'elapsedKeep'] as const) {
+  test('exports generation recovery and the durable calendar choice after reopening: ' + action, async ({ browser, page, context }) => {
+    const delayedReuse = action.startsWith('delayedReuse')
+    const release = action.startsWith('release')
+    const lost = action === 'lostKeep' || action === 'lostRestore'
+    const exact = action === 'exactEarly' || action === 'exactLate'
+    const successive = action === 'successive' || lost
+    const replay = action !== 'keep' && action !== 'restore'
+    const { clock, button, click, ready, revise } = calendarControls(page, successive)
+    let seed = calendars.get(successive)
+    if (!seed) {
+      seed = await prepareCalendar(browser, successive)
+      calendars.set(successive, seed)
+    }
+    await context.setStorageState(JSON.parse(seed.state))
+    await page.clock.setFixedTime(new Date(seed.time))
+    await page.goto('/')
+    await ready(page)
+    expect(await readRecords(page)).toEqual(seed.records)
     const generated = await download(page)
     const revisions: ScheduleRevision[] = generated.scheduleRevisions
     const latest = revisions.find(item => item.revision === 3)!
