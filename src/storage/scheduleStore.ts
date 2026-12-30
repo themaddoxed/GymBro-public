@@ -167,6 +167,9 @@ function inspectReservations(
   // Reconstruct possible repairs from the closed prefix on every read. A row
   // inserted by an earlier upgrade has no dedicated provenance field.
   const repaired = new Set<string>()
+  // Only the alternative history contains these starts. They can reserve
+  // a place at a later edit without becoming persisted slots or questions.
+  const projected: ScheduleSlot[] = []
   let reservation: ScheduleRevision | undefined
   for (let i = origin + 1; i < versions.length; i++) {
     const version = versions[i]
@@ -206,13 +209,8 @@ function inspectReservations(
     // retained result on this day could legitimately occupy the second time.
     const history = versions.slice(0, i + 1)
     const accounted = new Map<number, ScheduleSlot | null>()
-    // Project unanswered repairs without writing a slot or a decision.
-    const pending = gaps.filter(gap => !gap.automatic && gap.originalId === original.id &&
-      gap.originalLocalDate === date && gap.supersededAt === undefined && gap.plannedAt <= version.effectiveFrom &&
-      replacementTime(version, date, gap.plannedAt) > version.effectiveFrom).map(gap => ({
-        ...recorded, plannedAt: gap.plannedAt, timezone: gap.timezone, originalLocalDate: date,
-        movedFrom: null, movedFromTimezone: undefined,
-      } as ScheduleSlot))
+    const pending = projected.filter(slot => slot.plannedAt <= version.effectiveFrom &&
+      replacementTime(version, date, slot.plannedAt) > version.effectiveFrom)
     const free: ScheduleSlot[] = []
     const reserved = exact || released ? 0 : 1
     if (released && !exact && original.status !== 'cancelled' &&
@@ -254,7 +252,14 @@ function inspectReservations(
     // Retire only places displaced under every admissible deadline. Pending
     // places remain editable and can themselves affect a subsequent edit.
     const next = versions[i + 1]
+    const project = (plannedAt: number) => {
+      if (next && next.effectiveFrom >= plannedAt) projected.push({
+        ...recorded, plannedAt, timezone: version.timezone, originalLocalDate: date,
+        movedFrom: null, movedFromTimezone: undefined,
+      })
+    }
     const addGap = (plannedAt: number, automatic: boolean) => {
+      if (!automatic) project(plannedAt)
       gaps.push({
         revisionId: version.id, originalLocalDate: date, plannedAt,
         timezone: version.timezone, originalId: original.id,
@@ -268,6 +273,11 @@ function inspectReservations(
       // Return that place even when there was no legacy double reservation.
       if (!accounted.has(start.plannedAt) && cases.every(item => index >= item.occupied && index < item.before)) {
         addGap(start.plannedAt, true)
+      }
+      // When a pending start disappears, the alternative gains the place
+      // it occupied. Carry that missing start forward just like the first gap.
+      if (!accounted.has(start.plannedAt) && cases.some(item => index >= item.alternate && index < item.occupied)) {
+        project(start.plannedAt)
       }
       const slot = accounted.get(start.plannedAt)
       if (!untouched(slot)) continue

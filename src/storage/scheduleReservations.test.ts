@@ -1,3 +1,4 @@
+import { testEditChain } from './scheduleEditChain'
 import { expect, test } from 'vitest'
 import type { Profile, Session, SetLog, WorkoutDatabase } from './workoutRepository'
 import { recoveryDeadline } from '../workout/progression'
@@ -711,6 +712,9 @@ for (const change of ['delete', 'squats', 'resave', 'later pull', 'backdated pul
     expect(reservationQuestions(versions, [...slots.values()], new Map([[session.id, session as Session]]), next)).toEqual([])
   })
 }
+
+export { uncertainDay }
+testEditChain(uncertainDay, profile, date, at)
 
 for (const deadline of [null, at('13:00'), at('15:00'), at('16:00'), Date.parse('2026-12-11T07:00Z')]) {
   test('unknown generation recovery requires a choice regardless of current recovery ' + deadline, async () => {

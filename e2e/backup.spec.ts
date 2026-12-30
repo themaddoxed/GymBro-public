@@ -209,6 +209,7 @@ test('both open tabs retain the last successful export after a later failure', a
 })
 
 for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved',
+  'thirdEarlyRestore', 'thirdLateRestore', 'thirdEarlyKeep', 'thirdLateKeep',
   'matchEarlyRestore', 'matchLateRestore', 'matchEarlyKeep', 'matchLateKeep',
   'releaseEarlyRestore', 'releaseLateRestore', 'releaseEarlyKeep', 'releaseLateKeep',
   'exactEarly', 'exactLate', 'lostKeep', 'lostRestore', 'elapsedKeep'] as const) {
@@ -392,6 +393,62 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           await click(action === 'declined' || action === 'elapsedKeep' || action.endsWith('Keep')
             ? 'Оставить расписание как есть' : 'Восстановить отдельное занятие')
           await expect(review(page)).toHaveCount(0)
+        }
+        if (action.startsWith('third')) {
+          const early = action.includes('Early')
+          const restore = action.endsWith('Restore')
+          if (early) await answer()
+          await revise('16:00', '18:00', '19:00')
+          await revise('19:00', '21:00', '22:00')
+          await revise('22:00', '23:00', '23:30')
+          const edited = await download(page)
+          const displaced = daySlots(edited).filter(slot => [at('19:00'), at('23:30')].includes(slot.plannedAt))
+          expect(displaced.map(slot => slot.plannedAt)).toEqual(early && restore ? [] : [at('19:00'), at('23:30')])
+          const metric = (count: number) => expect(page.getByText(
+            `Начато по расписанию — 1 из ${count}`, { exact: true },
+          )).toBeVisible()
+          await page.clock.setFixedTime(next)
+          await page.reload()
+          await ready(page)
+          if (!early) {
+            await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
+            await page.getByText('Расписание по неделям', { exact: true }).click()
+            await metric(2)
+            await expect(page.getByText(/10\.12\.2026, (19:00|23:30) · UTC · Пропущено/)).toHaveCount(0)
+            const pending = await download(page)
+            expect(times(pending)).toEqual(['08:00', '14:00', '19:00', '23:30'].map(at))
+            expect(visible(pending).slice(2)).toEqual(displaced)
+            expect(displaced.map(slot => slot.status)).toEqual(['planned', 'planned'])
+            expect(pending.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id))
+              .not.toHaveProperty('reservationDecisions')
+            await page.goto('/progress')
+            await metric(2)
+            await page.goto('/')
+            await ready(page)
+            const again = await download(page)
+            expect(again.scheduleSlots).toEqual(pending.scheduleSlots)
+            expect(again.scheduleRevisions).toEqual(pending.scheduleRevisions)
+            await answer()
+          }
+          const saved = await download(page)
+          expect(times(saved)).toEqual(['08:00', '14:00', ...(restore ? ['16:00', '22:00'] : ['19:00', '23:30'])].map(at))
+          expect(visible(saved).map(slot => slot.status)).toEqual(['completed', 'missed', 'missed', 'missed'])
+          expect(visible(saved).slice(0, 2)).toEqual(visible(before))
+          expect(saved.sessions).toEqual(before.sessions)
+          expect(saved.setLogs).toEqual(before.setLogs)
+          for (const slot of displaced) expect(daySlots(saved).find(item => item.id === slot.id))
+            .toEqual({ ...slot, status: restore ? 'cancelled' : 'missed' })
+          expect(saved.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id).reservationDecisions)
+            .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: restore ? 'restore' : 'keep' }])
+          await page.reload()
+          await ready(page)
+          await expect(review(page)).toHaveCount(0)
+          await page.getByText('Расписание по неделям', { exact: true }).click()
+          await metric(4)
+          const reopened = await download(page)
+          expect(reopened.scheduleSlots).toEqual(saved.scheduleSlots)
+          expect(reopened.scheduleRevisions).toEqual(saved.scheduleRevisions)
+          return
         }
         if (release || action.startsWith('match')) {
           const early = action.includes('Early')
