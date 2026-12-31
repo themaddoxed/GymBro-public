@@ -250,16 +250,19 @@ function inspectReservations(
     const cases = reservationCases([...free, ...pending], version).map(active => {
       const actual = active.filter(slot => !pending.includes(slot) && !replay?.retired.has(slot.id))
       const occupied = reserved + actual.length
-      const before = reserved + active.filter(slot => !pending.includes(slot) && !replay?.added.has(slot.id)).length
+      const prior = active.filter(slot => !pending.includes(slot) && !replay?.added.has(slot.id))
+      const before = reserved + prior.length
+      const generated = before - prior.filter(slot => repaired.has(slot.id)).length
       const legacy = occupied - actual.filter(slot => repaired.has(slot.id) || replay?.added.has(slot.id)).length
       const alternate = reserved + active.filter(slot => !dependent.has(slot.id) && !replay?.retired.has(slot.id)).length
-      return { occupied, before, legacy, alternate }
+      return { occupied, before, legacy, alternate, generated }
     })
-    // A time reserved at generation had no row to move. Only exclude it as
-    // a source when the saved deadline and both histories prove occupancy.
-    // Unknown snapshots and conflicting records still require caution.
+    // A move predates the answer. Count places taken when the source
+    // calendar was generated, including a start retired by this answer.
+    // Neither a projected alternative nor a new repair could supply the move.
+    // Keep unknown deadlines and conflicting source records ambiguous.
     if (version.generationEligibleAfter !== undefined && !released && startedAt !== undefined) {
-      const count = Math.min(...cases.map(item => Math.min(item.before, item.legacy, item.occupied, item.alternate)))
+      const count = Math.min(...cases.map(item => item.generated))
       occupiedTimes.set(version, new Set(starts.slice(0, count).map(start => start.plannedAt)))
     }
     if (moves.some(slot => !moveAllowsReplay(slot, versions, slots, history, occupiedTimes))) {

@@ -1,8 +1,11 @@
 import { expect, test } from 'vitest'
+import Dexie from 'dexie'
+import { exportBackup } from './backup'
+import { createInitialProfile } from '../workout/stageA'
 import { weekSummary } from '../workout/schedule'
 import type { Profile, Session } from './workoutRepository'
 import type { uncertainDay } from './scheduleReservations.test'
-import { editSchedule, reservationQuestions } from './scheduleStore'
+import { editSchedule, reservationQuestions, type ScheduleEdit } from './scheduleStore'
 
 export function testEditChain(
   makeDay: typeof uncertainDay, profile: Profile, date: string, at: (time: string) => number,
@@ -32,6 +35,102 @@ export function testEditChain(
   })
 
   for (const action of ['keep', 'restore'] as const) {
+    for (const extend of [false, true]) {
+      test('a reused start after a zone change and ' + (extend ? 'two moves and cancellation' : 'a move') + ': ' + action, async () => {
+        for (const early of [false, true]) {
+          const { db, versions, slots, current, questions, reopen, clock, session } = makeDay()
+          Object.assign(db.sessions, { where: () => ({ equals: () => ({
+            filter: (matches: (row: typeof session) => boolean) => ({ first: async () => [session].find(matches) }),
+          }) }) })
+          const initial = createInitialProfile({
+            name: 'Test', timezone: 'UTC', maxReps: 1, goalReps: 10, capabilities: [], equipment: [],
+            schedule: [1, 4].map(weekday => ({ weekday, time: '10:00' })),
+          }, 0)
+          let owner = { ...initial.profile, id: profile.id }
+          Object.assign(db.profiles, { put: async (value: Profile) => { owner = value } })
+          async function snapshot() {
+            const backup = await exportBackup({ readBackupData: () => Dexie.Promise.resolve({
+              profiles: [owner], calibrations: [initial.calibration], readinessChecks: [], sessions: [session as Session],
+              setLogs: [], timers: [], feedback: [], recommendations: [], scheduleRevisions: versions,
+              scheduleSlots: [...slots.values()],
+            }) })
+            return JSON.parse(JSON.stringify(backup)) as typeof backup
+          }
+          let deadline: number | null = null
+          const edit = (time: number, change: ScheduleEdit) =>
+            editSchedule(db, owner, versions.at(-1)!.id, change, time, deadline)
+          const revise = (time: string, timezone: string, ...times: string[]) => edit(at(time), {
+            kind: 'revise', timezone, times: times.map(time => ({ weekday: 4, time })),
+          })
+          const history = await reopen(at('15:59'))
+          const [question] = questions()
+          if (early) await edit(at('16:00'), { kind: 'resolve', question, action })
+          await revise('16:00', 'Asia/Dubai', '22:00', '23:00')
+          await revise('19:00', 'UTC', '21:00', '22:00')
+          await revise('19:01', 'UTC', '20:00', '22:00')
+          const target = [...slots.values()].find(slot => slot.plannedAt === at('22:00') && slot.status === 'planned')!
+          await edit(at('19:02'), { kind: 'move', slot: target, date: '2026-12-12', time: '10:00' })
+          if (extend) {
+            await edit(at('19:02:15'), { kind: 'move', slot: slots.get(target.id)!, date: '2026-12-13', time: '11:00' })
+            await edit(at('19:02:30'), { kind: 'cancel', slot: slots.get(target.id)! })
+          }
+          deadline = at('20:30')
+          await reopen(at('19:03'), deadline)
+          await revise('19:04', 'UTC', '21:00', '22:30', '23:00')
+          if (extend) {
+            await revise('23:00', 'UTC', '23:10', '23:20')
+            await revise('23:20', 'UTC', '23:40', '23:50')
+          }
+          const day = await reopen(clock, deadline)
+          const before = await snapshot()
+          expect(await reopen(clock + 1, deadline)).toEqual(day)
+          const repeated = await snapshot()
+          expect(repeated.scheduleSlots).toEqual(before.scheduleSlots)
+          expect(repeated.scheduleRevisions).toEqual(before.scheduleRevisions)
+          expect(before.scheduleRevisions.slice(3, 7).map(version => version.generationEligibleAfter))
+            .toEqual([null, null, null, deadline])
+          const keep = extend ? ['19:00', '23:00', '23:50'] : ['19:00', '23:00']
+          const restore = extend ? ['16:00', '23:20'] : ['16:00']
+          if (!early) {
+            expect(questions()).toEqual([question])
+            expect(current.reservationDecisions).toBeUndefined()
+            const pending = new Set<string>()
+            reservationQuestions(versions, [...slots.values()], new Map([[session.id, session as Session]]), clock, pending)
+            expect(before.scheduleSlots.filter(slot => pending.has(slot.id)).map(slot => [slot.plannedAt, slot.status]))
+              .toEqual(keep.map(time => [at(time), 'planned']))
+            expect(weekSummary(day, date, clock, 0, deadline, [], pending)).toMatchObject({ started: 1, passed: 2 })
+            await edit(clock + 2, { kind: 'resolve', question, action })
+          }
+          const saved = await reopen(clock + 3, deadline)
+          const after = await snapshot()
+          expect(await reopen(clock + 4, deadline)).toEqual(saved)
+          const again = await snapshot()
+          expect(again.scheduleSlots).toEqual(after.scheduleSlots)
+          expect(again.scheduleRevisions).toEqual(after.scheduleRevisions)
+          expect(after.sessions).toEqual(before.sessions)
+          expect(after.scheduleRevisions.slice(3)).toEqual(before.scheduleRevisions.slice(3))
+          if (!early) {
+            for (const prior of before.scheduleSlots.filter(slot => keep.map(at).includes(slot.plannedAt))) {
+              expect(after.scheduleSlots.find(slot => slot.id === prior.id)).toEqual({
+                ...prior, status: action === 'restore' ? 'cancelled' : 'missed',
+              })
+            }
+          }
+          expect(questions()).toEqual([])
+          expect(after.scheduleRevisions.find(item => item.id === current.id)?.reservationDecisions)
+            .toEqual([{ originalLocalDate: date, plannedAt: at('16:00'), action }])
+          expect(after.scheduleSlots.find(slot => slot.id === target.id)).toEqual({
+            ...target, movedFrom: at('22:00'), status: 'cancelled',
+            plannedAt: Date.parse(extend ? '2026-12-13T11:00Z' : '2026-12-12T10:00Z'),
+            ...(extend ? {} : { supersededAt: at('19:04') }),
+          })
+          expect(saved.slice(0, 2)).toEqual(history)
+          expect(weekSummary(after.scheduleSlots, date, clock, 0, deadline).passedSlots.map(slot => slot.plannedAt))
+            .toEqual(['08:00', '14:00', ...(action === 'restore' ? restore : keep)].map(at))
+        }
+      })
+    }
+
     for (const [delay, first, second, extend] of [
       ['16:30', '23:00', '23:30', false], ['16:01', '22:30', '23:00', false], ['18:59', '22:30', '23:00', true],
     ] as const) {
