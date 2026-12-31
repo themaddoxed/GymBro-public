@@ -261,7 +261,11 @@ function inspectReservations(
     // calendar was generated, including a start retired by this answer.
     // Neither a projected alternative nor a new repair could supply the move.
     // Keep unknown deadlines and conflicting source records ambiguous.
-    if (version.generationEligibleAfter !== undefined && !released && startedAt !== undefined) {
+    // A deleted or relocated session no longer supplies startedAt. Its
+    // retained origin proves occupancy only before the recorded release.
+    const heldBeforeRelease = original.retainedRevisionId && original.releasedAt !== undefined &&
+      version.effectiveFrom < original.releasedAt
+    if (version.generationEligibleAfter !== undefined && !released && (startedAt !== undefined || heldBeforeRelease)) {
       const count = Math.min(...cases.map(item => item.generated))
       occupiedTimes.set(version, new Set(starts.slice(0, count).map(start => start.plannedAt)))
     }
