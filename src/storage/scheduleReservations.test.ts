@@ -714,7 +714,7 @@ for (const change of ['delete', 'squats', 'resave', 'later pull', 'backdated pul
 }
 
 export { uncertainDay }
-testEditChain(uncertainDay, profile, date, at)
+testEditChain(uncertainDay, profile, date, at, workoutHistory)
 
 for (const deadline of [null, at('13:00'), at('15:00'), at('16:00'), Date.parse('2026-12-11T07:00Z')]) {
   test('unknown generation recovery requires a choice regardless of current recovery ' + deadline, async () => {

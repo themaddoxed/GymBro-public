@@ -9,6 +9,7 @@ import { editSchedule, materialize, reservationQuestions, type ScheduleEdit } fr
 
 export function testEditChain(
   makeDay: typeof uncertainDay, profile: Profile, date: string, at: (time: string) => number,
+  workoutHistory: (db: ReturnType<typeof makeDay>['db']) => void,
 ) {
   test('an unknown deadline cannot prove that a reused second time was reserved', async () => {
     const { versions, slots, current, free, questions, reopen, clock } = makeDay()
@@ -34,21 +35,12 @@ export function testEditChain(
     })])
   })
 
-  // Branch from the persisted move, leaving the original test and its
-  // session intact. The fixture's questions() closes over the old session,
-  // so all reads here use the live session table instead.
-  async function checkDeletion(
-    source: ReturnType<typeof makeDay>, action: 'keep' | 'restore', early: boolean, deadline: number, extend: boolean,
-  ) {
-    const { db, versions, slots, sessions, session, clock, reopen } = makeDay()
-    versions.splice(0, versions.length, ...structuredClone(source.versions))
-    slots.clear()
-    for (const [id, slot] of structuredClone(source.slots)) slots.set(id, slot)
+  function calendarExport({ versions, slots, sessions }: Pick<ReturnType<typeof makeDay>, 'versions' | 'slots' | 'sessions'>) {
     const initial = createInitialProfile({
       name: 'Test', timezone: 'UTC', maxReps: 1, goalReps: 10, capabilities: [], equipment: [],
       schedule: [1, 4].map(weekday => ({ weekday, time: '10:00' })),
     }, 0)
-    const snapshot = async () => {
+    return async () => {
       const current = versions.at(-1)!
       const times = current.weekdays.map((weekday, index) => ({ weekday, time: current.localTime[index] }))
       const owner = { ...initial.profile, id: profile.id, preferences: {
@@ -61,6 +53,19 @@ export function testEditChain(
       }) })
       return JSON.parse(JSON.stringify(backup)) as typeof backup
     }
+  }
+
+  // Branch from the persisted move, leaving the original test and its
+  // session intact. The fixture's questions() closes over the old session,
+  // so all reads here use the live session table instead.
+  async function checkDeletion(
+    source: ReturnType<typeof makeDay>, action: 'keep' | 'restore', early: boolean, deadline: number, extend: boolean,
+  ) {
+    const { db, versions, slots, sessions, session, clock, reopen } = makeDay()
+    versions.splice(0, versions.length, ...structuredClone(source.versions))
+    slots.clear()
+    for (const [id, slot] of structuredClone(source.slots)) slots.set(id, slot)
+    const snapshot = calendarExport({ versions, slots, sessions })
     const inspect = (pending = new Set<string>()) => reservationQuestions(
       versions, [...slots.values()], sessions as Map<string, Session>, clock, pending,
     )
@@ -87,7 +92,7 @@ export function testEditChain(
       const dependent = [...slots.values()].find(slot => slot.plannedAt === at('19:00'))!
       expect(dependent.status).toBe('planned')
       if (!extend && action === 'restore') {
-        // Only a release strictly after generation can rule out that source.
+        // A tie cannot prove the result was still held at generation.
         const boundary = versions[3].effectiveFrom
         for (const releasedAt of [undefined, boundary, boundary + 1]) {
           const rows = structuredClone([...slots.values()])
@@ -145,6 +150,73 @@ export function testEditChain(
   }
 
   for (const action of ['keep', 'restore'] as const) {
+    test('deletion before a delayed reused start is moved: ' + action, async () => {
+      for (const early of [true, false]) {
+        const state = makeDay()
+        const { db, sessions, session, versions, slots, clock, reopen, current } = state
+        workoutHistory(db)
+        const deadline = at('16:30')
+        const snapshot = calendarExport(state)
+        const inspect = (pending = new Set<string>()) =>
+          reservationQuestions(versions, [...slots.values()], sessions as Map<string, Session>, clock, pending)
+        const edit = (time: number, change: ScheduleEdit) =>
+          editSchedule(db, profile, versions.at(-1)!.id, change, time, deadline)
+        await reopen(at('15:58'), deadline)
+        expect(sessions.delete(session.id)).toBe(true)
+        await materialize(db, profile, at('15:59'), deadline, session.slotId)
+        const [question] = inspect()
+        expect(question).toMatchObject({ plannedAt: at('16:00') })
+        if (early) await edit(at('16:05'), { kind: 'resolve', question, action })
+        for (const [time, ...times] of [
+          ['16:05', '21:00', '22:00'], ['16:10', '18:00', '19:00', '20:00'], ['20:00', '21:00', '22:00', '23:00'],
+        ]) {
+          await edit(at(time), { kind: 'revise', timezone: 'UTC', times: times.map(time => ({ weekday: 4, time })) })
+        }
+        const target = [...slots.values()].find(slot => slot.plannedAt === at('22:00') && slot.status === 'planned')!
+        await edit(at('20:02'), { kind: 'move', slot: target, date: '2026-12-12', time: '10:00' })
+        const day = await reopen(clock, deadline)
+        const before = await snapshot()
+        expect(await reopen(clock + 1, deadline)).toEqual(day)
+        expect((await snapshot()).scheduleSlots).toEqual(before.scheduleSlots)
+        expect(before.sessions).toEqual([])
+        expect(slots.get(session.slotId)).toMatchObject({ releasedAt: at('15:59'), linkedSessionId: null })
+        const pending = new Set<string>()
+        expect(inspect(pending)).toEqual(early ? [] : [question])
+        if (!early) {
+          expect(current.reservationDecisions).toBeUndefined()
+          expect(before.scheduleSlots.filter(slot => pending.has(slot.id)).map(slot => [slot.plannedAt, slot.status]))
+            .toEqual([[at('20:00'), 'planned']])
+          expect(weekSummary(day, date, clock, 0, deadline, [], pending).passed).toBe(3)
+          // Neither a tied release nor a missing recovery snapshot proves
+          // that the first 22:00 was occupied at generation.
+          for (const tied of [true, false]) {
+            const rows = structuredClone([...slots.values()])
+            const history = structuredClone(versions)
+            if (tied) rows.find(slot => slot.id === session.slotId)!.releasedAt = history[3].effectiveFrom
+            else delete history[3].generationEligibleAfter
+            const disputed = new Set<string>()
+            expect(reservationQuestions(history, rows, new Map(), clock, disputed)).toEqual([question])
+            expect(disputed.size).toBe(0)
+          }
+          await edit(clock + 2, { kind: 'resolve', question, action })
+        }
+        const saved = await reopen(clock + 3, deadline)
+        const after = await snapshot()
+        expect(await reopen(clock + 4, deadline)).toEqual(saved)
+        const again = await snapshot()
+        expect(again.scheduleSlots).toEqual(after.scheduleSlots)
+        expect(again.scheduleRevisions).toEqual(after.scheduleRevisions)
+        expect(inspect()).toEqual([])
+        expect(after.scheduleRevisions[2].reservationDecisions).toEqual([{ originalLocalDate: date, plannedAt: at('16:00'), action }])
+        expect(after.scheduleSlots.find(slot => slot.id === target.id)).toEqual({
+          ...target, movedFrom: at('22:00'), plannedAt: Date.parse('2026-12-12T10:00Z'),
+        })
+        const expected = action === 'restore' ? ['16:00', '21:00'] : ['20:00']
+        expect(weekSummary(after.scheduleSlots, date, clock, 0, deadline).passedSlots.map(slot => [slot.plannedAt, slot.status]))
+          .toEqual(['08:00', '14:00', ...expected, '23:00'].map(time => [at(time), 'missed']))
+      }
+    })
+
     for (const extend of [false, true]) {
       test('a reused start after a zone change and ' + (extend ? 'two moves and cancellation' : 'a move') + ': ' + action, async () => {
         for (const early of [false, true]) {
