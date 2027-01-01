@@ -257,14 +257,9 @@ function inspectReservations(
       const alternate = reserved + active.filter(slot => !dependent.has(slot.id) && !replay?.retired.has(slot.id)).length
       return { occupied, before, legacy, alternate, generated }
     })
-    // A move predates the answer. Count places taken when the source
-    // calendar was generated, including a start retired by this answer.
-    // Neither a projected alternative nor a new repair could supply the move.
-    // After the original start, a held result still takes the first
-    // alternative under every deadline. Earlier calendars can be the
-    // source of a moved result, so keep their snapshot requirement.
-    // Before release the result held a place. After release it competes
-    // as a free start under the recorded deadline. A tie proves no order.
+    // Replay occupancy before the answer. A held result takes the first
+    // alternative even without a snapshot after its original start.
+    // Once released it competes as a free start. A tie proves no order.
     const heldBeforeRelease = original.retainedRevisionId && original.releasedAt !== undefined &&
       version.effectiveFrom < original.releasedAt
     const freeAfterRelease = released && original.releasedAt !== undefined && original.releasedAt < version.effectiveFrom
@@ -272,7 +267,16 @@ function inspectReservations(
     if ((held || freeAfterRelease) && (version.generationEligibleAfter !== undefined ||
         (held && !exact && version.effectiveFrom > original.plannedAt))) {
       const count = Math.min(...cases.map(item => item.generated))
-      occupiedTimes.set(version, new Set(starts.slice(0, count).map(start => start.plannedAt)))
+      const unavailable = new Set(starts.slice(0, count).map(start => start.plannedAt))
+      // A later calendar with a snapshot replaces future starts. Its
+      // moved row cannot come from the old, superseded choice.
+      if (version.generationEligibleAfter === undefined && cases.some(item => item.generated > count)) {
+        const choice = starts[count]?.plannedAt
+        const moved = moves.filter(slot => slot.movedFrom === choice)
+        if (moved.length === 1 && versions.slice(i + 1).some(v => v.id === moved[0].scheduleRevisionId &&
+            v.generationEligibleAfter !== undefined && v.effectiveFrom < choice)) unavailable.add(choice)
+      }
+      occupiedTimes.set(version, unavailable)
     }
     if (moves.some(slot => !moveAllowsReplay(slot, versions, slots, history, occupiedTimes))) {
       occupiedTimes.delete(version)

@@ -150,7 +150,7 @@ export function testEditChain(
   }
 
   for (const action of ['keep', 'restore'] as const) {
-    test('moving a guaranteed first reservation from a later calendar: ' + action, async () => {
+    test.each(['15:30', '16:00'])('moving a reused %s from a later calendar: ' + action, async reused => {
       for (const early of [false, true]) {
         for (const remove of [null, '14:14', '14:32']) {
           const state = makeDay()
@@ -170,15 +170,27 @@ export function testEditChain(
           }
           if (remove === '14:14') await detach(remove)
           for (const [time, ...times] of [
-            ['14:20', '17:00', '18:00'], ['14:25', '18:00', '19:00'], ['14:30', '15:00', '15:30'],
+            ['14:20', '17:00', '18:00'], ['14:25', '18:00', '19:00'], ['14:30', '15:00', reused],
           ]) {
             await edit(at(time), { kind: 'revise', timezone: 'UTC', times: times.map(time => ({ weekday: 4, time })) })
           }
           const pending = early ? [] : [{ ...question, supersededAt: at('14:20') }]
           expect(inspect()).toEqual(pending)
-          const target = [...slots.values()].find(slot => slot.plannedAt === at('15:30') && slot.status === 'planned')!
+          const target = [...slots.values()].find(slot => slot.plannedAt === at(reused) && slot.status === 'planned')!
+          expect(target.scheduleRevisionId).toBe(versions.at(-1)!.id)
           await edit(at('14:31'), { kind: 'move', slot: target, date: '2026-12-12', time: '10:00' })
           expect(inspect()).toEqual(pending)
+          if (!early && reused === '16:00' && !remove) {
+            // A second candidate or an undocumented later generation
+            // still leaves the original source unresolved.
+            const rows = [...slots.values()]
+            const moved = slots.get(target.id)!
+            const live = sessions as Map<string, Session>
+            const legacy = structuredClone(versions)
+            delete legacy.at(-1)!.generationEligibleAfter
+            expect(reservationQuestions(legacy, rows, live, clock)).toEqual([])
+            expect(reservationQuestions(versions, [...rows, { ...moved, id: 'duplicate' }], live, clock)).toEqual([])
+          }
           if (remove === '14:32') await detach(remove)
           const day = await reopen(clock)
           const before = await snapshot()
@@ -203,7 +215,7 @@ export function testEditChain(
           expect(after.scheduleRevisions[2].reservationDecisions)
             .toEqual([{ originalLocalDate: date, plannedAt: at('16:00'), action }])
           expect(after.scheduleSlots.find(slot => slot.id === target.id)).toEqual({
-            ...target, movedFrom: at('15:30'), plannedAt: Date.parse('2026-12-12T10:00Z'),
+            ...target, movedFrom: at(reused), plannedAt: Date.parse('2026-12-12T10:00Z'),
           })
           expect(after.scheduleSlots.filter(slot => slot.plannedAt === at('16:00'))).toEqual(action === 'keep' ? [] : [
             expect.objectContaining({ scheduleRevisionId: current.id, status: 'cancelled', supersededAt: at('14:20') }),

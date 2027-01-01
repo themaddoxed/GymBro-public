@@ -312,6 +312,7 @@ async function prepareCalendar(browser: Browser, successive: boolean) {
 const calendars = new Map<boolean, Awaited<ReturnType<typeof prepareCalendar>>>()
 
 for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved',
+  'choiceEarlyKeep', 'choiceLateKeep', 'choiceEarlyRestore', 'choiceLateRestore',
   'firstEarlyKeep', 'firstLateKeep', 'firstEarlyRestore', 'firstLateRestore',
   'releasedReuseEarlyRestore', 'releasedReuseLateRestore', 'releasedReuseEarlyKeep', 'releasedReuseLateKeep',
   'delayedReuseEarlyRestore', 'delayedReuseLateRestore', 'delayedReuseEarlyKeep', 'delayedReuseLateKeep',
@@ -321,7 +322,8 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
   'releaseEarlyRestore', 'releaseLateRestore', 'releaseEarlyKeep', 'releaseLateKeep',
   'exactEarly', 'exactLate', 'lostKeep', 'lostRestore', 'elapsedKeep'] as const) {
   test('exports generation recovery and the durable calendar choice after reopening: ' + action, async ({ browser, page, context }) => {
-    const first = action.startsWith('first')
+    const choice = action.startsWith('choice')
+    const first = choice || action.startsWith('first')
     const releasedReuse = action.startsWith('releasedReuse')
     const delayedReuse = releasedReuse || action.startsWith('delayedReuse')
     const release = action.startsWith('release')
@@ -527,10 +529,10 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           if (early) await answer()
           let reused: string
           if (first) {
-            reused = '15:30'
+            reused = choice ? '16:00' : '15:30'
             await revise('14:20', '17:00', '18:00')
             await revise('14:25', '18:00', '19:00')
-            await revise('14:30', '15:00', '15:30')
+            await revise('14:30', '15:00', reused)
             await clock(`${day}T14:31Z`)
           } else if (releasedReuse) {
             reused = '22:00'
@@ -552,7 +554,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
             await clock(`${day}T19:03Z`)
           }
           const edited = await download(page)
-          const target = daySlots(edited).find(slot => slot.plannedAt === at(reused))!
+          const target = daySlots(edited).find(slot => slot.plannedAt === at(reused) && slot.status === 'planned')!
           const displaced = releasedReuse ? '20:00' : '19:00'
           const prior = daySlots(edited).find(slot => slot.plannedAt === at(displaced))
           const superseded = !releasedReuse && daySlots(edited).find(slot => slot.plannedAt === at('22:00'))
@@ -587,7 +589,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
             expect(saved.setLogs).toEqual(before.setLogs)
             expect(visible(saved)).toEqual([...visible(before), moved])
             expect(daySlots(saved).filter(slot => slot.plannedAt === at('16:00'))).toEqual(restore
-              ? [expect.objectContaining({ status: 'cancelled', supersededAt: at('14:20') })] : [])
+              ? [expect.objectContaining({ scheduleRevisionId: latest.id, status: 'cancelled', supersededAt: at('14:20') })] : [])
             await checkReopened(saved, 2)
             return
           }
