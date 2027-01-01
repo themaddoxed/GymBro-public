@@ -260,14 +260,17 @@ function inspectReservations(
     // A move predates the answer. Count places taken when the source
     // calendar was generated, including a start retired by this answer.
     // Neither a projected alternative nor a new repair could supply the move.
-    // Keep unknown deadlines and conflicting source records ambiguous.
+    // After the original start, a held result still takes the first
+    // alternative under every deadline. Earlier calendars can be the
+    // source of a moved result, so keep their snapshot requirement.
     // Before release the result held a place. After release it competes
     // as a free start under the recorded deadline. A tie proves no order.
     const heldBeforeRelease = original.retainedRevisionId && original.releasedAt !== undefined &&
       version.effectiveFrom < original.releasedAt
     const freeAfterRelease = released && original.releasedAt !== undefined && original.releasedAt < version.effectiveFrom
-    if (version.generationEligibleAfter !== undefined &&
-        (freeAfterRelease || (!released && (startedAt !== undefined || heldBeforeRelease)))) {
+    const held = !released && (startedAt !== undefined || heldBeforeRelease)
+    if ((held || freeAfterRelease) && (version.generationEligibleAfter !== undefined ||
+        (held && !exact && version.effectiveFrom > original.plannedAt))) {
       const count = Math.min(...cases.map(item => item.generated))
       occupiedTimes.set(version, new Set(starts.slice(0, count).map(start => start.plannedAt)))
     }

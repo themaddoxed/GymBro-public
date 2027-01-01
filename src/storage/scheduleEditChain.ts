@@ -150,6 +150,70 @@ export function testEditChain(
   }
 
   for (const action of ['keep', 'restore'] as const) {
+    test('moving a guaranteed first reservation from a later calendar: ' + action, async () => {
+      for (const early of [false, true]) {
+        for (const remove of [null, '14:14', '14:32']) {
+          const state = makeDay()
+          const { db, versions, slots, sessions, session, clock, reopen, current } = state
+          workoutHistory(db)
+          const snapshot = calendarExport(state)
+          const inspect = () => reservationQuestions(versions, [...slots.values()], sessions as Map<string, Session>, clock)
+          const edit = (time: number, change: ScheduleEdit) =>
+            editSchedule(db, profile, versions.at(-1)!.id, change, time, null)
+          await reopen(at('14:12'))
+          const [question] = inspect()
+          expect(question).toMatchObject({ plannedAt: at('16:00') })
+          if (early) await edit(at('14:13'), { kind: 'resolve', question, action })
+          async function detach(time: string) {
+            expect(sessions.delete(session.id)).toBe(true)
+            await materialize(db, profile, at(time), null, session.slotId)
+          }
+          if (remove === '14:14') await detach(remove)
+          for (const [time, ...times] of [
+            ['14:20', '17:00', '18:00'], ['14:25', '18:00', '19:00'], ['14:30', '15:00', '15:30'],
+          ]) {
+            await edit(at(time), { kind: 'revise', timezone: 'UTC', times: times.map(time => ({ weekday: 4, time })) })
+          }
+          const pending = early ? [] : [{ ...question, supersededAt: at('14:20') }]
+          expect(inspect()).toEqual(pending)
+          const target = [...slots.values()].find(slot => slot.plannedAt === at('15:30') && slot.status === 'planned')!
+          await edit(at('14:31'), { kind: 'move', slot: target, date: '2026-12-12', time: '10:00' })
+          expect(inspect()).toEqual(pending)
+          if (remove === '14:32') await detach(remove)
+          const day = await reopen(clock)
+          const before = await snapshot()
+          expect(await reopen(clock + 1)).toEqual(day)
+          expect(inspect()).toEqual(pending)
+          const repeated = await snapshot()
+          expect(repeated.scheduleSlots).toEqual(before.scheduleSlots)
+          expect(repeated.scheduleRevisions).toEqual(before.scheduleRevisions)
+          if (!early) {
+            expect(current.reservationDecisions).toBeUndefined()
+            expect(day.some(slot => slot.plannedAt === at('16:00'))).toBe(false)
+            await edit(clock + 2, { kind: 'resolve', question: inspect()[0], action })
+          }
+          const saved = await reopen(clock + 3)
+          const after = await snapshot()
+          expect(await reopen(clock + 4)).toEqual(saved)
+          const again = await snapshot()
+          expect(again.scheduleSlots).toEqual(after.scheduleSlots)
+          expect(again.scheduleRevisions).toEqual(after.scheduleRevisions)
+          expect(inspect()).toEqual([])
+          expect(after.sessions).toHaveLength(remove ? 0 : 1)
+          expect(after.scheduleRevisions[2].reservationDecisions)
+            .toEqual([{ originalLocalDate: date, plannedAt: at('16:00'), action }])
+          expect(after.scheduleSlots.find(slot => slot.id === target.id)).toEqual({
+            ...target, movedFrom: at('15:30'), plannedAt: Date.parse('2026-12-12T10:00Z'),
+          })
+          expect(after.scheduleSlots.filter(slot => slot.plannedAt === at('16:00'))).toEqual(action === 'keep' ? [] : [
+            expect.objectContaining({ scheduleRevisionId: current.id, status: 'cancelled', supersededAt: at('14:20') }),
+          ])
+          const times = remove === '14:14' ? ['08:00', '14:00', '15:00'] : ['08:00', '14:00']
+          expect(weekSummary(saved, date, clock, 0).passedSlots.map(slot => slot.plannedAt)).toEqual(times.map(at))
+        }
+      }
+    })
+
     test('deletion before a delayed reused start is moved: ' + action, async () => {
       for (const early of [true, false]) {
         const state = makeDay()
