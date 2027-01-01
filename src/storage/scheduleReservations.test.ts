@@ -30,7 +30,7 @@ function fixture(zone = 'Europe/Moscow', closed = false) {
   const sessions = new Map([[session.id, session]])
   const slots = new Map([[original.id, original]])
   const versions = [prior, current]
-  // Model separate reads so that only persisted changes survive reopening.
+  // Only persisted changes survive reopening.
   const db = {
     sessions: { bulkGet: async (ids: string[]) => ids.map(id => structuredClone(sessions.get(id))) },
     profiles: { put: async () => {} },
@@ -521,7 +521,7 @@ function reviseAfternoon(db: WorkoutDatabase, id: string, deadline: number | nul
   }, at('14:10'), deadline)
 }
 
-async function resave(state: ReturnType<typeof fixture>, saved: string | number, performed: string,
+export async function resave(state: ReturnType<typeof fixture>, saved: string | number, performed: string,
   deadline: number | null, priorDeadline = deadline,
 ) {
   const { db, session, prior } = state
@@ -714,7 +714,7 @@ for (const change of ['delete', 'squats', 'resave', 'later pull', 'backdated pul
 }
 
 export { uncertainDay }
-testEditChain(uncertainDay, profile, date, at, workoutHistory)
+testEditChain(uncertainDay, profile, date, at, workoutHistory, resave)
 
 for (const deadline of [null, at('13:00'), at('15:00'), at('16:00'), Date.parse('2026-12-11T07:00Z')]) {
   test('unknown generation recovery requires a choice regardless of current recovery ' + deadline, async () => {

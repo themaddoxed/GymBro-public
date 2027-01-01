@@ -4,12 +4,12 @@ import { exportBackup } from './backup'
 import { createInitialProfile } from '../workout/stageA'
 import { weekSummary } from '../workout/schedule'
 import type { Profile, Session } from './workoutRepository'
-import type { uncertainDay } from './scheduleReservations.test'
+import type { uncertainDay, resave as saveResult } from './scheduleReservations.test'
 import { editSchedule, materialize, reservationQuestions, type ScheduleEdit } from './scheduleStore'
 
 export function testEditChain(
   makeDay: typeof uncertainDay, profile: Profile, date: string, at: (time: string) => number,
-  workoutHistory: (db: ReturnType<typeof makeDay>['db']) => void,
+  workoutHistory: (db: ReturnType<typeof makeDay>['db']) => void, resave: typeof saveResult,
 ) {
   test('an unknown deadline cannot prove that a reused second time was reserved', async () => {
     const { versions, slots, current, free, questions, reopen, clock } = makeDay()
@@ -150,6 +150,64 @@ export function testEditChain(
   }
 
   for (const action of ['keep', 'restore'] as const) {
+    test.each([true, false])('correcting a result after reusing 16:00 (move=%s): ' + action, async move => {
+      for (const early of [false, true]) {
+        const state = makeDay()
+        const { db, versions, slots, sessions, session, clock, reopen, current, original } = state
+        workoutHistory(db)
+        const snapshot = calendarExport(state)
+        const inspect = () => reservationQuestions(versions, [...slots.values()], sessions as Map<string, Session>, clock)
+        const edit = (time: number, change: ScheduleEdit) =>
+          editSchedule(db, profile, versions.at(-1)!.id, change, time, null)
+        await reopen(at('14:12'))
+        const [question] = inspect()
+        if (early) await edit(at('14:13'), { kind: 'resolve', question, action })
+        for (const [time, ...times] of [
+          ['14:20', '17:00', '18:00'], ['14:25', '18:00', '19:00'], ['14:30', '15:00', '16:00'],
+        ]) {
+          await edit(at(time), { kind: 'revise', timezone: 'UTC', times: times.map(time => ({ weekday: 4, time })) })
+        }
+        const target = [...slots.values()].find(slot => slot.plannedAt === at('16:00') && slot.status === 'planned')!
+        if (move) await edit(at('14:31'), { kind: 'move', slot: target, date: '2026-12-12', time: '10:00' })
+        await reopen(clock)
+        const pending = inspect()
+        expect(pending).toEqual(early ? [] : [{ ...question, supersededAt: at('14:20') }])
+        const savedAt = clock + 60000
+        const day = await resave(state, savedAt, '07:03', null)
+        const before = await snapshot()
+        expect(slots.get(original.id)).toMatchObject({
+          linkedSessionId: null, retainedFor: state.reservation.id, releasedAt: savedAt,
+        })
+        expect(slots.get(session.slotId)).toMatchObject({ restoredFor: original.id, linkedSessionId: session.id })
+        expect(before.sessions).toMatchObject([{ startedAt: at('07:03'), slotId: session.slotId }])
+        expect(await reopen(savedAt + 1000)).toEqual(day)
+        expect(inspect()).toEqual(pending)
+        const repeated = await snapshot()
+        expect(repeated.scheduleSlots).toEqual(before.scheduleSlots)
+        expect(repeated.scheduleRevisions).toEqual(before.scheduleRevisions)
+        if (!early) {
+          expect(current.reservationDecisions).toBeUndefined()
+          await edit(savedAt + 2000, { kind: 'resolve', question: pending[0], action })
+        }
+        const saved = await reopen(savedAt + 3000)
+        const after = await snapshot()
+        expect(await reopen(savedAt + 4000)).toEqual(saved)
+        const again = await snapshot()
+        expect(again.scheduleSlots).toEqual(after.scheduleSlots)
+        expect(again.scheduleRevisions).toEqual(after.scheduleRevisions)
+        expect(after.sessions).toEqual(before.sessions)
+        expect(inspect()).toEqual([])
+        expect(after.scheduleRevisions[2].reservationDecisions)
+          .toEqual([{ originalLocalDate: date, plannedAt: at('16:00'), action }])
+        expect(after.scheduleSlots.find(slot => slot.id === target.id)).toEqual(move
+          ? { ...target, movedFrom: at('16:00'), plannedAt: Date.parse('2026-12-12T10:00Z') }
+          : { ...target, status: 'missed' })
+        expect(after.scheduleSlots.filter(slot => slot.scheduleRevisionId === current.id && slot.plannedAt === at('16:00')))
+          .toEqual(action === 'keep' ? [] : [expect.objectContaining({ status: 'cancelled', supersededAt: at('14:20') })])
+        expect(weekSummary(saved, date, clock, 0)).toMatchObject({ started: 1, passed: move ? 2 : 3 })
+      }
+    })
+
     test.each(['15:30', '16:00'])('moving a reused %s from a later calendar: ' + action, async reused => {
       for (const early of [false, true]) {
         for (const remove of [null, '14:14', '14:32']) {

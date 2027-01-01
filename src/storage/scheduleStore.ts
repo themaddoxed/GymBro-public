@@ -257,11 +257,10 @@ function inspectReservations(
       const alternate = reserved + active.filter(slot => !dependent.has(slot.id) && !replay?.retired.has(slot.id)).length
       return { occupied, before, legacy, alternate, generated }
     })
-    // Replay occupancy before the answer. A held result takes the first
-    // alternative even without a snapshot after its original start.
-    // Once released it competes as a free start. A tie proves no order.
-    const heldBeforeRelease = original.retainedRevisionId && original.releasedAt !== undefined &&
-      version.effectiveFrom < original.releasedAt
+    // A correction can detach the original and link its replacement.
+    // The retained calendar proves occupancy strictly before release.
+    const heldBeforeRelease = (original.retainedRevisionId || original.retainedFor === reservation.id) &&
+      original.releasedAt !== undefined && version.effectiveFrom < original.releasedAt
     const freeAfterRelease = released && original.releasedAt !== undefined && original.releasedAt < version.effectiveFrom
     const held = !released && (startedAt !== undefined || heldBeforeRelease)
     if ((held || freeAfterRelease) && (version.generationEligibleAfter !== undefined ||
