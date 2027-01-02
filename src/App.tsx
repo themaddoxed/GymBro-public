@@ -1,3 +1,4 @@
+import { OfflineStatus } from './OfflineStatus'
 import { NavLink, Navigate, Route, Routes } from 'react-router'
 import { ExerciseCatalog } from './ExerciseCatalog'
 import { SavedWorkout } from './workout/SavedWorkout'
@@ -31,6 +32,7 @@ export function App() {
           <Route path="/workouts/:sessionId" element={<SavedWorkout />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        <OfflineStatus />
       </main>
       <nav className="tabs" aria-label="Основные разделы">
         {sections.map(({ path, title }) => (

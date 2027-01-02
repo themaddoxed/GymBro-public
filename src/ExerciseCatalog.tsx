@@ -1,3 +1,4 @@
+import { ExerciseIllustration } from './ExerciseIllustration'
 import { catalogVersion, getCatalog } from './catalog'
 
 export function ExerciseCatalog() {
@@ -9,6 +10,7 @@ export function ExerciseCatalog() {
       {catalog.exercises.map((exercise) => (
         <details key={exercise.id}>
           <summary>{exercise.nameRu}</summary>
+          <ExerciseIllustration id={exercise.id} />
           <p>{exercise.instructionsRu}</p>
           <p>Оборудование — {exercise.requiredEquipment.join(', ') || 'не требуется'}.</p>
           {exercise.requiredCapabilities.length > 0 && (
