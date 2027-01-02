@@ -245,22 +245,32 @@ export function TrainingCalendar({ repository, profile, now, showRestHint }: {
   now: number
 }) {
   const { calendar, failed } = useCalendar(repository, profile.id, now)
-  const [selection, setSelection] = useState<{ target: Occurrence | 'schedule'; revisionId: string | null }>()
-  const edit = selection?.target
+  const [selection, setSelection] = useState<{
+    target: Occurrence | 'schedule'
+    revision?: ScheduleRevision
+    timezone: string
+  }>()
+  const [savedFrom, setSavedFrom] = useState<string | null>()
   const [message, setMessage] = useState('')
   const [busy, setBusy] = useState(false)
   if (failed) return <p role="alert">Не удалось загрузить расписание.</p>
   if (!calendar && readInitialSchedule(profile).length) return null
+  // A commit can finish before the calendar subscription delivers its new revision.
+  if (savedFrom === (calendar?.current.id ?? null)) return null
   const next = calendar && availableSlot(calendar.slots, calendar.versions, now, calendar.eligibleAfter)
   function select(target?: Occurrence | 'schedule') {
-    setSelection(target ? { target, revisionId: calendar?.current.id ?? null } : undefined)
+    // Capture the fields and their optimistic lock together. The profile updates independently.
+    const revision = calendar?.current
+    setSelection(target ? { target, revision, timezone: revision?.timezone ?? profile.timezone } : undefined)
     setMessage('')
   }
   async function save(change: ScheduleEdit) {
     if (!selection || busy) return
     setBusy(true)
     try {
-      await repository.updateSchedule(profile.id, selection.revisionId, change, Date.now())
+      const revisionId = selection.revision?.id ?? null
+      await repository.updateSchedule(profile.id, revisionId, change, Date.now())
+      if (change.kind === 'revise') setSavedFrom(revisionId)
       select()
     } catch (error) {
       setMessage(error instanceof RangeError ? error.message : 'Не удалось сохранить. Проверьте расписание.')
@@ -272,9 +282,10 @@ export function TrainingCalendar({ repository, profile, now, showRestHint }: {
     {calendar && next && <p>Ближайшее занятие по расписанию — {format(next.slot.plannedAt, calendar.current.timezone)} ({calendar.current.timezone}).
       {showRestHint && next.suggestedAt > next.slot.plannedAt &&
         ` С учётом отдыха начните не раньше ${format(next.suggestedAt, calendar.current.timezone)}.`}</p>}
-    {edit ? <>
-      {edit === 'schedule' ? <EditSchedule profile={profile} busy={busy} save={save} /> :
-        <EditSlot slot={edit} timezone={profile.timezone} busy={busy} save={save} />}
+    {selection ? <>
+      {selection.target === 'schedule' ?
+        <EditSchedule revision={selection.revision} timezone={selection.timezone} busy={busy} save={save} /> :
+        <EditSlot slot={selection.target} timezone={selection.timezone} busy={busy} save={save} />}
       {message && <p role="alert">{message}</p>}
       <button type="button" className="secondary" disabled={busy} onClick={() => select()}>Без изменений</button>
     </> : <>
@@ -314,11 +325,14 @@ function EditSlot({ slot, timezone, busy, save }: Editor & { slot: Occurrence; t
   </>
 }
 
-function EditSchedule({ profile, busy, save }: Editor & { profile: Profile }) {
-  const times = readInitialSchedule(profile)
+function EditSchedule({ revision, timezone: initialTimezone, busy, save }: Editor & {
+  revision?: ScheduleRevision
+  timezone: string
+}) {
+  const times = revision?.weekdays.map((weekday, index) => ({ weekday, time: revision.localTime[index] })) ?? []
   const [schedule, setSchedule] = useState([...times, ...suggestedSchedule.slice(times.length)])
   const [scheduleCount, setScheduleCount] = useState(times.length || suggestedSchedule.length)
-  const [timezone, setTimezone] = useState(profile.timezone)
+  const [timezone, setTimezone] = useState(initialTimezone)
   return <>
     <p>{times.length ? 'Новое расписание заменит будущие занятия, включая переносы. Прошедшие занятия сохранятся.'
       : 'Выберите дни и время занятий. Можно продолжать тренировки без расписания.'}</p>
