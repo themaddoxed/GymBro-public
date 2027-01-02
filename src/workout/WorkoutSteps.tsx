@@ -7,10 +7,15 @@ export function useRestClock(timer: TimerState | undefined) {
   const [remaining, setRemaining] = useState(0)
   const [clockChanged, setClockChanged] = useState(false)
   const deadline = timer?.restEndsAt
+  const frozen = timer?.frozenRemainingMs
 
   useLayoutEffect(() => {
     setClockChanged(false)
     if (deadline === undefined) return
+    if (frozen !== undefined) {
+      setRemaining(Math.ceil(frozen / 1000))
+      return
+    }
     let previous: { wall: number; monotonic: number; hidden: boolean } | undefined
     const updateTime = () => {
       const now = Date.now()
@@ -38,7 +43,7 @@ export function useRestClock(timer: TimerState | undefined) {
       window.removeEventListener('focus', updateTime)
       window.removeEventListener('pageshow', updateTime)
     }
-  }, [deadline, timer?.sessionId, timer?.restStartedAt])
+  }, [deadline, frozen, timer?.sessionId, timer?.restStartedAt])
 
   return { remaining, clockChanged, acknowledge: () => setClockChanged(false) }
 }

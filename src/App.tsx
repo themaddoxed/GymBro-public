@@ -1,3 +1,5 @@
+import { useEffect } from 'react'
+import { WorkoutRepository } from './storage/workoutRepository'
 import { NavLink, Navigate, Route, Routes } from 'react-router'
 import { ExerciseCatalog } from './ExerciseCatalog'
 import { SavedWorkout } from './workout/SavedWorkout'
@@ -11,6 +13,15 @@ const sections = [
 ]
 
 export function App() {
+  useEffect(() => {
+    const repository = new WorkoutRepository()
+    const stop = repository.watchReplacement(() => window.location.reload())
+    return () => {
+      stop()
+      repository.close()
+    }
+  }, [])
+
   return (
     <div className="shell">
       <header className="brand">GymBro</header>
