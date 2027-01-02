@@ -1,0 +1,14 @@
+{
+  "id": "/",
+  "lang": "ru",
+  "name": "GymBro",
+  "short_name": "GymBro",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "theme_color": "#161a18",
+  "background_color": "#161a18",
+  "icons": [
+    { "src": "/icon.svg", "type": "image/svg+xml", "sizes": "any", "purpose": "any" }
+  ]
+}
