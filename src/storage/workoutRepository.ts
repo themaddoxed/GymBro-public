@@ -607,6 +607,10 @@ export class WorkoutRepository {
     })
   }
 
+  async sessionIds() {
+    return (await this.db.sessions.toArray()).map(session => session.id)
+  }
+
   readSummary(sessionId: string) {
     const { sessions, setLogs, timers, feedback, recommendations } = this.db
     return this.db.transaction('r', [sessions, setLogs, timers, feedback, recommendations], async () => {
