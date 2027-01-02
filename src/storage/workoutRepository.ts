@@ -15,7 +15,7 @@ import {
 import { isPull, recoveryDeadline, type Decision } from '../workout/progression'
 import { currentPlan, recommendToday, type PlanChange } from '../workout/recommendation'
 
-import { attachManual, attachSlot, editSchedule, finishSlot, materialize, type ScheduleEdit } from './scheduleStore'
+import { attachManual, attachSlot, editSchedule, finishSlot, materialize, reservationQuestions, type ScheduleEdit } from './scheduleStore'
 import {
   WorkoutDatabase, restExtensionSeconds, type Calibration, type Feedback, type Profile,
   type ReadinessCheck, type RestChange, type Session, type SessionStart, type SetConfirmation, type SetLog,
@@ -146,11 +146,16 @@ export class WorkoutRepository {
       const workouts = await this.readWorkouts(profileId)
       const open = workouts.find(({ session }) => session.openProfileId === profileId)
       const versions = await scheduleRevisions.where('scheduleId').equals(profileId).sortBy('revision')
+      const slots = await scheduleSlots.where('scheduleId').equals(profileId).toArray()
+      const sessions = new Map(workouts.map(({ session }) => [session.id, session]))
+      const pendingIds = new Set<string>()
+      const questions = reservationQuestions(versions, slots, sessions, Date.now(), pendingIds)
       return {
         eligibleAfter: recoveryDeadline(workouts),
         current: versions.at(-1),
         versions,
-        slots: await scheduleSlots.where('scheduleId').equals(profileId).toArray(),
+        slots,
+        questions, pendingIds,
         openSets: open?.session.slotId ? open.sets : [],
       }
     }))

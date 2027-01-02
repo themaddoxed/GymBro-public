@@ -1,10 +1,11 @@
 import { readFile } from 'node:fs/promises'
-import { expect, test, type Page } from '@playwright/test'
+import { expect, test, type Browser, type Page } from '@playwright/test'
 import manifest from '../package.json' with { type: 'json' }
 import { catalogVersion, getCatalog } from '../src/catalog'
 import Dexie from 'dexie'
 import { exportBackup } from '../src/storage/backup'
 import { algorithmVersion, createInitialProfile } from '../src/workout/stageA'
+import type { ScheduleRevision, ScheduleSlot } from '../src/workout/schedule'
 
 async function readRecords(page: Page) {
   return page.evaluate(async () => {
@@ -206,6 +207,695 @@ test('both open tabs retain the last successful export after a later failure', a
   await other.reload()
   await expectExportTime(other, success)
 })
+
+const day = '2026-12-10'
+const at = (time: string) => Date.parse(`${day}T${time}Z`)
+
+// Listen for the calendar render in the page, without polling from the test
+// runner. The text is only a signal. Playwright still checks role and visibility.
+async function calendarText(page: Page, text: string, present = true) {
+  await page.evaluate(({ text, present }) => {
+    const rendered = () => document.body.textContent!.includes(text) === present
+    if (rendered()) return
+    return new Promise<void>((resolve, reject) => {
+      const observer = new MutationObserver(() => {
+        if (!rendered()) return
+        observer.disconnect()
+        clearTimeout(timer)
+        resolve()
+      })
+      const timer = setTimeout(() => {
+        observer.disconnect()
+        reject(new Error(`Expected calendar text to ${present ? 'appear' : 'disappear'}: ${text}`))
+      }, 5000)
+      observer.observe(document.body, { childList: true, subtree: true, characterData: true })
+    })
+  }, { text, present })
+}
+
+function calendarControls(page: Page, successive: boolean) {
+  const clock = (iso: string) => page.clock.setFixedTime(new Date(iso))
+  const button = (tab: Page, name: string) => tab.getByRole('button', { name, exact: true })
+  const click = (name: string) => button(page, name).click()
+  const edit = 'Изменить расписание'
+  async function ready(tab: Page) {
+    await calendarText(tab, edit)
+    await expect(button(tab, edit)).toBeVisible()
+  }
+  async function revise(time: string, first: string, second: string, third?: string) {
+    await clock(`${day}T${time}Z`)
+    await click(edit)
+    await page.getByLabel('Часовой пояс').fill('UTC')
+    await page.getByLabel('День занятия 1').selectOption(successive ? '1' : '4')
+    await page.getByLabel('Время занятия 1').fill(first)
+    await page.getByLabel('Время занятия 2').fill(second)
+    if (third) {
+      await page.getByLabel('Занятий в неделю').selectOption('3')
+      await page.getByLabel('День занятия 3').selectOption('4')
+      await page.getByLabel('Время занятия 3').fill(third)
+    }
+    await click('Сохранить расписание')
+    await ready(page)
+  }
+  return { clock, button, click, ready, revise }
+}
+
+async function performedAt(page: Page, time: number) {
+  const local = await page.evaluate(instant => {
+    const date = new Date(instant)
+    const pad = (value: number) => String(value).padStart(2, '0')
+    return {
+      date: `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`,
+      time: `${pad(date.getHours())}:${pad(date.getMinutes())}`,
+    }
+  }, time)
+  await page.getByLabel('Дата выполнения').fill(local.date)
+  await page.getByLabel(/Время выполнения/).fill(local.time)
+}
+
+// Build the two common calendars through the UI in disposable contexts.
+// Only the state before the first export is shared, never a live page or a download.
+async function prepareCalendar(browser: Browser, successive: boolean) {
+  const page = await browser.newPage()
+  try {
+    const { clock, button, click, ready, revise } = calendarControls(page, successive)
+    await clock('2026-12-08T15:00Z')
+    await page.goto('/')
+    await click('Настроить профиль')
+    await page.getByLabel('Занятий в неделю').selectOption('2')
+    await page.getByLabel('Часовой пояс').fill('Europe/Moscow')
+    await page.getByLabel('Время занятия 1').fill('10:00')
+    await page.getByLabel('День занятия 2').selectOption('4')
+    await page.getByLabel('Время занятия 2').fill('11:00')
+    await click('Сохранить профиль')
+    await ready(page)
+    await clock('2026-12-10T07:00Z')
+    await page.goto('/progress')
+    await click('Добавить выполненное вручную')
+    await performedAt(page, at('07:00'))
+    await page.getByRole('spinbutton').fill('3')
+    await page.getByRole('checkbox').check()
+    await click('Проверить запись')
+    await click('Подтвердить сохранение')
+    await expect(button(page, 'Исправить запись')).toBeVisible()
+    await page.goto('/')
+    // For the successive legacy fixture, generate only the occupied Thursday
+    // in both calendars before projecting the missing alternatives below.
+    await revise('07:01', '08:00', successive ? '08:00' : '14:00')
+    await revise(successive ? '13:00' : '14:00', '15:30', successive ? '15:30' : '16:00')
+    return {
+      state: JSON.stringify(await page.context().storageState({ indexedDB: true })),
+      records: await readRecords(page),
+      time: await page.evaluate(() => Date.now()),
+    }
+  } finally {
+    await page.close()
+  }
+}
+
+const calendars = new Map<boolean, Awaited<ReturnType<typeof prepareCalendar>>>()
+
+for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved',
+  ...['edit', 'choice', 'first', 'releasedReuse', 'delayedReuse', 'reuse', 'third', 'match', 'release', 'delete']
+    .flatMap(name => ['EarlyKeep', 'LateKeep', 'EarlyRestore', 'LateRestore'].map(suffix => name + suffix)),
+  'exactEarly', 'exactLate', 'lostKeep', 'lostRestore', 'elapsedKeep'] as const) {
+  test('exports generation recovery and the durable calendar choice after reopening: ' + action, async ({ browser, page, context }) => {
+    const remove = action.startsWith('delete')
+    const correct = action.startsWith('edit')
+    const choice = correct || action.startsWith('choice')
+    const first = choice || action.startsWith('first')
+    const releasedReuse = action.startsWith('releasedReuse')
+    const delayedReuse = releasedReuse || action.startsWith('delayedReuse')
+    const release = action.startsWith('release')
+    const lost = action === 'lostKeep' || action === 'lostRestore'
+    const exact = action === 'exactEarly' || action === 'exactLate'
+    const successive = action === 'successive' || lost
+    const replay = action !== 'keep' && action !== 'restore'
+    const { clock, button, click, ready, revise } = calendarControls(page, successive)
+    let seed = calendars.get(successive)
+    if (!seed) {
+      seed = await prepareCalendar(browser, successive)
+      calendars.set(successive, seed)
+    }
+    await context.setStorageState(JSON.parse(seed.state))
+    await page.clock.setFixedTime(new Date(seed.time))
+    await page.goto('/')
+    await ready(page)
+    expect(await readRecords(page)).toEqual(seed.records)
+    const generated = await download(page)
+    const revisions: ScheduleRevision[] = generated.scheduleRevisions
+    const latest = revisions.find(item => item.revision === 3)!
+    expect(revisions.find(item => item.revision === 1)?.generationEligibleAfter).toBeNull()
+    expect(latest.generationEligibleAfter).toBe(at('07:00') + 48 * 3600000)
+    const daySlots = (records: { scheduleSlots: ScheduleSlot[] }) => records.scheduleSlots
+      .filter(slot => slot.originalLocalDate === day).sort((a, b) => a.plannedAt - b.plannedAt)
+    expect(daySlots(generated).map(slot => slot.plannedAt)).toEqual(successive ? [at('08:00')] : [at('08:00'), at('14:00')])
+    // Project closed calendars into the legacy format without removing rows.
+    await page.evaluate(async ({ id, effectiveFrom, successive, replay, lost, third, release, priorPull }) => {
+      const database = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open('gymbro')
+        request.onsuccess = () => resolve(request.result)
+        request.onerror = () => reject(request.error)
+      })
+      try {
+        const tx = database.transaction(['scheduleRevisions', 'setLogs', 'scheduleSlots', 'sessions'], 'readwrite')
+        // Both legacy deadlines left the same independent third occurrence.
+        if (lost) tx.objectStore('scheduleSlots').add(third)
+        const store = tx.objectStore('scheduleRevisions')
+        const request = store.getAll()
+        request.onsuccess = () => {
+          for (const item of request.result as ScheduleRevision[]) {
+            if (item.id !== id && !(successive && item.revision === 2)) continue
+            const { generationEligibleAfter: _, ...legacy } = item
+            if (successive) {
+              legacy.weekdays = [4, 4]
+              legacy.localTime = item.revision === 2 ? ['12:00', '13:00'] : ['15:30', '16:00']
+              if (lost && item.revision === 3) {
+                legacy.weekdays.push(4)
+                legacy.localTime.push('17:00')
+              }
+            }
+            store.put({ ...legacy, effectiveFrom: item.id === id ? effectiveFrom : item.effectiveFrom })
+          }
+        }
+        if (release && priorPull) {
+          // Replace the deleted session with an unrelated earlier workout
+          // so its recovery deadline still applies at the next two edits.
+          const sessions = tx.objectStore('sessions')
+          const logs = tx.objectStore('setLogs')
+          const rows = sessions.getAll()
+          const sets = logs.getAll()
+          rows.onsuccess = () => {
+            sessions.clear()
+            sessions.add({ ...rows.result[0], id: 'prior', slotId: null, localDate: '2026-12-08',
+              startedAt: priorPull, endedAt: priorPull })
+          }
+          sets.onsuccess = () => {
+            for (const set of sets.result) logs.put({ ...set, sessionId: 'prior', performedAt: priorPull })
+          }
+        } else if (release) {
+          tx.objectStore('sessions').clear()
+          tx.objectStore('setLogs').clear()
+        } else if (replay) {
+          const logs = tx.objectStore('setLogs')
+          const sets = logs.getAll()
+          sets.onsuccess = () => {
+            for (const set of sets.result) logs.put(priorPull
+              ? { ...set, performedAt: priorPull } : { ...set, exerciseId: 'squat_bodyweight' })
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          tx.oncomplete = () => resolve()
+          tx.onabort = () => reject(tx.error)
+        })
+      } finally { database.close() }
+    }, {
+      priorPull: delayedReuse ? at('16:30') - 48 * 3600000 : null,
+      id: latest.id, effectiveFrom: at(lost ? '13:10' : successive ? '13:00' : '14:10'), successive, replay, lost, release,
+      third: {
+        id: 'legacy-third', scheduleId: latest.scheduleId, scheduleRevisionId: latest.id, timezone: 'UTC',
+        originalLocalDate: day, plannedAt: at('17:00'), movedFrom: null, linkedSessionId: null, status: 'planned',
+      },
+    })
+    type Backup = { scheduleSlots: ScheduleSlot[]; scheduleRevisions: ScheduleRevision[] }
+    const version = (data: Backup) => data.scheduleRevisions.find(item => item.id === latest.id)!
+    function sameCalendar(a: Backup, b: Backup) {
+      expect(a.scheduleSlots).toEqual(b.scheduleSlots)
+      expect(a.scheduleRevisions).toEqual(b.scheduleRevisions)
+    }
+    async function reopen(time?: Date) {
+      if (time) await page.clock.setFixedTime(time)
+      await page.reload()
+      await ready(page)
+    }
+    const next = new Date('2026-12-11T07:00Z')
+    await page.clock.setFixedTime(replay && !successive ? new Date(at(first ? '14:12' : '15:59')) : next)
+    await page.reload()
+    const legend = 'Проверьте старое расписание'
+    const review = (tab: Page) => tab.getByRole('group', { name: legend })
+    const weeks = () => page.getByText('Расписание по неделям', { exact: true }).click()
+    const expectQuestion = () => expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
+    async function expectAnswered(tab: Page) {
+      await calendarText(tab, legend, false)
+      await expect(review(tab)).toHaveCount(0)
+    }
+    async function metric(count: number) {
+      const text = `Начато по расписанию — ${release || remove ? 0 : 1} из ${count}`
+      await calendarText(page, text)
+      await expect(page.getByText(text, { exact: true })).toBeVisible()
+    }
+    if (replay) {
+      await ready(page)
+      const visible = (records: { scheduleSlots: ScheduleSlot[] }) => daySlots(records).filter(slot => slot.status !== 'cancelled')
+      const times = (records: { scheduleSlots: ScheduleSlot[] }) => visible(records).map(slot => slot.plannedAt)
+      const original = daySlots(generated)[0]
+      let dependent: ScheduleSlot | undefined
+      if (lost) {
+        await expectQuestion()
+        const before = await download(page)
+        expect(times(before)).toEqual([at('08:00'), at('13:00'), at('17:00')])
+        expect(visible(before)[0]).toEqual(original)
+        expect(visible(before)[1]).toMatchObject({ status: 'missed', linkedSessionId: null })
+        expect(visible(before)[2]).toMatchObject({ id: 'legacy-third', status: 'missed' })
+        expect(version(before)).not.toHaveProperty('generationEligibleAfter')
+        expect(version(before)).not.toHaveProperty('reservationDecisions')
+        await click('Решить позже')
+        await reopen()
+        await expectQuestion()
+        const pending = await download(page)
+        sameCalendar(pending, before)
+        const restore = action === 'lostRestore'
+        await click(restore ? 'Восстановить отдельное занятие' : 'Оставить расписание как есть')
+        await expectAnswered(page)
+        const saved = await download(page)
+        expect(version(saved)).toEqual({ ...version(before), reservationDecisions: [{
+          originalLocalDate: day, plannedAt: at('16:00'), action: restore ? 'restore' : 'keep',
+        }] })
+        expect(times(saved)).toEqual([at('08:00'), at('13:00'), ...(restore ? [at('16:00')] : []), at('17:00')])
+        expect(daySlots(saved).filter(slot => slot.plannedAt !== at('16:00'))).toEqual(daySlots(before))
+        expect(saved.sessions).toEqual(before.sessions)
+        expect(saved.setLogs).toEqual(before.setLogs)
+        await reopen()
+        await expect(review(page)).toHaveCount(0)
+        const reopened = await download(page)
+        sameCalendar(reopened, saved)
+        expect(reopened.scheduleSlots).toEqual((await readRecords(page)).scheduleSlots)
+        return
+      }
+      if (!successive) {
+        await expectQuestion()
+        const before = await download(page)
+        expect(times(before)).toEqual([at('08:00'), at('14:00')])
+        await click('Решить позже')
+        expect((await download(page)).scheduleSlots).toEqual(before.scheduleSlots)
+        await clock(`${day}T${first ? '14:13' : '16:00'}Z`)
+        const answer = async () => {
+          const resume = page.getByRole('button', { name: /^Вернуться к проверке занятия/ })
+          if (await resume.isVisible()) await resume.click()
+          await expectQuestion()
+          await click(action === 'declined' || action === 'elapsedKeep' || action.endsWith('Keep')
+            ? 'Оставить расписание как есть' : 'Восстановить отдельное занятие')
+          await expectAnswered(page)
+        }
+        async function correctResult(time: string) {
+          await page.clock.setFixedTime(+next + 60000)
+          await page.goto('/progress')
+          await page.getByRole('list', { name: 'История тренировок' }).getByRole('link').click()
+          await click('Исправить запись')
+          if (remove) {
+            await page.getByLabel('Упражнение', { exact: true }).selectOption('pull-up')
+            await page.getByRole('spinbutton').fill('3')
+          }
+          await performedAt(page, at(time))
+          await click('Проверить запись')
+          await click('Подтвердить сохранение')
+          await expect(button(page, 'Исправить запись')).toBeVisible()
+        }
+        const early = action.includes('Early')
+        const restore = action.endsWith('Restore')
+        function checkDecision(saved: Backup, choice = restore ? 'restore' : 'keep') {
+          expect(version(saved).reservationDecisions)
+            .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: choice }])
+        }
+        async function checkPending(pending: Backup, count: number) {
+          expect(version(pending))
+            .not.toHaveProperty('reservationDecisions')
+          await page.goto('/progress')
+          await metric(count)
+          await page.goto('/')
+          await ready(page)
+          const again = await download(page)
+          sameCalendar(again, pending)
+          await answer()
+        }
+        async function checkReopened(saved: Backup, count: number) {
+          await reopen()
+          await expect(review(page)).toHaveCount(0)
+          await weeks()
+          await metric(count)
+          const reopened = await download(page)
+          sameCalendar(reopened, saved)
+        }
+        if (first || delayedReuse || action.startsWith('reuse')) {
+          if (releasedReuse) {
+            expect(visible(before)[0]).toMatchObject({ releasedAt: at('15:59'), linkedSessionId: null })
+            await clock(`${day}T16:05Z`)
+          }
+          if (early) await answer()
+          let reused: string
+          if (first) {
+            reused = choice ? '16:00' : '15:30'
+            await revise('14:20', '17:00', '18:00')
+            await revise('14:25', '18:00', '19:00')
+            await revise('14:30', '15:00', reused)
+            await clock(`${day}T14:31Z`)
+          } else if (releasedReuse) {
+            reused = '22:00'
+            await revise('16:05', '21:00', '22:00')
+            await revise('16:10', '18:00', '19:00', '20:00')
+            await revise('20:00', '21:00', '22:00', '23:00')
+            await clock(`${day}T20:02Z`)
+          } else if (delayedReuse) {
+            reused = '23:00'
+            await revise('16:00', '23:00', '23:30')
+            await revise('16:01', '17:00', '18:00', '19:00')
+            await revise('19:00', '20:00', '21:00', '23:00')
+            await clock(`${day}T19:02Z`)
+          } else {
+            reused = '21:00'
+            await revise('16:00', '18:00', '19:00')
+            await revise('19:01', '21:00', '22:00')
+            await revise('19:02', '20:00', '21:00')
+            await clock(`${day}T19:03Z`)
+          }
+          const edited = await download(page)
+          const target = daySlots(edited).find(slot => slot.plannedAt === at(reused) && slot.status === 'planned')!
+          const displaced = releasedReuse ? '20:00' : '19:00'
+          const prior = daySlots(edited).find(slot => slot.plannedAt === at(displaced))
+          const superseded = !releasedReuse && daySlots(edited).find(slot => slot.plannedAt === at('22:00'))
+          if (delayedReuse) {
+            expect(edited.scheduleRevisions.slice().sort((a: ScheduleRevision, b: ScheduleRevision) => a.revision - b.revision)
+              .slice(-3).map((item: ScheduleRevision) => item.generationEligibleAfter)).toEqual(Array(3).fill(at('16:30')))
+            expect(daySlots(edited).filter(slot => slot.plannedAt === at(reused))).toHaveLength(1)
+          } else if (!first) expect(superseded).toMatchObject({ status: 'cancelled', supersededAt: at('19:02') })
+          await weeks()
+          await click(`Изменить занятие 10.12.2026, ${reused}`)
+          await page.getByLabel('Новая дата').fill('2026-12-12')
+          await page.getByLabel('Новое время').fill('10:00')
+          await click('Сохранить перенос')
+          await ready(page)
+          const moved = { ...target, movedFrom: at(reused), plannedAt: Date.parse('2026-12-12T10:00Z') }
+          const after = await download(page)
+          expect(daySlots(after).find(slot => slot.id === target.id)).toEqual(moved)
+          await reopen(next)
+          if (first) {
+            if (correct) {
+              await correctResult('07:03')
+              await page.goto('/')
+              await ready(page)
+            }
+            const baseline = correct ? await download(page) : before
+            if (correct) {
+              expect(baseline.sessions).toMatchObject([{ startedAt: at('07:03'), slotId: visible(baseline)[0].id }])
+              expect(visible(baseline)[0]).toMatchObject({ restoredFor: original.id, status: 'completed' })
+              await reopen()
+            }
+            if (!early) {
+              await expectQuestion()
+              const pending = await download(page)
+              expect(daySlots(pending)).toEqual(daySlots(correct ? baseline : after))
+              expect(daySlots(pending).some(slot => slot.plannedAt === at('16:00'))).toBe(false)
+              await checkPending(pending, 2)
+            }
+            const saved = await download(page)
+            checkDecision(saved)
+            expect(saved.sessions).toEqual(baseline.sessions)
+            expect(saved.setLogs).toEqual(baseline.setLogs)
+            expect(visible(saved)).toEqual([...(correct ? visible(baseline).slice(0, 2) : visible(before)), moved])
+            expect(daySlots(saved).filter(slot => slot.plannedAt === at('16:00'))).toEqual(restore
+              ? [expect.objectContaining({ scheduleRevisionId: latest.id, status: 'cancelled', supersededAt: at('14:20') })] : [])
+            await checkReopened(saved, 2)
+            return
+          }
+          if (!early) {
+            await expectQuestion()
+            await weeks()
+            await metric(releasedReuse ? 3 : 2)
+            await expect(page.getByText(`10.12.2026, ${displaced} · UTC · Пропущено`)).toHaveCount(0)
+            const pending = await download(page)
+            expect(prior).toMatchObject({ status: 'planned', linkedSessionId: null })
+            expect(daySlots(pending)).toEqual(daySlots(after).map(slot => releasedReuse && slot.plannedAt === at('23:00')
+              ? { ...slot, status: 'missed' } : slot))
+            expect(daySlots(pending).find(slot => slot.id === prior!.id)).toEqual(prior)
+            await checkPending(pending, releasedReuse ? 3 : 2)
+          }
+          const saved = await download(page)
+          const missed = restore ? (delayedReuse ? ['16:00', '21:00'] : ['16:00']) : [displaced]
+          if (releasedReuse) missed.push('23:00')
+          expect(visible(saved)).toEqual([
+            releasedReuse ? { ...visible(before)[0], status: 'missed' } : visible(before)[0],
+            { ...visible(before)[1], status: 'missed' },
+            ...missed.map(time => expect.objectContaining({ plannedAt: at(time), status: 'missed' })), moved,
+          ])
+          if (superseded) expect(daySlots(saved).find(slot => slot.id === superseded.id)).toEqual(superseded)
+          if (prior) expect(daySlots(saved).find(slot => slot.id === prior.id))
+            .toEqual({ ...prior, status: restore ? 'cancelled' : 'missed' })
+          expect(saved.sessions).toEqual(before.sessions)
+          expect(saved.setLogs).toEqual(before.setLogs)
+          checkDecision(saved)
+          await checkReopened(saved, 2 + missed.length)
+          return
+        }
+        if (remove || action.startsWith('third')) {
+          if (early) await answer()
+          await revise('16:00', '18:00', '19:00')
+          await revise('19:00', '21:00', '22:00')
+          await revise('22:00', '23:00', '23:30')
+          const edited = await download(page)
+          const displaced = daySlots(edited).filter(slot => [at('19:00'), at('23:30')].includes(slot.plannedAt))
+          expect(displaced.map(slot => slot.plannedAt)).toEqual(early && restore ? [] : [at('19:00'), at('23:30')])
+          await reopen(next)
+          if (remove) {
+            await correctResult('16:01')
+            const corrected = await readRecords(page)
+            expect(corrected.sessions).toMatchObject([{ startedAt: at('16:01') }])
+            expect(corrected.setLogs).toMatchObject([{ exerciseId: 'pull-up', performedAt: at('16:01') }])
+            await page.clock.setFixedTime(+next + 120000)
+            await click('Удалить тренировку')
+            await click('Подтвердить удаление')
+            await expect(page).toHaveURL('/progress')
+            await page.goto('/')
+            await ready(page)
+            if (!early) await checkPending(await download(page), 4)
+            const saved = await download(page)
+            checkDecision(saved)
+            expect(saved.sessions).toEqual([])
+            expect(saved.setLogs).toEqual([])
+            const missed = restore ? ['16:00', '18:00', '21:00', '22:00', '23:00'] : ['18:00', '19:00', '23:30']
+            expect(times(saved)).toEqual(['08:00', '14:00', '15:30', ...missed].map(at))
+            expect(visible(saved).every(slot => slot.status === 'missed')).toBe(true)
+            await checkReopened(saved, restore ? 8 : 6)
+            return
+          }
+          if (!early) {
+            await expectQuestion()
+            await weeks()
+            await metric(2)
+            await expect(page.getByText(/10\.12\.2026, (19:00|23:30) · UTC · Пропущено/)).toHaveCount(0)
+            const pending = await download(page)
+            expect(times(pending)).toEqual(['08:00', '14:00', '19:00', '23:30'].map(at))
+            expect(visible(pending).slice(2)).toEqual(displaced)
+            expect(displaced.map(slot => slot.status)).toEqual(['planned', 'planned'])
+            await checkPending(pending, 2)
+          }
+          const saved = await download(page)
+          expect(times(saved)).toEqual(['08:00', '14:00', ...(restore ? ['16:00', '22:00'] : ['19:00', '23:30'])].map(at))
+          expect(visible(saved).map(slot => slot.status)).toEqual(['completed', 'missed', 'missed', 'missed'])
+          expect(visible(saved).slice(0, 2)).toEqual(visible(before))
+          expect(saved.sessions).toEqual(before.sessions)
+          expect(saved.setLogs).toEqual(before.setLogs)
+          for (const slot of displaced) expect(daySlots(saved).find(item => item.id === slot.id))
+            .toEqual({ ...slot, status: restore ? 'cancelled' : 'missed' })
+          checkDecision(saved)
+          await checkReopened(saved, 4)
+          return
+        }
+        if (release || action.startsWith('match')) {
+          if (early) await answer()
+          await revise('16:00', '18:00', '19:00')
+          const edited = await download(page)
+          expect(edited.scheduleRevisions.find((item: ScheduleRevision) => item.revision === 4).generationEligibleAfter).toBeNull()
+          const displaced = daySlots(edited).find(slot => slot.plannedAt === at(release ? '18:00' : '19:00'))
+          if (early && restore) expect(displaced).toBeUndefined()
+          else expect(displaced).toMatchObject({ status: 'planned', linkedSessionId: null })
+          if (!release) await revise('19:00', '08:00', '21:00')
+          await reopen(next)
+          if (!early) {
+            await expect(review(page)).toBeVisible()
+            await weeks()
+            await metric(release ? 3 : 2)
+            expect(daySlots(await download(page)).find(slot => slot.id === displaced!.id)).toEqual(displaced)
+            await answer()
+          }
+          const saved = await download(page)
+          const expected = ['08:00', '14:00', restore ? '16:00' : release ? '18:00' : '19:00']
+          if (release) expected.push('19:00')
+          else if (restore) expected.push('21:00')
+          expect(times(saved)).toEqual(expected.map(at))
+          expect(visible(saved).map(slot => slot.status)).toEqual(expected.map((_, i) => !release && !i ? 'completed' : 'missed'))
+          if (displaced) expect(daySlots(saved).find(slot => slot.id === displaced.id))
+            .toEqual({ ...displaced, status: restore ? 'cancelled' : 'missed' })
+          checkDecision(saved)
+          await page.goto('/progress')
+          await metric(expected.length)
+          await page.goto('/')
+          await ready(page)
+          await checkReopened(saved, expected.length)
+          return
+        }
+        if (exact) {
+          if (action === 'exactEarly') await answer()
+          await revise('16:00', '08:00', '18:00', '19:00')
+          const edited = await download(page)
+          const fourth = (records: { scheduleRevisions: ScheduleRevision[] }) =>
+            records.scheduleRevisions.find(item => item.revision === 4)!
+          expect(fourth(edited)).toMatchObject({ effectiveFrom: at('16:00'), generationEligibleAfter: null })
+          const retained = visible(edited).find(slot => slot.plannedAt === at('19:00'))!
+          expect(retained).toMatchObject({ status: 'planned', linkedSessionId: null })
+          const extra = daySlots(edited).find(slot => slot.plannedAt === at('18:00'))
+          if (action === 'exactEarly') expect(extra).toBeUndefined()
+          else {
+            expect(extra).toMatchObject({ status: 'planned', linkedSessionId: null })
+            await reopen()
+            await answer()
+          }
+          const saved = await download(page)
+          expect(times(saved)).toEqual(['08:00', '14:00', '16:00', '19:00'].map(at))
+          expect(visible(saved)[0]).toEqual(original)
+          expect(visible(saved)[3]).toEqual(retained)
+          if (extra) expect(daySlots(saved).find(slot => slot.id === extra.id)).toEqual({ ...extra, status: 'cancelled' })
+          checkDecision(saved, 'restore')
+          expect(fourth(saved)).toEqual(fourth(edited))
+          expect(saved.sessions).toEqual(before.sessions)
+          expect(saved.setLogs).toEqual(before.setLogs)
+          await reopen(next)
+          await expect.poll(async () => visible(await readRecords(page)).map(slot => slot.status))
+            .toEqual(['completed', 'missed', 'missed', 'missed'])
+          const elapsed = await download(page)
+          expect(daySlots(elapsed)).toEqual(daySlots(saved).map(slot => slot.status === 'planned'
+            ? { ...slot, status: 'missed' } : slot))
+          await reopen()
+          await expect(review(page)).toHaveCount(0)
+          const reopened = await download(page)
+          sameCalendar(reopened, elapsed)
+          return
+        }
+        if (action === 'immediate') await answer()
+        await revise('16:00', '18:00', '19:00')
+        const edited = await download(page)
+        expect(edited.scheduleRevisions.find((item: ScheduleRevision) => item.revision === 4).generationEligibleAfter).toBeNull()
+        dependent = daySlots(edited).find(slot => slot.plannedAt === at('19:00'))
+        if (action === 'immediate') {
+          expect(dependent).toBeUndefined()
+        } else {
+          expect(dependent).toMatchObject({ status: 'planned', linkedSessionId: null })
+          expect(times(edited)).toEqual([at('08:00'), at('14:00'), at('19:00')])
+          if (action === 'cancelled' || action === 'moved') {
+            await weeks()
+            await click('Изменить занятие 10.12.2026, 19:00')
+            if (action === 'cancelled') await click('Отменить это занятие')
+            else {
+              await page.getByLabel('Новая дата').fill('2026-12-12')
+              await page.getByLabel('Новое время').fill('10:00')
+              await click('Сохранить перенос')
+            }
+            await ready(page)
+            dependent = daySlots(await download(page)).find(slot => slot.id === dependent!.id)
+            expect(dependent).toMatchObject(action === 'cancelled' ? { status: 'cancelled' } : { movedFrom: at('19:00') })
+          }
+          if (action === 'cascade') await revise('19:00', '21:00', '22:00')
+          if (action === 'elapsed' || action === 'elapsedKeep') {
+            await weeks()
+            await expect(button(page, 'Изменить занятие 10.12.2026, 19:00')).toBeEnabled()
+            await reopen(next)
+            await expectQuestion()
+            await weeks()
+            await expect(page.getByText('Начато по расписанию — 1 из 2', { exact: true })).toBeVisible()
+            await expect(page.getByText(/10\.12\.2026, 19:00 · UTC · Пропущено/)).toHaveCount(0)
+            const pending = await download(page)
+            expect(daySlots(pending).find(slot => slot.id === dependent!.id)).toEqual(dependent)
+            expect(version(pending))
+              .not.toHaveProperty('reservationDecisions')
+            await page.goto('/progress')
+            await metric(2)
+            await expect(page.getByText(`10.12.2026, 19:00 · UTC · Пропущено`)).toHaveCount(0)
+            await page.goto('/')
+            await ready(page)
+            await expect(review(page)).toBeVisible()
+            const again = await download(page)
+            sameCalendar(again, pending)
+          }
+          await reopen()
+          await answer()
+          if (action === 'elapsedKeep') {
+            const saved = await download(page)
+            expect(daySlots(saved).find(slot => slot.id === dependent!.id)).toEqual({ ...dependent, status: 'missed' })
+            expect(times(saved)).toEqual(['08:00', '14:00', '19:00'].map(at))
+            expect(visible(saved)[0]).toEqual(original)
+            expect(saved.sessions).toEqual(before.sessions)
+            expect(saved.setLogs).toEqual(before.setLogs)
+            checkDecision(saved, 'keep')
+            await checkReopened(saved, 3)
+            return
+          }
+        }
+        const decided = await download(page)
+        expect(decided.sessions).toEqual(before.sessions)
+        expect(decided.setLogs).toEqual(before.setLogs)
+        checkDecision(decided, action === 'declined' ? 'keep' : 'restore')
+        if (dependent) {
+          const saved = daySlots(decided).find(slot => slot.id === dependent!.id)
+          if (action === 'cancelled' || action === 'moved' || action === 'declined') expect(saved).toEqual(dependent)
+          else expect(saved).toEqual({ ...dependent, status: 'cancelled' })
+        }
+        expect(times(decided)).toEqual([at('08:00'), at('14:00'), at(action === 'declined' ? '19:00' : '16:00'),
+          ...(action === 'cascade' ? [at('22:00')] : []),
+          ...(action === 'moved' ? [Date.parse('2026-12-12T10:00Z')] : []),
+        ])
+        await reopen(next)
+      }
+      const expected = successive ? [at('08:00'), at('13:00')] : [at('08:00'), at('14:00'),
+        at(action === 'declined' ? '19:00' : '16:00'), ...(action === 'cascade' ? [at('22:00')] : []),
+        ...(action === 'moved' ? [Date.parse('2026-12-12T10:00Z')] : []),
+      ]
+      await expect.poll(async () => visible(await readRecords(page)).map(slot => [slot.plannedAt, slot.status]))
+        .toEqual(expected.map((time, index) => [time, index === 0 ? 'completed' : time > +next ? 'planned' : 'missed']))
+      await expect(review(page)).toHaveCount(0)
+      const saved = await download(page)
+      expect(visible(saved)[0]).toEqual(original)
+      expect(times(saved)).toEqual(expected)
+      expect(saved.scheduleSlots).toEqual((await readRecords(page)).scheduleSlots)
+      await reopen()
+      await expect(review(page)).toHaveCount(0)
+      const reopened = await download(page)
+      sameCalendar(reopened, saved)
+      return
+    }
+    await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
+    const before = await download(page)
+    expect(daySlots(before).map(slot => slot.status)).toEqual(['completed', 'missed'])
+    expect(version(before)).not.toHaveProperty('generationEligibleAfter')
+    await click('Решить позже')
+    await expect(review(page)).toHaveCount(0)
+    await page.getByRole('button', { name: /^Вернуться к проверке занятия/ }).click()
+    await expect(review(page)).toBeVisible()
+    const deferred = await download(page)
+    sameCalendar(deferred, before)
+    await page.reload()
+    await expect(review(page)).toBeVisible()
+    const other = await context.newPage()
+    await other.clock.setFixedTime(next)
+    await other.goto('/')
+    await expect(review(other)).toBeVisible()
+    await click(action === 'restore' ? 'Восстановить отдельное занятие' : 'Оставить расписание как есть')
+    await expectAnswered(page)
+    await expectAnswered(other)
+    const decided = await download(other)
+    const saved = version(decided)
+    expect(saved.reservationDecisions).toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action }])
+    expect(saved).not.toHaveProperty('generationEligibleAfter')
+    expect(decided.sessions).toEqual(before.sessions)
+    expect(decided.setLogs).toEqual(before.setLogs)
+    expect(daySlots(decided)).toEqual(action === 'keep' ? daySlots(before) : [
+      ...daySlots(before), expect.objectContaining({ plannedAt: at('16:00'), status: 'missed', linkedSessionId: null }),
+    ])
+    await reopen()
+    await expect(review(page)).toHaveCount(0)
+    const reopened = await download(page)
+    sameCalendar(reopened, decided)
+    await other.close()
+  })
+}
 
 function initialRecords(maxReps: number) {
   const { profile, calibration } = createInitialProfile({
