@@ -1,15 +1,16 @@
+import { workoutId } from './workoutPath'
 import { HistoryEditor } from './HistoryEditor'
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router'
+import { Link, useLocation } from 'react-router'
 import { WorkoutRepository } from '../storage/workoutRepository'
 import { outcomeLabel, type Workout, WorkoutResult } from './WorkoutResult'
 
 export function SavedWorkout() {
-  const { sessionId } = useParams()
-  return <SavedWorkoutView key={sessionId} sessionId={sessionId!} />
+  const { pathname, hash } = useLocation()
+  return <SavedWorkoutView key={pathname + hash} pathname={pathname} hash={hash} />
 }
 
-function SavedWorkoutView({ sessionId }: { sessionId: string }) {
+function SavedWorkoutView({ pathname, hash }: { pathname: string; hash: string }) {
   const [workout, setWorkout] = useState<(Workout & { xp: number }) | undefined>()
   const [status, setStatus] = useState<'loading' | 'ready' | 'failed'>('loading')
   const [attempt, setAttempt] = useState(0)
@@ -17,7 +18,10 @@ function SavedWorkoutView({ sessionId }: { sessionId: string }) {
   useEffect(() => {
     const repository = new WorkoutRepository()
     let current = true
-    repository.open().then(() => repository.readSummary(sessionId)).then(
+    repository.open().then(async () => {
+      const id = await workoutId(pathname, hash, () => repository.sessionIds())
+      return current && id ? repository.readSummary(id) : undefined
+    }).then(
       (result) => {
         if (!current) return
         setWorkout(result)
@@ -29,7 +33,7 @@ function SavedWorkoutView({ sessionId }: { sessionId: string }) {
       current = false
       repository.close()
     }
-  }, [sessionId, attempt])
+  }, [pathname, hash, attempt])
 
   return (
     <>
