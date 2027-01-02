@@ -389,7 +389,8 @@ export async function materialize(
 
 async function materializeSchedule(
   db: WorkoutDatabase, profile: Profile, now: number, eligibleAfter: number | null,
-  releasedDaySlotId: string | null | undefined, phase: 'attaching' | 'complete', restoredId?: string,
+  releasedDaySlotId: string | null | undefined, phase: 'attaching' | 'complete',
+  restoration?: { id: string; gap: ReservationQuestion },
 ) {
   const versions = await db.scheduleRevisions.where('scheduleId').equals(profile.id).sortBy('revision')
   let current = versions.at(-1)
@@ -494,7 +495,7 @@ async function materializeSchedule(
   }
   // A manual edit can temporarily detach a result. Only the complete pass
   // may commit a repair. Never infer a historical deadline from today's logs.
-  const replay: ReservationReplay = { added: new Set(restoredId ? [restoredId] : []), retired: new Set(), excess: new Set() }
+  const replay: ReservationReplay = { added: new Set(restoration ? [restoration.id] : []), retired: new Set(), excess: new Set() }
   let gaps = reservationGaps(versions, slots, existing, now, replay)
   if (phase === 'complete') {
     // Each boundary sees the committed prefix of the calendar. Recompute
@@ -540,10 +541,7 @@ async function materializeSchedule(
       // An earlier revision can still hold this result's place after the
       // original start has passed. Reserve one time, never the whole day.
       const retain = session && releaseRevision(slot, versions)
-      // A first change after the start leaves the historical occurrence
-      // intact. Generate its alternatives so deletion can uncover them.
-      // A time that crosses midnight between zones still holds its place
-      // on the recorded date, without blocking other times that day.
+      // Preserve same-day alternatives for deletion after a late edit.
       if (session && !retain && matchesSlotDay(slot, session.startedAt, current.timezone, slotDate(slot))) continue
       for (const date of reservedDates(slot, versions)) {
         const time = replacementTime(current, date, slot.plannedAt, filledTimes)
@@ -570,19 +568,37 @@ async function materializeSchedule(
     }
   }
   const revisions = new Map(versions.map(version => [version.id, version]))
-  const releasedOwner = releasedDaySlotId && slots.find(slot => slot.id === releasedDaySlotId)
-  if (releasedOwner && releasedOwner.restoredFor && !releasedOwner.linkedSessionId &&
-      releasedOwner.status !== 'cancelled' && !releasedOwner.retainedRevisionId) {
-    // Deleting an intermediate result leaves its elapsed occurrence in
-    // place. Its covered alternatives must not become additional misses.
-    const root = slots.find(slot => slot.id === releasedOwner.restoredFor)
+  // A start restored exactly at an edit would have taken the corrected
+  // result before the intermediate replacement. Revisit that replacement
+  // whether the answer preceded deletion or followed it.
+  const restoredGap = restoration?.gap
+  const next = restoredGap && versions[versions.findIndex(v => v.id === restoredGap.revisionId) + 1]
+  const owner = restoredGap && next?.effectiveFrom === restoredGap.plannedAt
+    ? slots.find(slot => slot.restoredFor === restoredGap.originalId && slot.scheduleRevisionId === next.id &&
+        slotDate(slot) === restoredGap.originalLocalDate && slot.status === 'missed' &&
+        slot.movedFrom === null && slot.plannedAt > restoredGap.plannedAt)
+    : releasedDaySlotId && slots.find(slot => slot.id === releasedDaySlotId)
+  if (owner && owner.restoredFor && !owner.linkedSessionId && owner.status !== 'cancelled' && !owner.retainedRevisionId) {
+    const root = slots.find(slot => slot.id === owner.restoredFor)
     if (root?.retainedFor) {
+      const index = versions.findIndex(v => v.id === owner.scheduleRevisionId)
+      const displaced = versions[index - 1]?.reservationDecisions?.some(item =>
+        item.action === 'restore' && item.originalLocalDate === slotDate(owner) &&
+        item.plannedAt === versions[index].effectiveFrom && item.plannedAt < owner.plannedAt &&
+        slots.some(slot => slot.scheduleRevisionId === versions[index - 1].id && slot.plannedAt === item.plannedAt &&
+          slot.originalLocalDate === item.originalLocalDate && slot.status !== 'cancelled' && slot.movedFrom === null))
       const replacements = replacementIds(root, slots, true)
       for (const item of slots) {
-        if (!item.covered || !replacements.has(item.id) || item.linkedSessionId ||
-            item.plannedAt <= releasedOwner.plannedAt || slotDate(item) !== slotDate(releasedOwner)) continue
-        item.covered = false
-        item.status = 'cancelled'
+        if (!replacements.has(item.id) || item.linkedSessionId ||
+            item.plannedAt <= owner.plannedAt || slotDate(item) !== slotDate(owner)) continue
+        if (restoredGap) {
+          if (!displaced || item.covered !== false || item.status !== 'cancelled' || item.supersededAt !== undefined) continue
+          item.status = expired(item, now, eligibleAfter)
+        } else {
+          if (!item.covered || displaced) continue
+          item.covered = false
+          item.status = 'cancelled'
+        }
         changed.add(item)
       }
     }
@@ -647,7 +663,7 @@ export async function editSchedule(
     const restored = edit.action === 'restore' ? restoredSlot(version, gap, now, eligibleAfter) : undefined
     if (restored) await db.scheduleSlots.put(restored)
     // Both answers unblock dependent revisions inside the same transaction.
-    await materializeSchedule(db, profile, now, eligibleAfter, undefined, 'complete', restored?.id)
+    await materializeSchedule(db, profile, now, eligibleAfter, undefined, 'complete', restored && { id: restored.id, gap })
     return
   }
   const editable = (slot: ScheduleSlot) => slot.status === 'planned' && !slot.linkedSessionId && slot.plannedAt > now
@@ -769,12 +785,7 @@ function restoreDay(
   const prior = { ...original, scheduleRevisionId: origin.id, timezone: origin.timezone }
   if (slotDate(prior) !== date) return
 
-  // Removing a weekday also closes the old interval, even when there
-  // is no replacement. An earlier correction can still use its ID.
-  // Only a correction can temporarily close a retained result. Remember
-  // its reservation even if the new time predates the revision. A late
-  // entry on an already superseded slot must not acquire that reservation.
-  // A prior date edit may already have released it into a later revision.
+  // Remember the held calendar across corrections, excluding late links.
   if (original.supersededAt === undefined && (original.linkedSessionId || justReleased || original.retainedRevisionId)) {
     original.retainedFor = releaseRevision(prior, versions)?.id
   }
@@ -788,10 +799,7 @@ function restoreDay(
   for (let i = index + 1; i < versions.length; i++) {
     const version = versions[i]
     if (workoutLocalDate(version.effectiveFrom, version.timezone) !== date) continue
-    // Release exactly the place occupied by this result. Other missing
-    // times may belong to earlier free starts delayed at generation.
-    // Their eligibility is evaluated by inspectReservations using this
-    // revision's saved deadline, or all possible deadlines for old data.
+    // Release one place. Other gaps depend on recovery at generation.
     const replacement = replacementTime(version, date, original.plannedAt)
     if (!Number.isFinite(replacement) || replacement <= version.effectiveFrom) continue
     for (const occurrence of occurrences({ ...version, through: null }, date, date)) {
@@ -840,12 +848,7 @@ export async function attachManual(
   // longer eligible. A second unplanned entry cannot displace it.
   const ownsDay = previous?.slotId && previous.localDate === session.localDate
   const occupied = !ownsDay && await hasOtherSession(db, session)
-  // A new entry predating a deleted workout's release can replay the
-  // schedule at its recorded start. From the release minute onwards,
-  // both entry paths see the free occurrence. Manual times omit seconds.
-  // Never infer a historical reservation from a missing owner alone.
-  // A return from another date is still the same workout. Only an
-  // actual new entry can take over a deleted workout’s reservation.
+  // Only a new entry before the release minute can inherit a reservation.
   const reentering = (slot: ScheduleSlot) => !previous &&
     !slot.retainedSessionId && slot.releasedAt !== undefined &&
     session.startedAt < Math.floor(slot.releasedAt / 60_000) * 60_000
@@ -858,9 +861,7 @@ export async function attachManual(
       // A different workout sees the same free occurrence as a regular
       // start, including when its time or date is subsequently corrected.
       if (slot.retainedRevisionId && slot.retainedSessionId !== session.id && !reentering(slot)) continue
-      // A date detour can already have detached the intermediate occurrence
-      // and advanced it to a later revision. Returning before its origin
-      // still frees its reservation through now, just as a direct edit does.
+      // A return before the origin frees replacements through now.
       const originId = slot.retainedRevisionId ?? slot.scheduleRevisionId
       const returning = state.versions.some(version => version.id === originId && session.startedAt < version.effectiveFrom)
       restoreDay(state.slots, state.versions, slot, session.localDate, returning ? now : session.startedAt, changes, false, state.gaps)
@@ -873,9 +874,7 @@ export async function attachManual(
   const { day, candidates } = slotsForSessionStart(
     state.slots, state.versions, session.startedAt, session.timezoneAtStart, session.localDate, recovered, true,
   )
-  // A retrospective match projects the occurrence into the recorded calendar.
-  // Borrowing a released time must not persist that projection over the
-  // revision that actually released it, even on a return from another date.
+  // Keep the release revision even when projecting a past start.
   const preserveRevision = (slot: ScheduleSlot) => slot.firstRevisionId ||
     (slot.retainedRevisionId && slot.retainedSessionId !== session.id)
   const match = candidates[0]

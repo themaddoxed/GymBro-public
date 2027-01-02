@@ -150,6 +150,89 @@ export function testEditChain(
   }
 
   for (const action of ['keep', 'restore'] as const) {
+    test.each(['15:59', '16:01', '19:01'])('deleting a result corrected to %s before or after ' + action, async time => {
+      for (const answer of ['early', 'corrected', 'deleted', 'manual']) {
+        const manual = answer === 'manual'
+        if (manual && time !== '16:01') continue
+        const early = answer === 'early'
+        const state = makeDay()
+        const { db, versions, slots, sessions, session, clock, reopen, current, original } = state
+        workoutHistory(db)
+        const snapshot = calendarExport(state)
+        const inspect = (pending = new Set<string>()) =>
+          reservationQuestions(versions, [...slots.values()], sessions as Map<string, Session>, clock + 180000, pending)
+        const edit = (when: number, change: ScheduleEdit) =>
+          editSchedule(db, profile, versions.at(-1)!.id, change, when, null)
+        await reopen(at('15:59'))
+        const [question] = inspect()
+        if (early) await edit(at('16:00'), { kind: 'resolve', question, action })
+        for (const [when, ...times] of [
+          ['16:00', '18:00', '19:00'], ['19:00', '21:00', '22:00'], ['22:00', '23:00', '23:30'],
+        ]) {
+          await edit(at(when), { kind: 'revise', timezone: 'UTC', times: times.map(time => ({ weekday: 4, time })) })
+        }
+        await reopen(clock)
+        await resave(state, clock + 60000, time, at(time) + 48 * 3600000, null)
+        const restore = action === 'restore'
+        const owner = time === '15:59' ? '15:30' : early && restore ? '16:00' : '18:00'
+        expect(slots.get(session.slotId)).toMatchObject({ plannedAt: at(owner), linkedSessionId: session.id })
+        if (answer === 'corrected') await edit(clock + 90000, { kind: 'resolve', question, action })
+        expect(sessions.delete(session.id)).toBe(true)
+        await materialize(db, profile, clock + 120000, null, session.slotId)
+        if (manual) {
+          // Explicit cancellation has no automatic coverage marker.
+          const cancelled = [...slots.values()].find(slot => slot.plannedAt === at('23:00'))!
+          expect(cancelled).toMatchObject({ status: 'cancelled', covered: false })
+          delete cancelled.covered
+        }
+        const day = await reopen(clock + 180000)
+        const before = await snapshot()
+        expect(await reopen(clock + 181000)).toEqual(day)
+        expect((await snapshot()).scheduleSlots).toEqual(before.scheduleSlots)
+        expect(before.sessions).toEqual([])
+        const pending = new Set<string>()
+        const deferred = answer === 'deleted' || manual
+        expect(inspect(pending)).toEqual(deferred ? [question] : [])
+        if (deferred) {
+          expect(current.reservationDecisions).toBeUndefined()
+          expect(day.filter(slot => pending.has(slot.id)).map(slot => [slot.plannedAt, slot.status]))
+            .toEqual(['19:00', '23:30'].map(value => [at(value), 'planned']))
+          expect(weekSummary(day, date, clock, 0, null, [], pending))
+            .toMatchObject({ started: 0, passed: time === '15:59' ? 3 : time === '16:01' ? 4 : 5 })
+          await edit(clock + 240000, { kind: 'resolve', question, action })
+        }
+        const saved = await reopen(clock + 300000)
+        const after = await snapshot()
+        expect(await reopen(clock + 360000)).toEqual(saved)
+        const again = await snapshot()
+        expect(again.scheduleSlots).toEqual(after.scheduleSlots)
+        expect(again.scheduleRevisions).toEqual(after.scheduleRevisions)
+        expect(after.sessions).toEqual([])
+        expect(inspect()).toEqual([])
+        expect(after.scheduleRevisions[2].reservationDecisions)
+          .toEqual([{ originalLocalDate: date, plannedAt: at('16:00'), action }])
+        const times = ['08:00', '14:00', '15:30']
+        if (restore) times.push('16:00')
+        if (time !== '15:59') times.push('18:00')
+        if (!restore) times.push('19:00')
+        if (time === '19:01' || (restore && time === '16:01')) times.push('21:00')
+        if (restore) times.push('22:00')
+        if (restore && time !== '15:59' && !manual) times.push('23:00')
+        if (!restore) times.push('23:30')
+        const summary = weekSummary(after.scheduleSlots, date, clock, 0)
+        expect(summary.started).toBe(0)
+        expect(summary.passedSlots.map(slot => [slot.plannedAt, slot.status, slot.linkedSessionId]))
+          .toEqual(times.map(value => [at(value), 'missed', null]))
+        for (const prior of day) {
+          const revived = deferred && restore && time !== '15:59' && prior.restoredFor === original.id &&
+            prior.covered === false && prior.status === 'cancelled'
+          const status = pending.has(prior.id) && restore ? 'cancelled' :
+            pending.has(prior.id) || revived ? 'missed' : prior.status
+          expect(saved.find(slot => slot.id === prior.id)).toEqual({ ...prior, status })
+        }
+      }
+    })
+
     test.each([true, false])('correcting a result after reusing 16:00 (move=%s): ' + action, async move => {
       for (const early of [false, true]) {
         const state = makeDay()

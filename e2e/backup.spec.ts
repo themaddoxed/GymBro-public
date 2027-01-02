@@ -316,17 +316,11 @@ async function prepareCalendar(browser: Browser, successive: boolean) {
 const calendars = new Map<boolean, Awaited<ReturnType<typeof prepareCalendar>>>()
 
 for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 'declined', 'elapsed', 'cascade', 'cancelled', 'moved',
-  'editEarlyKeep', 'editLateKeep', 'editEarlyRestore', 'editLateRestore',
-  'choiceEarlyKeep', 'choiceLateKeep', 'choiceEarlyRestore', 'choiceLateRestore',
-  'firstEarlyKeep', 'firstLateKeep', 'firstEarlyRestore', 'firstLateRestore',
-  'releasedReuseEarlyRestore', 'releasedReuseLateRestore', 'releasedReuseEarlyKeep', 'releasedReuseLateKeep',
-  'delayedReuseEarlyRestore', 'delayedReuseLateRestore', 'delayedReuseEarlyKeep', 'delayedReuseLateKeep',
-  'reuseEarlyRestore', 'reuseLateRestore', 'reuseEarlyKeep', 'reuseLateKeep',
-  'thirdEarlyRestore', 'thirdLateRestore', 'thirdEarlyKeep', 'thirdLateKeep',
-  'matchEarlyRestore', 'matchLateRestore', 'matchEarlyKeep', 'matchLateKeep',
-  'releaseEarlyRestore', 'releaseLateRestore', 'releaseEarlyKeep', 'releaseLateKeep',
+  ...['edit', 'choice', 'first', 'releasedReuse', 'delayedReuse', 'reuse', 'third', 'match', 'release', 'delete']
+    .flatMap(name => ['EarlyKeep', 'LateKeep', 'EarlyRestore', 'LateRestore'].map(suffix => name + suffix)),
   'exactEarly', 'exactLate', 'lostKeep', 'lostRestore', 'elapsedKeep'] as const) {
   test('exports generation recovery and the durable calendar choice after reopening: ' + action, async ({ browser, page, context }) => {
+    const remove = action.startsWith('delete')
     const correct = action.startsWith('edit')
     const choice = correct || action.startsWith('choice')
     const first = choice || action.startsWith('first')
@@ -424,6 +418,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
       },
     })
     type Backup = { scheduleSlots: ScheduleSlot[]; scheduleRevisions: ScheduleRevision[] }
+    const version = (data: Backup) => data.scheduleRevisions.find(item => item.id === latest.id)!
     function sameCalendar(a: Backup, b: Backup) {
       expect(a.scheduleSlots).toEqual(b.scheduleSlots)
       expect(a.scheduleRevisions).toEqual(b.scheduleRevisions)
@@ -445,7 +440,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
       await expect(review(tab)).toHaveCount(0)
     }
     async function metric(count: number) {
-      const text = `Начато по расписанию — ${release ? 0 : 1} из ${count}`
+      const text = `Начато по расписанию — ${release || remove ? 0 : 1} из ${count}`
       await calendarText(page, text)
       await expect(page.getByText(text, { exact: true })).toBeVisible()
     }
@@ -462,8 +457,6 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
         expect(visible(before)[0]).toEqual(original)
         expect(visible(before)[1]).toMatchObject({ status: 'missed', linkedSessionId: null })
         expect(visible(before)[2]).toMatchObject({ id: 'legacy-third', status: 'missed' })
-        const version = (records: { scheduleRevisions: ScheduleRevision[] }) =>
-          records.scheduleRevisions.find(item => item.id === latest.id)!
         expect(version(before)).not.toHaveProperty('generationEligibleAfter')
         expect(version(before)).not.toHaveProperty('reservationDecisions')
         await click('Решить позже')
@@ -504,14 +497,28 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
             ? 'Оставить расписание как есть' : 'Восстановить отдельное занятие')
           await expectAnswered(page)
         }
+        async function correctResult(time: string) {
+          await page.clock.setFixedTime(+next + 60000)
+          await page.goto('/progress')
+          await page.getByRole('list', { name: 'История тренировок' }).getByRole('link').click()
+          await click('Исправить запись')
+          if (remove) {
+            await page.getByLabel('Упражнение', { exact: true }).selectOption('pull-up')
+            await page.getByRole('spinbutton').fill('3')
+          }
+          await performedAt(page, at(time))
+          await click('Проверить запись')
+          await click('Подтвердить сохранение')
+          await expect(button(page, 'Исправить запись')).toBeVisible()
+        }
         const early = action.includes('Early')
         const restore = action.endsWith('Restore')
-        function checkDecision(saved: Backup) {
-          expect(saved.scheduleRevisions.find(item => item.id === latest.id)?.reservationDecisions)
-            .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: restore ? 'restore' : 'keep' }])
+        function checkDecision(saved: Backup, choice = restore ? 'restore' : 'keep') {
+          expect(version(saved).reservationDecisions)
+            .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: choice }])
         }
         async function checkPending(pending: Backup, count: number) {
-          expect(pending.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id))
+          expect(version(pending))
             .not.toHaveProperty('reservationDecisions')
           await page.goto('/progress')
           await metric(count)
@@ -583,14 +590,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           await reopen(next)
           if (first) {
             if (correct) {
-              await page.clock.setFixedTime(+next + 60000)
-              await page.goto('/progress')
-              await page.getByRole('list', { name: 'История тренировок' }).getByRole('link').click()
-              await click('Исправить запись')
-              await performedAt(page, at('07:03'))
-              await click('Проверить запись')
-              await click('Подтвердить сохранение')
-              await expect(button(page, 'Исправить запись')).toBeVisible()
+              await correctResult('07:03')
               await page.goto('/')
               await ready(page)
             }
@@ -646,7 +646,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           await checkReopened(saved, 2 + missed.length)
           return
         }
-        if (action.startsWith('third')) {
+        if (remove || action.startsWith('third')) {
           if (early) await answer()
           await revise('16:00', '18:00', '19:00')
           await revise('19:00', '21:00', '22:00')
@@ -655,6 +655,28 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           const displaced = daySlots(edited).filter(slot => [at('19:00'), at('23:30')].includes(slot.plannedAt))
           expect(displaced.map(slot => slot.plannedAt)).toEqual(early && restore ? [] : [at('19:00'), at('23:30')])
           await reopen(next)
+          if (remove) {
+            await correctResult('16:01')
+            const corrected = await readRecords(page)
+            expect(corrected.sessions).toMatchObject([{ startedAt: at('16:01') }])
+            expect(corrected.setLogs).toMatchObject([{ exerciseId: 'pull-up', performedAt: at('16:01') }])
+            await page.clock.setFixedTime(+next + 120000)
+            await click('Удалить тренировку')
+            await click('Подтвердить удаление')
+            await expect(page).toHaveURL('/progress')
+            await page.goto('/')
+            await ready(page)
+            if (!early) await checkPending(await download(page), 4)
+            const saved = await download(page)
+            checkDecision(saved)
+            expect(saved.sessions).toEqual([])
+            expect(saved.setLogs).toEqual([])
+            const missed = restore ? ['16:00', '18:00', '21:00', '22:00', '23:00'] : ['18:00', '19:00', '23:30']
+            expect(times(saved)).toEqual(['08:00', '14:00', '15:30', ...missed].map(at))
+            expect(visible(saved).every(slot => slot.status === 'missed')).toBe(true)
+            await checkReopened(saved, restore ? 8 : 6)
+            return
+          }
           if (!early) {
             await expectQuestion()
             await weeks()
@@ -732,8 +754,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
           expect(visible(saved)[0]).toEqual(original)
           expect(visible(saved)[3]).toEqual(retained)
           if (extra) expect(daySlots(saved).find(slot => slot.id === extra.id)).toEqual({ ...extra, status: 'cancelled' })
-          expect(saved.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id).reservationDecisions)
-            .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: 'restore' }])
+          checkDecision(saved, 'restore')
           expect(fourth(saved)).toEqual(fourth(edited))
           expect(saved.sessions).toEqual(before.sessions)
           expect(saved.setLogs).toEqual(before.setLogs)
@@ -783,7 +804,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
             await expect(page.getByText(/10\.12\.2026, 19:00 · UTC · Пропущено/)).toHaveCount(0)
             const pending = await download(page)
             expect(daySlots(pending).find(slot => slot.id === dependent!.id)).toEqual(dependent)
-            expect(pending.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id))
+            expect(version(pending))
               .not.toHaveProperty('reservationDecisions')
             await page.goto('/progress')
             await metric(2)
@@ -803,8 +824,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
             expect(visible(saved)[0]).toEqual(original)
             expect(saved.sessions).toEqual(before.sessions)
             expect(saved.setLogs).toEqual(before.setLogs)
-            expect(saved.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id).reservationDecisions)
-              .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: 'keep' }])
+            checkDecision(saved, 'keep')
             await checkReopened(saved, 3)
             return
           }
@@ -812,8 +832,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
         const decided = await download(page)
         expect(decided.sessions).toEqual(before.sessions)
         expect(decided.setLogs).toEqual(before.setLogs)
-        expect(decided.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id).reservationDecisions)
-          .toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action: action === 'declined' ? 'keep' : 'restore' }])
+        checkDecision(decided, action === 'declined' ? 'keep' : 'restore')
         if (dependent) {
           const saved = daySlots(decided).find(slot => slot.id === dependent!.id)
           if (action === 'cancelled' || action === 'moved' || action === 'declined') expect(saved).toEqual(dependent)
@@ -845,7 +864,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
     await expect(review(page)).toContainText('10.12.2026, 16:00 · UTC')
     const before = await download(page)
     expect(daySlots(before).map(slot => slot.status)).toEqual(['completed', 'missed'])
-    expect(before.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id)).not.toHaveProperty('generationEligibleAfter')
+    expect(version(before)).not.toHaveProperty('generationEligibleAfter')
     await click('Решить позже')
     await expect(review(page)).toHaveCount(0)
     await page.getByRole('button', { name: /^Вернуться к проверке занятия/ }).click()
@@ -862,7 +881,7 @@ for (const action of ['keep', 'restore', 'successive', 'immediate', 'deferred', 
     await expectAnswered(page)
     await expectAnswered(other)
     const decided = await download(other)
-    const saved = decided.scheduleRevisions.find((item: ScheduleRevision) => item.id === latest.id)
+    const saved = version(decided)
     expect(saved.reservationDecisions).toEqual([{ originalLocalDate: day, plannedAt: at('16:00'), action }])
     expect(saved).not.toHaveProperty('generationEligibleAfter')
     expect(decided.sessions).toEqual(before.sessions)
