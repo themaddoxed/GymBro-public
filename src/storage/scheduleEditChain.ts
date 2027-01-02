@@ -291,9 +291,11 @@ export function testEditChain(
       }
     })
 
-    test.each(['15:30', '16:00'])('moving a reused %s from a later calendar: ' + action, async reused => {
+    for (const reused of ['15:30', '16:00']) {
       for (const early of [false, true]) {
-        for (const remove of [null, '14:14', '14:32']) {
+        const choice = early ? 'early' : 'deferred'
+        const title = `moving a reused ${reused} from a later calendar: ${choice} ${action}, removal=%s`
+        test.each([null, '14:14', '14:32'])(title, async remove => {
           const state = makeDay()
           const { db, versions, slots, sessions, session, clock, reopen, current } = state
           workoutHistory(db)
@@ -363,9 +365,9 @@ export function testEditChain(
           ])
           const times = remove === '14:14' ? ['08:00', '14:00', '15:00'] : ['08:00', '14:00']
           expect(weekSummary(saved, date, clock, 0).passedSlots.map(slot => slot.plannedAt)).toEqual(times.map(at))
-        }
+        })
       }
-    })
+    }
 
     test('deletion before a delayed reused start is moved: ' + action, async () => {
       for (const early of [true, false]) {
@@ -435,8 +437,9 @@ export function testEditChain(
     })
 
     for (const extend of [false, true]) {
-      test('a reused start after a zone change and ' + (extend ? 'two moves and cancellation' : 'a move') + ': ' + action, async () => {
-        for (const early of [false, true]) {
+      const moves = extend ? 'two moves and cancellation' : 'a move'
+      for (const early of [false, true]) {
+        test(`a reused start after a zone change and ${moves}: ${early ? 'early' : 'deferred'} ${action}`, async () => {
           const { db, versions, slots, current, questions, reopen, clock, session } = makeDay()
           Object.assign(db.sessions, { where: () => ({ equals: () => ({
             filter: (matches: (row: typeof session) => boolean) => ({ first: async () => [session].find(matches) }),
@@ -526,15 +529,16 @@ export function testEditChain(
           expect(saved.slice(0, 2)).toEqual(history)
           expect(weekSummary(after.scheduleSlots, date, clock, 0, deadline).passedSlots.map(slot => slot.plannedAt))
             .toEqual(['08:00', '14:00', ...(action === 'restore' ? restore : keep)].map(at))
-        }
-      })
+        })
+      }
     }
 
     for (const [delay, first, second, extend] of [
       ['16:30', '23:00', '23:30', false], ['16:01', '22:30', '23:00', false], ['18:59', '22:30', '23:00', true],
     ] as const) {
-      test('a reserved time reused and moved after recovery until ' + delay + ': ' + action, async () => {
-        for (const early of [false, true]) {
+      for (const early of [false, true]) {
+        const choice = early ? 'early' : 'deferred'
+        test(`a reserved time reused and moved after recovery until ${delay}: ${choice} ${action}`, async () => {
           const source = makeDay()
           const { db, versions, slots, current, questions, reopen, clock, session } = source
           Object.assign(db.sessions, { where: () => ({ equals: () => ({
@@ -587,8 +591,8 @@ export function testEditChain(
             ? { ...moved, status: 'cancelled', supersededAt: at('21:00') } : moved)
           expect(weekSummary(saved, date, clock, 0).passedSlots.map(slot => slot.plannedAt))
             .toEqual(['08:00', '14:00', ...(action === 'restore' ? restore : keep)].map(at))
-        }
-      })
+        })
+      }
     }
 
     test('moving a reused time in later revisions preserves the earlier choice: ' + action, async () => {

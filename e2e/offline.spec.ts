@@ -1,8 +1,23 @@
 import { createHash } from 'node:crypto'
 import { createServer, get } from 'node:http'
-import { chromium, expect, test } from '@playwright/test'
+import { chromium, expect, test, type Locator, type Page } from '@playwright/test'
 
 const ready = 'Готово к работе без сети'
+
+// Poll the same visible text without Playwright's long backoff between
+// attempts. The worker and its activation deadlines use real time.
+function expectStatus(status: Locator, timeout?: number) {
+  return expect.poll(() => status.isVisible(), {
+    message: `Expected visible offline status: ${status}`, intervals: [50], timeout,
+  }).toBe(true)
+}
+
+async function endRest(page: Page, deadline: number) {
+  await expect(page.getByRole('timer')).toHaveText('2:00')
+  await page.clock.setFixedTime(deadline)
+  // Use the app's normal focus handler to refresh the countdown immediately.
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+}
 
 for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation']) {
   const cases = mode === 'healthy' ? ['first install', 'late install']
@@ -74,7 +89,7 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
           await page.goto(origin + '/exercises')
           if (phase !== 'intact') {
             const status = page.getByText(unavailable).or(page.getByText(ready))
-            await expect(status).toBeVisible()
+            await expectStatus(status)
             expect(await status.innerText()).toBe(unavailable)
             await expect(page.getByText(ready)).toHaveCount(0)
             expect(probes).toEqual(phase === 'damaged' ? [false] : [])
@@ -125,10 +140,10 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
         } else if (workout) {
           const start = Date.UTC(2026, 11, 2, 12)
           await page.goto(origin)
-          if (!install) await expect(page.getByText(unavailable)).toBeVisible()
+          if (!install) await expectStatus(page.getByText(unavailable))
           if (!firstVisit && !install) {
             await page.reload()
-            await expect(page.getByText(unavailable)).toBeVisible()
+            await expectStatus(page.getByText(unavailable))
           }
           await expect.poll(() => served).toBeGreaterThan(0)
           expect(await page.evaluate(() => navigator.serviceWorker.controller?.state ?? null))
@@ -156,12 +171,12 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
           await click('Разминка выполнена')
           await page.getByRole('spinbutton').fill('1')
           if (install) {
-            if (phase === 'late install') await expect(page.getByText(unavailable)).toBeVisible({ timeout: 8000 })
+            if (phase === 'late install') await expectStatus(page.getByText(unavailable), 8000)
             release()
             await other.close()
           } else {
             if (phase === 'set' || firstVisit) await other.goto(origin + '/exercises')
-            await expect(other.getByText(unavailable)).toBeVisible()
+            await expectStatus(other.getByText(unavailable))
             await expect.poll(() => page.evaluate(async () =>
               (await navigator.serviceWorker.ready).waiting?.state
             )).toBe('installed')
@@ -172,7 +187,7 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
               const registration = await navigator.serviceWorker.ready
               return !registration.waiting && registration.active?.state === 'activated'
             })).toBe(true)
-            await expect(page.getByText(unavailable)).toBeVisible()
+            await expectStatus(page.getByText(unavailable))
           }
           await expect(page.getByRole('spinbutton')).toHaveValue('1')
           for (let set = 1; set <= 5; set++) {
@@ -180,16 +195,15 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
             expect(await check()).toBe(true)
             await click('Подтвердить подход')
             if (set < 5) {
-              await expect(page.getByRole('timer')).toHaveText('2:00')
-              await page.clock.setFixedTime(start + set * 120_000)
+              await endRest(page, start + set * 120_000)
               await click('Можно начинать')
             }
           }
           expect(await check()).toBe(true)
           await click('Сохранить итог')
           await expect(page.getByText('Всего повторений: 5')).toBeVisible()
-          if (!other.isClosed()) await expect(other.getByText(ready)).toBeVisible()
-          await expect(page.getByText(ready)).toBeVisible()
+          if (!other.isClosed()) await expectStatus(other.getByText(ready))
+          await expectStatus(page.getByText(ready))
           const result = page.url()
           if (!other.isClosed()) await other.close()
           await page.close()
@@ -200,7 +214,7 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
             .toHaveText(['1', '1', '1', '1', '1'])
         } else if (phase === 'initial') {
           await page.goto(origin)
-          await expect(page.getByText(unavailable)).toBeVisible()
+          await expectStatus(page.getByText(unavailable))
           await expect(page.getByText(ready)).toHaveCount(0)
           expect(served).toBeGreaterThan(0)
           expect(await page.evaluate(async () =>
@@ -221,17 +235,17 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
             return registration.installing?.state ?? registration.waiting?.state
           })
           await expect.poll(state).toBe(mode === 'installing' ? 'installing' : 'installed')
-          await expect(page.getByText(unavailable)).toBeVisible()
+          await expectStatus(page.getByText(unavailable))
           const other = await context.newPage()
           await other.goto(origin + '/exercises')
-          await expect(other.getByText(unavailable)).toBeVisible()
+          await expectStatus(other.getByText(unavailable))
           await expect(other.getByText(ready)).toHaveCount(0)
           release()
           await expect.poll(state).toBe('installed')
           expect(await page.evaluate(old => navigator.serviceWorker.controller === old, previous)).toBe(true)
           await expect(page.locator('main details svg')).toHaveCount(8)
           await other.close()
-          await expect(page.getByText(unavailable)).toBeVisible()
+          await expectStatus(page.getByText(unavailable))
           await page.close()
           await context.setOffline(true)
           retry = await context.newPage()
@@ -240,7 +254,7 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
           await context.setOffline(false)
           await retry.goto(origin + '/exercises')
         }
-        await expect(retry.getByText(ready)).toBeVisible()
+        await expectStatus(retry.getByText(ready))
         await retry.close()
         await context.setOffline(true)
         const reopened = await context.newPage()
@@ -258,11 +272,11 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
 test('does not claim offline readiness when icon preparation fails', async ({ page }) => {
   await page.route('**/icon.svg', route => route.abort())
   await page.goto('/')
-  await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+  await expectStatus(page.getByText('Офлайн-режим пока недоступен'))
   await expect(page.getByText(ready)).toHaveCount(0)
   await page.unroute('**/icon.svg')
   await page.reload()
-  await expect(page.getByText(ready)).toBeVisible()
+  await expectStatus(page.getByText(ready))
 })
 
 test('retries an empty cached module before reporting offline readiness', async ({ page, context }) => {
@@ -271,17 +285,17 @@ test('retries an empty cached module before reporting offline readiness', async 
     ? route.fulfill({ status: 200, contentType: 'text/javascript', body: '' })
     : route.continue())
   await page.goto('/')
-  await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+  await expectStatus(page.getByText('Офлайн-режим пока недоступен'))
   await expect(page.getByText(ready)).toHaveCount(0)
 
   await page.unroute(moduleURL)
   await page.reload()
-  await expect(page.getByText(ready)).toBeVisible()
+  await expectStatus(page.getByText(ready))
   await page.close()
   await context.setOffline(true)
   const reopened = await context.newPage()
   expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
-  await expect(reopened.getByText(ready)).toBeVisible()
+  await expectStatus(reopened.getByText(ready))
   await expect(reopened.locator('main details svg')).toHaveCount(8)
 })
 
@@ -327,17 +341,17 @@ for (const mode of ['invalid JS', 'valid JS', 'CSS', 'HTML', 'racing JS']) {
       // Hold the final independent check until another tab publishes a good shell.
       await page.route('**/sw.js', async route => {
         await other.goto('/exercises')
-        await expect(other.getByText(ready)).toBeVisible()
+        await expectStatus(other.getByText(ready))
         await route.continue()
       })
     }
     await page.goto('/exercises')
     await expect(page.locator('main details svg')).toHaveCount(8)
-    await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+    await expectStatus(page.getByText('Офлайн-режим пока недоступен'))
     expect(damaged).toHaveLength(2)
     expect(damaged[0]).toBe(damaged[1])
     if (other) {
-      await expect(other.getByText(ready)).toBeVisible()
+      await expectStatus(other.getByText(ready))
       await other.close()
     } else {
       expect(await page.evaluate(async () => !!(await caches.match('/')))).toBe(false)
@@ -348,14 +362,14 @@ for (const mode of ['invalid JS', 'valid JS', 'CSS', 'HTML', 'racing JS']) {
     if (!other) {
       const retry = await context.newPage()
       await retry.goto('/exercises')
-      await expect(retry.getByText(ready)).toBeVisible()
+      await expectStatus(retry.getByText(ready))
       await expect(retry.locator('main details svg')).toHaveCount(8)
       await retry.close()
     }
     await context.setOffline(true)
     const offline = await context.newPage()
     expect((await offline.goto('/exercises'))?.fromServiceWorker()).toBe(true)
-    await expect(offline.getByText(ready)).toBeVisible()
+    await expectStatus(offline.getByText(ready))
     await expect(offline.locator('main details svg')).toHaveCount(8)
   })
 }
@@ -370,26 +384,26 @@ for (const mode of ['partial', 'same-size corrupt']) {
       await route.fulfill({ status: 200, contentType: 'text/javascript', body })
     })
     await page.goto('/')
-    await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+    await expectStatus(page.getByText('Офлайн-режим пока недоступен'))
     await expect(page.getByText(ready)).toHaveCount(0)
     expect(await page.evaluate(async () => !!(await caches.match(document.querySelector('script')!.src)))).toBe(false)
     await page.close()
 
     const retry = await context.newPage()
     await retry.goto('/exercises')
-    await expect(retry.getByText(ready)).toBeVisible()
+    await expectStatus(retry.getByText(ready))
     await retry.close()
     await context.setOffline(true)
     const reopened = await context.newPage()
     expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
-    await expect(reopened.getByText(ready)).toBeVisible()
+    await expectStatus(reopened.getByText(ready))
     await expect(reopened.locator('main details svg')).toHaveCount(8)
   })
 }
 
 test('repairs a corrupt cached entry online before reopening offline', async ({ page, context }) => {
   await page.goto('/')
-  await expect(page.getByText(ready)).toBeVisible()
+  await expectStatus(page.getByText(ready))
   const src = await page.evaluate(async () => {
     const url = document.querySelector('script')!.src
     const cache = await caches.open((await caches.keys())[0])
@@ -405,12 +419,12 @@ test('repairs a corrupt cached entry online before reopening offline', async ({ 
   await retry.goto('/exercises')
   expect((await moduleResponse).fromServiceWorker()).toBe(true)
   await expect(retry.locator('main details svg')).toHaveCount(8)
-  await expect(retry.getByText(ready)).toBeVisible()
+  await expectStatus(retry.getByText(ready))
   await retry.close()
   await context.setOffline(true)
   const reopened = await context.newPage()
   expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
-  await expect(reopened.getByText(ready)).toBeVisible()
+  await expectStatus(reopened.getByText(ready))
   await expect(reopened.locator('main details svg')).toHaveCount(8)
 })
 
@@ -427,17 +441,17 @@ for (const mode of ['truncated HTML', 'text/plain']) {
       })
     })
     await page.goto('/')
-    await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+    await expectStatus(page.getByText('Офлайн-режим пока недоступен'))
     await expect(page.getByText(ready)).toHaveCount(0)
     expect(await page.evaluate(async () => !!(await caches.match('/')))).toBe(false)
     await page.unroute('/')
     await page.reload()
-    await expect(page.getByText(ready)).toBeVisible()
+    await expectStatus(page.getByText(ready))
     await page.close()
     await context.setOffline(true)
     const reopened = await context.newPage()
     expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
-    await expect(reopened.getByText(ready)).toBeVisible()
+    await expectStatus(reopened.getByText(ready))
     await expect(reopened.locator('main details svg')).toHaveCount(8)
   })
 }
@@ -456,18 +470,18 @@ test('a late empty module cannot overwrite another tab’s working cache', async
     await slow.goto('/', { waitUntil: 'domcontentloaded' })
     await pending
     await page.goto('/')
-    await expect(page.getByText(ready)).toBeVisible()
+    await expectStatus(page.getByText(ready))
   } finally {
     release()
   }
-  await expect(slow.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+  await expectStatus(slow.getByText('Офлайн-режим пока недоступен'))
   await slow.close()
-  await expect(page.getByText(ready)).toBeVisible()
+  await expectStatus(page.getByText(ready))
   await page.close()
   await context.setOffline(true)
   const reopened = await context.newPage()
   expect((await reopened.goto('/exercises'))?.fromServiceWorker()).toBe(true)
-  await expect(reopened.getByText(ready)).toBeVisible()
+  await expectStatus(reopened.getByText(ready))
   await expect(reopened.locator('main details svg')).toHaveCount(8)
 })
 
@@ -476,7 +490,7 @@ test('is installable in a regular browser profile', async ({ baseURL, channel },
   try {
     const page = await context.newPage()
     await page.goto('/')
-    await expect(page.getByText(ready)).toBeVisible()
+    await expectStatus(page.getByText(ready))
     const cdp = await context.newCDPSession(page)
     await cdp.send('Page.enable')
     expect((await cdp.send('Page.getInstallabilityErrors')).installabilityErrors).toEqual([])
@@ -490,7 +504,7 @@ test('cold start, offline exercises, workout and persistent history', async ({ p
   await expect(page.goto('/')).rejects.toThrow(/ERR_INTERNET_DISCONNECTED/)
   await context.setOffline(false)
   await page.goto('/')
-  await expect(page.getByText(ready)).toBeVisible()
+  await expectStatus(page.getByText(ready))
   await expect(page.locator('head link[rel="manifest"]')).toHaveAttribute('href', '/manifest.webmanifest')
   const manifest = await page.evaluate(async () => (await fetch('/manifest.webmanifest')).json())
   expect(manifest).toMatchObject({
@@ -509,7 +523,7 @@ test('cold start, offline exercises, workout and persistent history', async ({ p
   await workout.clock.setFixedTime(start)
   expect((await workout.goto('/exercises'))?.fromServiceWorker()).toBe(true)
   expect(await workout.evaluate(() => navigator.onLine)).toBe(false)
-  await expect(workout.getByText(ready)).toBeVisible()
+  await expectStatus(workout.getByText(ready))
   const cards = workout.locator('main details').filter({ has: workout.locator('svg') })
   await expect(cards).toHaveCount(8)
   for (const card of await cards.all()) {
@@ -528,8 +542,7 @@ test('cold start, offline exercises, workout and persistent history', async ({ p
     await workout.getByRole('spinbutton').fill('1')
     await click('Подтвердить подход')
     if (set < 5) {
-      await expect(workout.getByRole('timer')).toHaveText('2:00')
-      await workout.clock.setFixedTime(start + set * 120_000)
+      await endRest(workout, start + set * 120_000)
       await click('Можно начинать')
     }
   }
@@ -570,8 +583,8 @@ test('cold start, offline exercises, workout and persistent history', async ({ p
     .toHaveText(['1', '1', '1', '1', '1'])
 })
 
-async function expectShell(page: import('@playwright/test').Page) {
-  await expect(page.getByText(ready)).toBeVisible()
+async function expectShell(page: Page) {
+  await expectStatus(page.getByText(ready))
   await expect(page.locator('main details svg')).toHaveCount(8)
   const shell = await page.evaluate(async () => {
     const manifest = await (await fetch('/manifest.webmanifest')).json()
@@ -601,7 +614,7 @@ for (const [pattern, mode] of [
       await route.fulfill({ status: 200, contentType: response.headers()['content-type'], body })
     })
     await page.goto('/')
-    await expect(page.getByText('Офлайн-режим пока недоступен')).toBeVisible()
+    await expectStatus(page.getByText('Офлайн-режим пока недоступен'))
     expect(intercepted).toBe(true)
     await expect(page.getByText(ready)).toHaveCount(0)
     expect(await page.evaluate(async () => !!(await caches.match('/')))).toBe(false)
