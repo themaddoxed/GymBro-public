@@ -157,8 +157,13 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
           const check = () => page.evaluate(({ controller, changes }) =>
             (!controller || controller.state === 'activated') && navigator.serviceWorker.controller === controller && changes === 0,
           original)
-          const click = (name: string) => page.getByRole('button', { name, exact: true }).click()
-          for (const name of ['Настроить профиль', 'Сохранить профиль', 'Начать']) await click(name)
+          async function activate(name: string) {
+            const button = page.getByRole('button', { name, exact: true })
+            await expect(button).toBeVisible()
+            await expect(button).toBeEnabled()
+            await button.press('Enter')
+          }
+          for (const name of ['Настроить профиль', 'Сохранить профиль', 'Начать']) await activate(name)
           const other = await context.newPage()
           const before = served
           damaged = false
@@ -166,9 +171,9 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
             await other.goto(origin + '/exercises')
             await expect.poll(() => served).toBeGreaterThan(before)
           }
-          await click('Готов')
+          await activate('Готов')
           if (phase === 'race') release()
-          await click('Разминка выполнена')
+          await activate('Разминка выполнена')
           await page.getByRole('spinbutton').fill('1')
           if (install) {
             if (phase === 'late install') await expectStatus(page.getByText(unavailable), 8000)
@@ -193,14 +198,14 @@ for (const mode of ['prefix', 'comment', 'installing', 'healthy', 'navigation'])
           for (let set = 1; set <= 5; set++) {
             if (set > 1) await page.getByRole('spinbutton').fill('1')
             expect(await check()).toBe(true)
-            await click('Подтвердить подход')
+            await activate('Подтвердить подход')
             if (set < 5) {
               await endRest(page, start + set * 120_000)
-              await click('Можно начинать')
+              await activate('Можно начинать')
             }
           }
           expect(await check()).toBe(true)
-          await click('Сохранить итог')
+          await activate('Сохранить итог')
           await expect(page.getByText('Всего повторений: 5')).toBeVisible()
           if (!other.isClosed()) await expectStatus(other.getByText(ready))
           await expectStatus(page.getByText(ready))
